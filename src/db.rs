@@ -229,6 +229,9 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
     // Pre-session flow: readiness + goal on sessions, workout templates.
     migrate_templates(&mut conn)?;
 
+    // Weekly template assignments (0=Mon..6=Sun).
+    migrate_template_schedule(&conn)?;
+
     Ok(conn)
 }
 
@@ -759,6 +762,22 @@ fn migrate_invites(conn: &Connection) -> rusqlite::Result<()> {
             expires_at     TEXT,
             flagged_reason TEXT,
             created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+/// Weekday template assignments: at most one template per (user, day_of_week).
+/// day_of_week follows 0=Mon..6=Sun (same as recurring_bookings).
+fn migrate_template_schedule(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS template_schedule (
+            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            day_of_week INTEGER NOT NULL CHECK(day_of_week >= 0 AND day_of_week <= 6),
+            template_id INTEGER NOT NULL REFERENCES workout_templates(id) ON DELETE CASCADE,
+            PRIMARY KEY (user_id, day_of_week)
         );
         ",
     )?;

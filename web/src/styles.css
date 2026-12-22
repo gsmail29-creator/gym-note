@@ -1830,3 +1830,90 @@ h1, h2, h3 {
     transition: none;
   }
 }
+
+/* Weekday template schedule */
+.weekly-split {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.weekly-split-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+.weekly-split-day {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  text-align: center;
+  background: var(--bg);
+}
+.weekly-split-day.assigned {
+  background: var(--accent-soft);
+  border-color: #bfdbfe;
+}
+.weekly-split-label {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.weekly-split-name {
+  font-size: 0.78rem;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.weekly-split-day.assigned .weekly-split-name {
+  color: var(--accent);
+  font-weight: 600;
+}
+.weekday-pills {
+  display: flex;
+  gap: 4px;
+  justify-content: space-between;
+}
+.weekday-pill {
+  flex: 1;
+  height: 28px;
+  padding: 0;
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--muted);
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.weekday-pill:hover:not(:disabled) {
+  background: #f3f4f6;
+}
+.weekday-pill.active {
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.weekday-pill:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.dot.planned {
+  background: transparent;
+  border: 1.5px solid var(--accent);
+}
+.calendar-day.selected .dot.planned {
+  background: transparent;
+  border-color: #fff;
+}
+@media (max-width: 760px) {
+  .weekly-split-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}

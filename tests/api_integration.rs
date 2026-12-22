@@ -5041,3 +5041,66 @@ async fn auth_required_and_block_set_ownership_enforced() {
     assert_eq!(blk["sets"][0]["weight"], 225.0);
     assert_eq!(blk["sets"][0]["completed"], false);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_schedule_assign_clear_and_isolate() {
+    let s = TestServer::start().await;
+
+    // Unauthenticated requests return 401.
+    assert_eq!(auth_request(&s, "GET", "/api/template-schedule", None, None, None).await.status, 401);
+    assert_eq!(auth_request(&s, "PUT", "/api/template-schedule/0", Some(json!({ "template_id": 1 })), None, None).await.status, 401);
+
+    let alice = register(&s, "Alice", "alice@example.com", "password123").await;
+    let a = alice.cookie();
+    let bob_code = invite(&s, &a, "bob@example.com").await;
+    let bob = register_invited(&s, "Bob", "bob@example.com", "password123", &bob_code).await;
+    let b = bob.cookie();
+
+    // Initially empty.
+    let empty = auth_request(&s, "GET", "/api/template-schedule", None, Some(&a), None).await;
+    assert_eq!(empty.status, 200);
+    assert_eq!(empty.json().as_array().unwrap().len(), 0);
+
+    // Invalid day_of_week -> 400.
+    assert_eq!(auth_request(&s, "PUT", "/api/template-schedule/7", Some(json!({ "template_id": 1 })), Some(&a), None).await.status, 400);
+
+    // Find two built-in templates and create a custom one for Bob.
+    let templates = auth_request(&s, "GET", "/api/templates", None, Some(&a), None).await.json();
+    let t1 = templates[0]["id"].as_i64().unwrap();
+    let t2 = templates[1]["id"].as_i64().unwrap();
+    let bob_tpl = auth_request(&s, "POST", "/api/templates", Some(json!({ "name": "Bob Split", "goal": "custom" })), Some(&b), None)
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+
+    // Alice cannot assign Bob's custom template.
+    assert_eq!(auth_request(&s, "PUT", "/api/template-schedule/0", Some(json!({ "template_id": bob_tpl })), Some(&a), None).await.status, 404);
+
+    // Alice assigns Mon=t1, Wed=t2, replaces Mon=t2, then clears Wed.
+    let r = auth_request(&s, "PUT", "/api/template-schedule/0", Some(json!({ "template_id": t1 })), Some(&a), None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json().as_array().unwrap().len(), 1);
+    assert_eq!(r.json()[0]["day_of_week"], 0);
+    assert_eq!(r.json()[0]["template_id"], t1);
+
+    let r = auth_request(&s, "PUT", "/api/template-schedule/2", Some(json!({ "template_id": t2 })), Some(&a), None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json().as_array().unwrap().len(), 2);
+
+    let r = auth_request(&s, "PUT", "/api/template-schedule/0", Some(json!({ "template_id": t2 })), Some(&a), None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()[0]["template_id"], t2);
+
+    let r = auth_request(&s, "PUT", "/api/template-schedule/2", Some(json!({ "template_id": null })), Some(&a), None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json().as_array().unwrap().len(), 1);
+    assert_eq!(r.json()[0]["day_of_week"], 0);
+
+    // Bob's schedule is completely independent.
+    let bob_sched = auth_request(&s, "GET", "/api/template-schedule", None, Some(&b), None).await.json();
+    assert_eq!(bob_sched.as_array().unwrap().len(), 0);
+    let bob_set = auth_request(&s, "PUT", "/api/template-schedule/0", Some(json!({ "template_id": bob_tpl })), Some(&b), None).await;
+    assert_eq!(bob_set.status, 200);
+    assert_eq!(bob_set.json()[0]["template_name"], "Bob Split");
+}

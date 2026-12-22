@@ -392,6 +392,29 @@ export function saveSessionAsTemplate(
   return request<WorkoutTemplate>("POST", "/api/sessions/" + sessionId + "/save-template", body);
 }
 
+/** Mirrors Rust: TemplateScheduleEntry (day_of_week: 0=Mon..6=Sun). */
+export interface TemplateScheduleEntry {
+  day_of_week: number;
+  template_id: number;
+  template_name: string;
+  goal: Goal;
+}
+
+/** GET /api/template-schedule -> logged-in user's assigned templates by weekday. */
+export function getTemplateSchedule(): Promise<TemplateScheduleEntry[]> {
+  return request<TemplateScheduleEntry[]>("GET", "/api/template-schedule");
+}
+
+/** PUT /api/template-schedule/{day} -> assigns a template (or null to clear) and returns the full schedule. */
+export function setTemplateScheduleDay(
+  dayOfWeek: number,
+  templateId: number | null,
+): Promise<TemplateScheduleEntry[]> {
+  return request<TemplateScheduleEntry[]>("PUT", "/api/template-schedule/" + dayOfWeek, {
+    template_id: templateId,
+  });
+}
+
 // ---------- Auth ----------
 
 /** Mirrors Rust: UserSummary. Never includes the password hash. */

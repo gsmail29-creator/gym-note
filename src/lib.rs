@@ -6,7 +6,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
     http::{header, HeaderMap, HeaderName, HeaderValue},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use rusqlite::OptionalExtension;
@@ -3474,6 +3474,101 @@ fn template_owner(conn: &rusqlite::Connection, user_id: Option<i64>) -> Result<i
     }
 }
 
+#[derive(Serialize)]
+struct TemplateScheduleEntry {
+    day_of_week: i64,
+    template_id: i64,
+    template_name: String,
+    goal: String,
+}
+
+#[derive(Deserialize)]
+struct SetTemplateScheduleRequest {
+    template_id: Option<i64>,
+}
+
+fn load_template_schedule(
+    conn: &rusqlite::Connection,
+    user_id: i64,
+) -> rusqlite::Result<Vec<TemplateScheduleEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.day_of_week, s.template_id, t.name, t.goal
+         FROM template_schedule s
+         JOIN workout_templates t ON t.id = s.template_id
+         WHERE s.user_id = ?1
+         ORDER BY s.day_of_week ASC",
+    )?;
+    let rows = stmt
+        .query_map([user_id], |row| {
+            Ok(TemplateScheduleEntry {
+                day_of_week: row.get(0)?,
+                template_id: row.get(1)?,
+                template_name: row.get(2)?,
+                goal: row.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+async fn get_template_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<TemplateScheduleEntry>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let entries = load_template_schedule(&conn, authed.id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(entries))
+}
+
+async fn set_template_schedule_day(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(day_of_week): Path<i64>,
+    Json(payload): Json<SetTemplateScheduleRequest>,
+) -> Result<Json<Vec<TemplateScheduleEntry>>, StatusCode> {
+    if !(0..=6).contains(&day_of_week) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+
+    match payload.template_id {
+        None => {
+            conn.execute(
+                "DELETE FROM template_schedule WHERE user_id = ?1 AND day_of_week = ?2",
+                (authed.id, day_of_week),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+        Some(template_id) => {
+            let accessible: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM workout_templates WHERE id = ?1 AND (is_builtin = 1 OR user_id = ?2)",
+                    (template_id, authed.id),
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if accessible.is_none() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            conn.execute(
+                "INSERT INTO template_schedule (user_id, day_of_week, template_id)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(user_id, day_of_week) DO UPDATE SET template_id = excluded.template_id",
+                (authed.id, day_of_week, template_id),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+    }
+
+    let entries = load_template_schedule(&conn, authed.id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(entries))
+}
+
 async fn list_templates(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4818,6 +4913,8 @@ pub fn create_app(db_path: &str) -> rusqlite::Result<Router> {
         .route("/api/subscriptions/{id}", patch(update_subscription))
         .route("/api/sessions/{id}/blocks", post(create_block))
         .route("/api/templates", get(list_templates).post(create_template))
+        .route("/api/template-schedule", get(get_template_schedule))
+        .route("/api/template-schedule/{day}", put(set_template_schedule_day))
         .route("/api/sessions/{id}/save-template", post(save_session_template))
         .route("/api/sessions/{id}/restore", post(restore_session))
         .route("/api/blocks/{id}", patch(update_block))

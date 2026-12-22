@@ -13,6 +13,7 @@ import {
   getMe,
   getSession,
   getStats,
+  getTemplateSchedule,
   listSignupRequests,
   listExercises,
   listSessions,
@@ -26,6 +27,7 @@ import {
   requestAccess,
   restoreSession,
   saveSessionAsTemplate,
+  setTemplateScheduleDay,
   updateBlock,
   updateMe,
   updateSession,
@@ -41,6 +43,7 @@ import type {
   SessionSummary,
   SignupRequest,
   Stats,
+  TemplateScheduleEntry,
   WorkoutTemplate,
   UpdateSetRequest,
   User,
@@ -146,6 +149,13 @@ function formatLastTimeSets(last: LastTimeBlock): string {
 }
 
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const WEEKDAY_LETTERS = ["M", "T", "W", "T", "F", "S", "S"];
+const WEEKDAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+/** Local weekday index matching backend convention: 0=Mon .. 6=Sun. */
+function weekdayIndex(iso: string): number {
+  return (parseIsoDate(iso).getDay() + 6) % 7;
+}
 
 const DEFAULT_UNIT_KEY = "gym-note-default-unit";
 
@@ -868,6 +878,10 @@ function WorkoutApp({
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [sessionsError, setSessionsError] = useState<unknown>(null);
 
+  // Weekly template schedule + cached templates so Today and the calendar know the plan.
+  const [schedule, setSchedule] = useState<TemplateScheduleEntry[]>([]);
+  const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
+
   const [screen, setScreen] = useState<Screen>("today");
   const [selectedDate, setSelectedDate] = useState<string>(todayIso());
   // Which session tab is open on the selected day (null = first one).
@@ -985,6 +999,31 @@ function WorkoutApp({
   useEffect(() => {
     void loadSessions();
   }, [loadSessions]);
+
+  const loadScheduleAndTemplates = useCallback(async () => {
+    try {
+      const [sched, tpls] = await Promise.all([getTemplateSchedule(), listTemplates()]);
+      setSchedule(Array.isArray(sched) ? sched : []);
+      setTemplates(Array.isArray(tpls) ? tpls : []);
+    } catch {
+      // Non-blocking: logging still works if schedule fails to load.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadScheduleAndTemplates();
+  }, [loadScheduleAndTemplates]);
+
+  const scheduleByDay = useMemo(() => {
+    const map = new Map<number, TemplateScheduleEntry>();
+    for (const entry of schedule) map.set(entry.day_of_week, entry);
+    return map;
+  }, [schedule]);
+
+  const plannedEntry = scheduleByDay.get(weekdayIndex(selectedDate)) ?? null;
+  const plannedTemplate = plannedEntry
+    ? templates.find((t) => t.id === plannedEntry.template_id) ?? null
+    : null;
 
   const sessionsByDate = useMemo(() => {
     const map = new Map<string, SessionSummary[]>();
@@ -1218,7 +1257,12 @@ function WorkoutApp({
           </button>
         </div>
         <div className="drawer-body">
-            <MonthCalendar sessionsByDate={sessionsByDate} selectedDate={selectedDate} onSelectDate={goToDay} />
+            <MonthCalendar
+              sessionsByDate={sessionsByDate}
+              scheduleByDay={scheduleByDay}
+              selectedDate={selectedDate}
+              onSelectDate={goToDay}
+            />
             <nav className="card side-nav" aria-label="Main">
               {navItems.map((item) => (
                 <button
@@ -1258,7 +1302,11 @@ function WorkoutApp({
                       ← Back to Today
                     </button>
                   )}
-                  <button type="button" className="btn primary big start-prominent" onClick={() => openWizard(null)}>
+                  <button
+                    type="button"
+                    className="btn primary big start-prominent"
+                    onClick={() => openWizard(plannedTemplate)}
+                  >
                     + Start Session
                   </button>
                 </div>
@@ -1288,8 +1336,32 @@ function WorkoutApp({
 
               {!sessionsLoading && sessionsError === null && daySessions.length === 0 && (
                 <div className="card empty-day">
-                  <p className="empty-day-title">{isToday ? "No workout logged today yet." : "No workout on this day."}</p>
-                  <p className="muted">Press “+ Start Session” to log one{isToday ? "" : " for this day"}.</p>
+                  {plannedEntry ? (
+                    <>
+                      <p className="empty-day-title">
+                        {isToday ? "Today's plan: " : "Planned: "}
+                        <strong>{plannedEntry.template_name}</strong>
+                      </p>
+                      <p className="muted small">
+                        {GOAL_LABELS[plannedEntry.goal] ?? plannedEntry.goal} · Scheduled for{" "}
+                        {WEEKDAY_NAMES[plannedEntry.day_of_week]}
+                      </p>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() => openWizard(plannedTemplate)}
+                      >
+                        Start {plannedEntry.template_name}
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <p className="empty-day-title">
+                        {isToday ? "No workout logged today yet." : "No workout on this day."}
+                      </p>
+                      <p className="muted">Press “+ Start Session” to log one{isToday ? "" : " for this day"}.</p>
+                    </>
+                  )}
                 </div>
               )}
 
@@ -1311,7 +1383,14 @@ function WorkoutApp({
             </section>
           )}
 
-          {screen === "templates" && <TemplatesScreen onUse={(t) => openWizard(t)} />}
+          {screen === "templates" && (
+            <TemplatesScreen
+              schedule={schedule}
+              onScheduleUpdated={setSchedule}
+              onTemplatesLoaded={setTemplates}
+              onUse={(t) => openWizard(t)}
+            />
+          )}
 
           {screen === "history" && (
             <HistoryScreen
@@ -1458,17 +1537,32 @@ function SettingsModal({
 // Templates screen
 // ---------------------------------------------------------------------------
 
-function TemplatesScreen({ onUse }: { onUse: (t: WorkoutTemplate) => void }) {
+function TemplatesScreen({
+  schedule,
+  onScheduleUpdated,
+  onTemplatesLoaded,
+  onUse,
+}: {
+  schedule: TemplateScheduleEntry[];
+  onScheduleUpdated: (next: TemplateScheduleEntry[]) => void;
+  onTemplatesLoaded: (list: WorkoutTemplate[]) => void;
+  onUse: (t: WorkoutTemplate) => void;
+}) {
   const [tab, setTab] = useState<"mine" | "starters">("mine");
   const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
+  const [savingDay, setSavingDay] = useState<number | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     listTemplates()
       .then((list) => {
-        if (!cancelled) setTemplates(Array.isArray(list) ? list : []);
+        const safe = Array.isArray(list) ? list : [];
+        if (!cancelled) {
+          setTemplates(safe);
+          onTemplatesLoaded(safe);
+        }
       })
       .catch((err) => {
         if (!cancelled) setError(err);
@@ -1479,13 +1573,54 @@ function TemplatesScreen({ onUse }: { onUse: (t: WorkoutTemplate) => void }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [onTemplatesLoaded]);
+
+  const scheduleByDay = useMemo(() => {
+    const map = new Map<number, TemplateScheduleEntry>();
+    for (const entry of schedule) map.set(entry.day_of_week, entry);
+    return map;
+  }, [schedule]);
+
+  async function toggleDay(template: WorkoutTemplate, day: number) {
+    const current = scheduleByDay.get(day);
+    const nextTemplateId = current?.template_id === template.id ? null : template.id;
+    setSavingDay(day);
+    setError(null);
+    try {
+      const updated = await setTemplateScheduleDay(day, nextTemplateId);
+      onScheduleUpdated(Array.isArray(updated) ? updated : []);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSavingDay(null);
+    }
+  }
 
   const shown = templates.filter((t) => (tab === "starters" ? t.is_builtin : !t.is_builtin));
 
   return (
     <section className="screen">
       <h2 className="screen-title">Templates</h2>
+
+      <div className="card weekly-split">
+        <h3 className="section-title">Weekly Split</h3>
+        <div className="weekly-split-grid">
+          {WEEKDAYS.map((label, day) => {
+            const entry = scheduleByDay.get(day);
+            return (
+              <div
+                key={label}
+                className={"weekly-split-day" + (entry ? " assigned" : "")}
+                title={entry ? WEEKDAY_NAMES[day] + ": " + entry.template_name : WEEKDAY_NAMES[day] + ": Rest"}
+              >
+                <span className="weekly-split-label">{label}</span>
+                <span className="weekly-split-name">{entry ? entry.template_name : "Rest"}</span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
       <div className="plan-tabs" role="tablist">
         {(
           [
@@ -1529,13 +1664,34 @@ function TemplatesScreen({ onUse }: { onUse: (t: WorkoutTemplate) => void }) {
               ))}
               {(t.blocks ?? []).length === 0 && <li className="muted small">No exercises</li>}
             </ul>
+            <div className="weekday-pills" role="group" aria-label={"Assign " + t.name + " to weekdays"}>
+              {WEEKDAY_LETTERS.map((letter, day) => {
+                const active = scheduleByDay.get(day)?.template_id === t.id;
+                return (
+                  <button
+                    key={day}
+                    type="button"
+                    className={"weekday-pill" + (active ? " active" : "")}
+                    aria-pressed={active}
+                    aria-label={WEEKDAY_NAMES[day] + (active ? " (assigned)" : "")}
+                    title={WEEKDAY_NAMES[day]}
+                    disabled={savingDay !== null}
+                    onClick={() => void toggleDay(t, day)}
+                  >
+                    {letter}
+                  </button>
+                );
+              })}
+            </div>
             <button type="button" className="btn primary" onClick={() => onUse(t)}>
               Use template
             </button>
           </li>
         ))}
       </ul>
-      <p className="muted small">“Use template” starts a session for the day selected on the calendar.</p>
+      <p className="muted small">
+        Tap a weekday pill (M–S) to schedule a template. “Use template” starts a session for the day selected on the calendar.
+      </p>
     </section>
   );
 }
@@ -1829,10 +1985,12 @@ function ErrorBox({ error, onRetry }: { error: unknown; onRetry: () => void }) {
 
 function MonthCalendar({
   sessionsByDate,
+  scheduleByDay,
   selectedDate,
   onSelectDate,
 }: {
   sessionsByDate: Map<string, SessionSummary[]>;
+  scheduleByDay: Map<number, TemplateScheduleEntry>;
   selectedDate: string;
   onSelectDate: (date: string) => void;
 }) {
@@ -1907,9 +2065,14 @@ function MonthCalendar({
               aria-label={iso}
             >
               <span>{Number(iso.slice(8))}</span>
-              {sessionsByDate.has(iso) && (
+              {sessionsByDate.has(iso) ? (
                 <span className="dot" title={sessionsByDate.get(iso)!.length + " session(s)"} />
-              )}
+              ) : scheduleByDay.has(weekdayIndex(iso)) ? (
+                <span
+                  className="dot planned"
+                  title={"Planned: " + scheduleByDay.get(weekdayIndex(iso))!.template_name}
+                />
+              ) : null}
             </button>
           ),
         )}
