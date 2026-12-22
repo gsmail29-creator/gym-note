@@ -531,6 +531,35 @@ export interface BestWeight {
   session_date: string;
 }
 
+export interface WeeklyStat {
+  week_start: string; // "YYYY-MM-DD" (Monday)
+  workouts: number;
+  completed_sets: number;
+  volume: number;
+}
+
+export interface MonthlyStat {
+  month: string; // "YYYY-MM"
+  workouts: number;
+  completed_sets: number;
+  volume: number;
+}
+
+export interface MuscleGroupStat {
+  muscle_group: string;
+  sets: number;
+}
+
+export interface ProgressionPoint {
+  session_date: string; // "YYYY-MM-DD"
+  session_id: number;
+  max_weight: number;
+  est_1rm: number;
+  volume: number;
+  best_reps: number | null;
+  sets: number;
+}
+
 /** Mirrors Rust: StatsResponse (GET /api/stats). Archived sessions are excluded. */
 export interface Stats {
   unit: WeightUnit;
@@ -540,9 +569,15 @@ export interface Stats {
   weekly_streak: number;
   completed_sets: number;
   best_weights: BestWeight[];
+  weekly_activity: WeeklyStat[];
+  monthly_activity: MonthlyStat[];
+  muscle_groups: MuscleGroupStat[];
+  exercises: string[];
+  progression_exercise: string | null;
+  progression: ProgressionPoint[];
 }
 
 /** GET /api/stats -> stats for the logged-in user (401 if not signed in). */
-export function getStats(params: { unit?: WeightUnit; date?: string } = {}): Promise<Stats> {
+export function getStats(params: { unit?: WeightUnit; date?: string; exercise?: string } = {}): Promise<Stats> {
   return request<Stats>("GET", "/api/stats" + query(params));
 }
