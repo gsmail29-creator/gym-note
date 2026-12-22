@@ -38,10 +38,12 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
 
     migrate_auth(&conn)?;
     migrate_invites(&conn)?;
+    migrate_user_settings(&conn)?;
 
     migrate_trainer_clients_calendar_shared(&conn)?;
 
     migrate_sessions(&mut conn)?;
+    migrate_blocks_archive(&conn)?;
 
     conn.execute_batch(
         "
@@ -162,7 +164,7 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
         CREATE TABLE IF NOT EXISTS exercises (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
             name         TEXT NOT NULL UNIQUE COLLATE NOCASE,
-            muscle_group TEXT NOT NULL CHECK(muscle_group IN ('chest', 'back', 'legs', 'shoulders', 'biceps', 'triceps', 'core', 'conditioning')),
+            muscle_group TEXT NOT NULL,
             equipment    TEXT,
             is_custom    INTEGER NOT NULL DEFAULT 0,
             created_at   TEXT NOT NULL DEFAULT (datetime('now'))
@@ -781,5 +783,35 @@ fn migrate_template_schedule(conn: &Connection) -> rusqlite::Result<()> {
         );
         ",
     )?;
+    Ok(())
+}
+
+/// User-level UI settings: default_weight_unit, default_rest_sec, warn_minutes.
+/// Idempotent: safe on fresh and existing databases.
+fn migrate_user_settings(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "users", "default_weight_unit")? {
+        conn.execute_batch(
+            "ALTER TABLE users ADD COLUMN default_weight_unit TEXT NOT NULL DEFAULT 'lb';",
+        )?;
+    }
+    if !has_column(conn, "users", "default_rest_sec")? {
+        conn.execute_batch(
+            "ALTER TABLE users ADD COLUMN default_rest_sec INTEGER NOT NULL DEFAULT 90;",
+        )?;
+    }
+    if !has_column(conn, "users", "warn_minutes")? {
+        conn.execute_batch(
+            "ALTER TABLE users ADD COLUMN warn_minutes INTEGER NOT NULL DEFAULT 75;",
+        )?;
+    }
+    Ok(())
+}
+
+/// Soft-archive for exercise blocks: blocks.archived_at (NULL = active, timestamp = archived).
+/// Idempotent: safe on fresh and existing databases.
+fn migrate_blocks_archive(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "blocks", "archived_at")? {
+        conn.execute_batch("ALTER TABLE blocks ADD COLUMN archived_at TEXT;")?;
+    }
     Ok(())
 }

@@ -6,6 +6,7 @@ import {
   createExercise,
   createSession,
   createSet,
+  deleteBlock,
   deleteSession,
   approveSignupRequest,
   deleteSignupRequest,
@@ -14,12 +15,14 @@ import {
   getSession,
   getStats,
   getTemplateSchedule,
+  importTrainHeroicBatch,
   listSignupRequests,
   listExercises,
   listSessions,
   listTemplates,
   login,
   logout,
+  parseTrainHeroicCsv,
   recoveryCheck,
   purgeFlaggedRequests,
   register,
@@ -49,6 +52,7 @@ import type {
   TemplateScheduleEntry,
   WeeklyStat,
   WorkoutTemplate,
+  YearlyStat,
   UpdateSetRequest,
   User,
   WeightUnit,
@@ -94,6 +98,12 @@ function parseIsoDate(iso: string): Date {
   return new Date(y, m - 1, d);
 }
 
+function shiftIsoDate(iso: string, deltaDays: number): string {
+  const d = parseIsoDate(iso);
+  d.setDate(d.getDate() + deltaDays);
+  return toIsoDate(d);
+}
+
 function formatDayLong(iso: string): string {
   return parseIsoDate(iso).toLocaleDateString(undefined, {
     weekday: "long",
@@ -120,6 +130,25 @@ function formatClock(totalSeconds: number): string {
 function formatShortDate(iso: string): string {
   const safe = safeDate(iso);
   return parseIsoDate(safe).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+/** "2023-08-11" -> "Aug 11, 2023". */
+function formatShortDateWithYear(iso: string): string {
+  const safe = safeDate(iso);
+  return parseIsoDate(safe).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+}
+
+/** "2023-08-11" -> "Aug 11 '23" (compact for chart x-axis). */
+function formatAxisDate(iso: string): string {
+  const safe = safeDate(iso);
+  const d = parseIsoDate(safe);
+  const md = d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  const yy = String(d.getFullYear()).slice(-2);
+  return `${md} '${yy}`;
 }
 
 function formatNumber(n: number): string {
@@ -161,8 +190,6 @@ function weekdayIndex(iso: string): number {
   return (parseIsoDate(iso).getDay() + 6) % 7;
 }
 
-const DEFAULT_UNIT_KEY = "gym-note-default-unit";
-
 const SIDEBAR_OPEN_KEY = "gym-note-sidebar-open";
 const NARROW_QUERY = "(max-width: 760px)";
 
@@ -192,15 +219,6 @@ function saveSidebarOpen(open: boolean) {
     localStorage.setItem(SIDEBAR_OPEN_KEY, open ? "open" : "closed");
   } catch {
     // Ignore storage errors; the sidebar still works for this visit.
-  }
-}
-
-/** Reads the saved global default weight unit (falls back to "lb"). */
-function loadDefaultUnit(): WeightUnit {
-  try {
-    return localStorage.getItem(DEFAULT_UNIT_KEY) === "kg" ? "kg" : "lb";
-  } catch {
-    return "lb";
   }
 }
 
@@ -717,6 +735,13 @@ function AccountModal({
   const [pwMsg, setPwMsg] = useState<string | null>(null);
   const [pwError, setPwError] = useState<string | null>(null);
 
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importStatus, setImportStatus] = useState<string | null>(null);
+  const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
+  const [importMsg, setImportMsg] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") onClose();
@@ -776,6 +801,58 @@ function AccountModal({
     onLoggedOut();
   }
 
+  async function handleImportCsv(e: FormEvent) {
+    e.preventDefault();
+    if (!importFile || importBusy) return;
+    setImportBusy(true);
+    setImportError(null);
+    setImportMsg(null);
+    setImportProgress(null);
+    setImportStatus("Reading and parsing CSV…");
+
+    try {
+      const text = await importFile.text();
+      const parsed = await parseTrainHeroicCsv(text);
+      const total = parsed.sessions.length;
+      if (total === 0) {
+        setImportError("No valid workout sessions found in that CSV.");
+        return;
+      }
+
+      const BATCH_SIZE = 20;
+      let done = 0;
+      let totalImported = 0;
+      let totalSkipped = 0;
+      let totalSets = 0;
+
+      setImportProgress({ done: 0, total });
+      setImportStatus(`Importing workouts (0 / ${total})…`);
+
+      for (let i = 0; i < total; i += BATCH_SIZE) {
+        const batch = parsed.sessions.slice(i, i + BATCH_SIZE);
+        const res = await importTrainHeroicBatch(batch);
+        done = Math.min(total, i + batch.length);
+        totalImported += res.imported_sessions;
+        totalSkipped += res.skipped_sessions;
+        totalSets += res.imported_sets;
+        setImportProgress({ done, total });
+        setImportStatus(`Importing workouts (${done} / ${total})…`);
+      }
+
+      const parts = [`Imported ${totalImported} workout${totalImported === 1 ? "" : "s"} (${totalSets} sets)`];
+      if (totalSkipped > 0) {
+        parts.push(`skipped ${totalSkipped} already imported`);
+      }
+      setImportMsg(parts.join(", ") + ".");
+      setImportFile(null);
+    } catch (err) {
+      setImportError(errorMessage(err));
+    } finally {
+      setImportBusy(false);
+      setImportStatus(null);
+    }
+  }
+
   return (
     <div className="wizard-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="card account-modal" role="dialog" aria-modal="true" aria-label="Account">
@@ -803,6 +880,58 @@ function AccountModal({
           {profileMsg !== null && <p className="auth-ok">{profileMsg}</p>}
           <button type="submit" className="btn primary" disabled={profileBusy}>
             {profileBusy ? "Saving…" : "Save Profile"}
+          </button>
+        </form>
+
+        <form className="account-section" onSubmit={handleImportCsv}>
+          <h3>Import Training Data</h3>
+          <p className="muted small">
+            Upload your TrainHeroic <code>training_data.csv</code> export to import workouts into your account.
+          </p>
+          <div className="import-file-row">
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              disabled={importBusy}
+              onChange={(e) => {
+                setImportFile(e.target.files?.[0] ?? null);
+                setImportError(null);
+                setImportMsg(null);
+                setImportProgress(null);
+              }}
+            />
+          </div>
+          {importProgress !== null && (
+            <div className="import-progress-wrap" aria-live="polite">
+              <div className="import-progress-head">
+                <span className="muted small">{importStatus ?? "Importing…"}</span>
+                <span className="muted small">
+                  {Math.round((importProgress.done / Math.max(1, importProgress.total)) * 100)}%
+                </span>
+              </div>
+              <div
+                className="import-progress-track"
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={importProgress.total}
+                aria-valuenow={importProgress.done}
+              >
+                <div
+                  className="import-progress-fill"
+                  style={{
+                    width: `${Math.round((importProgress.done / Math.max(1, importProgress.total)) * 100)}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+          {importBusy && importProgress === null && importStatus && (
+            <p className="muted small">{importStatus}</p>
+          )}
+          {importError !== null && <p className="auth-error">{importError}</p>}
+          {importMsg !== null && <p className="auth-ok">{importMsg}</p>}
+          <button type="submit" className="btn" disabled={importBusy || !importFile}>
+            {importBusy ? "Importing…" : "Import TrainHeroic CSV"}
           </button>
         </form>
 
@@ -848,26 +977,6 @@ function AccountModal({
 
 type Screen = "today" | "templates" | "history" | "exercises";
 
-const REST_DEFAULT_KEY = "gym-note-default-rest";
-const WARN_THRESHOLD_KEY = "gym-note-session-warning-min";
-function loadNumberSetting(key: string, fallback: number): number {
-  try {
-    const saved = Number(localStorage.getItem(key));
-    if (Number.isFinite(saved) && saved > 0) return saved;
-  } catch {
-    // ignore
-  }
-  return fallback;
-}
-
-function saveSetting(key: string, value: string) {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    // Storage unavailable: keep it for this page load only.
-  }
-}
-
 function WorkoutApp({
   currentUser,
   onUserUpdated,
@@ -894,10 +1003,16 @@ function WorkoutApp({
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<unknown>(null);
 
-  // Settings (saved in this browser).
-  const [defaultUnit, setDefaultUnit] = useState<WeightUnit>(loadDefaultUnit);
-  const [defaultRest, setDefaultRest] = useState<number>(() => loadNumberSetting(REST_DEFAULT_KEY, 90));
-  const [warnMinutes, setWarnMinutes] = useState<number>(() => loadNumberSetting(WARN_THRESHOLD_KEY, 75));
+  // Settings (saved to the user's account in the database).
+  const [defaultUnit, setDefaultUnit] = useState<WeightUnit>(currentUser.default_weight_unit ?? "lb");
+  const [defaultRest, setDefaultRest] = useState<number>(currentUser.default_rest_sec ?? 90);
+  const [warnMinutes, setWarnMinutes] = useState<number>(currentUser.warn_minutes ?? 75);
+
+  useEffect(() => {
+    setDefaultUnit(currentUser.default_weight_unit ?? "lb");
+    setDefaultRest(currentUser.default_rest_sec ?? 90);
+    setWarnMinutes(currentUser.warn_minutes ?? 75);
+  }, [currentUser.default_weight_unit, currentUser.default_rest_sec, currentUser.warn_minutes]);
 
   // Collapsible sidebar: remembered in this browser; open by default on wide screens,
   // closed by default on narrow (phone) screens.
@@ -972,17 +1087,17 @@ function WorkoutApp({
 
   function changeDefaultUnit(unit: WeightUnit) {
     setDefaultUnit(unit);
-    saveSetting(DEFAULT_UNIT_KEY, unit);
+    void updateMe({ default_weight_unit: unit }).then(onUserUpdated).catch(() => {});
   }
 
   function changeDefaultRest(seconds: number) {
     setDefaultRest(seconds);
-    saveSetting(REST_DEFAULT_KEY, String(seconds));
+    void updateMe({ default_rest_sec: seconds }).then(onUserUpdated).catch(() => {});
   }
 
   function changeWarnMinutes(minutes: number) {
     setWarnMinutes(minutes);
-    saveSetting(WARN_THRESHOLD_KEY, String(minutes));
+    void updateMe({ warn_minutes: minutes }).then(onUserUpdated).catch(() => {});
   }
 
   const loadSessions = useCallback(async () => {
@@ -1531,7 +1646,7 @@ function SettingsModal({
             }}
           />
         </label>
-        <p className="muted small">Settings are saved in this browser.</p>
+        <p className="muted small">Settings are saved to your account.</p>
       </div>
     </div>
   );
@@ -1704,10 +1819,11 @@ function TemplatesScreen({
 // History & Stats screen
 // ---------------------------------------------------------------------------
 
-/** Formats "2026-12" -> "Dec 2026". */
+/** Formats "2026-12" -> "Dec '26". */
 function formatMonthShort(ym: string): string {
   const [y, m] = ym.split("-").map(Number);
-  return new Date(y, m - 1, 1).toLocaleDateString(undefined, { month: "short" });
+  const mon = new Date(y, m - 1, 1).toLocaleDateString(undefined, { month: "short" });
+  return `${mon} '${String(y).slice(-2)}`;
 }
 
 function formatCompact(n: number): string {
@@ -1718,6 +1834,8 @@ function formatCompact(n: number): string {
 
 type ProgressionMetric = "max_weight" | "est_1rm" | "volume";
 type ActivityMetric = "workouts" | "completed_sets" | "volume";
+type ActivityLevel = "week" | "month" | "year";
+type StatsPeriod = "default" | "week" | "month" | "year" | "all" | "custom";
 
 function ProgressionChart({
   exerciseName,
@@ -1794,7 +1912,7 @@ function ProgressionChart({
           {delta !== null && (
             <p className={"stats-delta " + (delta > 0 ? "up" : delta < 0 ? "down" : "muted")}>
               {delta > 0 ? "+" : ""}
-              {formatNumber(delta)} {unit} since {formatShortDate(safePoints[0].session_date)}
+              {formatNumber(delta)} {unit} since {formatShortDateWithYear(safePoints[0].session_date)}
             </p>
           )}
         </div>
@@ -1877,7 +1995,7 @@ function ProgressionChart({
                 <g key={p.session_id + "-" + p.session_date}>
                   {showLabel && (
                     <text x={cx} y={H - 8} textAnchor="middle" className="chart-axis">
-                      {formatShortDate(p.session_date)}
+                      {formatAxisDate(p.session_date)}
                     </text>
                   )}
                   <circle
@@ -1902,7 +2020,7 @@ function ProgressionChart({
           </svg>
           {activePoint ? (
             <div className="chart-readout">
-              <strong>{formatShortDate(activePoint.session_date)}</strong>
+              <strong>{formatShortDateWithYear(activePoint.session_date)}</strong>
               <span>
                 {metricLabel}: <strong>{formatNumber(activePoint[metric])} {unit}</strong>
               </span>
@@ -1913,7 +2031,7 @@ function ProgressionChart({
             </div>
           ) : (
             <div className="chart-readout muted small">
-              Peak {metricLabel.toLowerCase()}: <strong>{formatNumber(values[prIdx])} {unit}</strong> ({formatShortDate(safePoints[prIdx].session_date)}) · Hover points for details
+              Peak {metricLabel.toLowerCase()}: <strong>{formatNumber(values[prIdx])} {unit}</strong> ({formatShortDateWithYear(safePoints[prIdx].session_date)}) · Hover points for details
             </div>
           )}
         </div>
@@ -1922,20 +2040,59 @@ function ProgressionChart({
   );
 }
 
-function WeeklyConsistencyChart({
+function ActivityConsistencyChart({
   weeks,
+  months,
+  years,
   unit,
+  level,
   metric,
+  onLevelChange,
   onMetricChange,
 }: {
   weeks: WeeklyStat[];
+  months: MonthlyStat[];
+  years: YearlyStat[];
   unit: WeightUnit;
+  level: ActivityLevel;
   metric: ActivityMetric;
+  onLevelChange: (l: ActivityLevel) => void;
   onMetricChange: (m: ActivityMetric) => void;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const safeWeeks = weeks ?? [];
-  const values = safeWeeks.map((w) => w[metric]);
+
+  const items = useMemo(() => {
+    if (level === "year") {
+      return (years ?? []).map((y) => ({
+        key: y.year,
+        axisLabel: y.year,
+        fullLabel: y.year,
+        workouts: y.workouts,
+        completed_sets: y.completed_sets,
+        volume: y.volume,
+      }));
+    }
+    if (level === "month") {
+      return (months ?? []).map((m) => ({
+        key: m.month,
+        axisLabel: formatMonthShort(m.month),
+        fullLabel: formatMonthShort(m.month),
+        workouts: m.workouts,
+        completed_sets: m.completed_sets,
+        volume: m.volume,
+      }));
+    }
+    return (weeks ?? []).map((w) => ({
+      key: w.week_start,
+      axisLabel: formatAxisDate(w.week_start),
+      fullLabel: "Week of " + formatShortDateWithYear(w.week_start),
+      workouts: w.workouts,
+      completed_sets: w.completed_sets,
+      volume: w.volume,
+    }));
+  }, [level, weeks, months, years]);
+
+  const values = items.map((it) => it[metric]);
   const maxVal = Math.max(1, ...values);
 
   const W = 680;
@@ -1943,45 +2100,79 @@ function WeeklyConsistencyChart({
   const M = { top: 18, right: 14, bottom: 30, left: 44 };
   const plotW = W - M.left - M.right;
   const plotH = H - M.top - M.bottom;
-  const step = safeWeeks.length > 0 ? plotW / safeWeeks.length : plotW;
-  const barW = Math.max(10, Math.min(34, step * 0.66));
+  const step = items.length > 0 ? plotW / items.length : plotW;
+  const barW = Math.max(3, Math.min(34, step * 0.66));
+  const labelEvery = Math.max(1, Math.ceil(items.length / 6));
 
-  const active = hoverIdx !== null && safeWeeks[hoverIdx] ? safeWeeks[hoverIdx] : null;
-  const activeWeeks = safeWeeks.filter((w) => w.workouts > 0).length;
+  const active = hoverIdx !== null && items[hoverIdx] ? items[hoverIdx] : null;
+  const activeCount = items.filter((it) => it.workouts > 0).length;
   const suffix = metric === "volume" ? " " + unit : metric === "workouts" ? " workouts" : " sets";
+  const levelPlural = level === "year" ? "years" : level === "month" ? "months" : "weeks";
+  const heading =
+    level === "year"
+      ? "Yearly Consistency"
+      : level === "month"
+        ? "Monthly Consistency"
+        : "Weekly Consistency";
 
   return (
     <div className="card stats-chart-card">
       <div className="stats-chart-head">
         <div>
-          <h3 className="section-title">Weekly Consistency (12 Weeks)</h3>
+          <h3 className="section-title">
+            {heading} ({items.length} {items.length === 1 ? level : levelPlural})
+          </h3>
           <p className="muted small">
-            {activeWeeks} of {safeWeeks.length || 12} weeks active
+            {activeCount} of {items.length} {levelPlural} active
           </p>
         </div>
-        <div className="stats-metric-pills" role="group" aria-label="Weekly metric">
-          {(
-            [
-              ["workouts", "Workouts"],
-              ["completed_sets", "Sets"],
-              ["volume", "Volume"],
-            ] as const
-          ).map(([k, label]) => (
-            <button
-              key={k}
-              type="button"
-              className={"pill" + (metric === k ? " active" : "")}
-              aria-pressed={metric === k}
-              onClick={() => onMetricChange(k)}
-            >
-              {label}
-            </button>
-          ))}
+        <div className="stats-chart-controls">
+          <div className="stats-metric-pills" role="group" aria-label="Time grouping">
+            {(
+              [
+                ["week", "Week"],
+                ["month", "Month"],
+                ["year", "Year"],
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                className={"pill" + (level === k ? " active" : "")}
+                aria-pressed={level === k}
+                onClick={() => {
+                  setHoverIdx(null);
+                  onLevelChange(k);
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="stats-metric-pills" role="group" aria-label="Activity metric">
+            {(
+              [
+                ["workouts", "Workouts"],
+                ["completed_sets", "Sets"],
+                ["volume", "Volume"],
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                className={"pill" + (metric === k ? " active" : "")}
+                aria-pressed={metric === k}
+                onClick={() => onMetricChange(k)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
       <div className="chart-wrap" onMouseLeave={() => setHoverIdx(null)}>
-        <svg className="chart-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Weekly consistency bar chart">
+        <svg className="chart-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${heading} bar chart`}>
           {[0, 0.5, 1].map((t, i) => {
             const tv = maxVal * t;
             const yy = M.top + plotH - t * plotH;
@@ -1994,27 +2185,27 @@ function WeeklyConsistencyChart({
               </g>
             );
           })}
-          {safeWeeks.map((w, i) => {
-            const v = w[metric];
+          {items.map((it, i) => {
+            const v = it[metric];
             const h = v > 0 ? Math.max(4, (v / maxVal) * plotH) : 2;
             const x = M.left + i * step + (step - barW) / 2;
             const y = M.top + plotH - h;
-            const isCurrent = i === safeWeeks.length - 1;
-            const showLabel = i % 2 === 1 || isCurrent;
+            const isCurrent = i === items.length - 1;
+            const showLabel = i % labelEvery === 0 || isCurrent;
             return (
               <g
-                key={w.week_start}
+                key={it.key}
                 onMouseEnter={() => setHoverIdx(i)}
                 onFocus={() => setHoverIdx(i)}
                 tabIndex={0}
-                aria-label={`Week of ${formatShortDate(w.week_start)}: ${formatNumber(v)}${suffix}`}
+                aria-label={`${it.fullLabel}: ${formatNumber(v)}${suffix}`}
               >
                 <rect
                   x={x}
                   y={y}
                   width={barW}
                   height={h}
-                  rx={4}
+                  rx={barW >= 8 ? 4 : 1.5}
                   className={
                     "chart-bar" +
                     (v === 0 ? " empty" : "") +
@@ -2024,7 +2215,7 @@ function WeeklyConsistencyChart({
                 />
                 {showLabel && (
                   <text x={x + barW / 2} y={H - 8} textAnchor="middle" className="chart-axis">
-                    {formatShortDate(w.week_start)}
+                    {it.axisLabel}
                   </text>
                 )}
               </g>
@@ -2034,7 +2225,7 @@ function WeeklyConsistencyChart({
         <div className="chart-readout muted small">
           {active ? (
             <>
-              <strong>Week of {formatShortDate(active.week_start)}</strong>
+              <strong>{active.fullLabel}</strong>
               <span>
                 <strong>{active.workouts}</strong> workout{active.workouts === 1 ? "" : "s"} ·{" "}
                 <strong>{active.completed_sets}</strong> sets ·{" "}
@@ -2042,7 +2233,7 @@ function WeeklyConsistencyChart({
               </span>
             </>
           ) : (
-            <span>Current week highlighted · Hover bars for weekly totals</span>
+            <span>Current {level} highlighted · Hover bars for totals</span>
           )}
         </div>
       </div>
@@ -2052,12 +2243,13 @@ function WeeklyConsistencyChart({
 
 function MonthlyStatsCard({ months, unit }: { months: MonthlyStat[]; unit: WeightUnit }) {
   const safe = months ?? [];
-  const maxWorkouts = Math.max(1, ...safe.map((m) => m.workouts));
+  const recent = safe.slice(-6);
+  const maxWorkouts = Math.max(1, ...recent.map((m) => m.workouts));
   return (
     <div className="card">
-      <h3 className="section-title">Monthly Summary (6 Months)</h3>
+      <h3 className="section-title">Monthly Summary ({recent.length} Months)</h3>
       <div className="monthly-bars" aria-hidden="true">
-        {safe.map((m) => {
+        {recent.map((m) => {
           const pct = m.workouts > 0 ? Math.max(8, (m.workouts / maxWorkouts) * 100) : 3;
           return (
             <div key={m.month} className="monthly-bar-col">
@@ -2083,7 +2275,7 @@ function MonthlyStatsCard({ months, unit }: { months: MonthlyStat[]; unit: Weigh
           </tr>
         </thead>
         <tbody>
-          {[...safe].reverse().map((m) => (
+          {[...recent].reverse().map((m) => (
             <tr key={m.month}>
               <td>{m.month}</td>
               <td className="num">{m.workouts}</td>
@@ -2097,12 +2289,14 @@ function MonthlyStatsCard({ months, unit }: { months: MonthlyStat[]; unit: Weigh
   );
 }
 
-function MuscleBalanceCard({ groups }: { groups: MuscleGroupStat[] }) {
+function MuscleBalanceCard({ groups, isCustomRange }: { groups: MuscleGroupStat[]; isCustomRange: boolean }) {
   const safe = groups ?? [];
   const maxSets = Math.max(1, ...safe.map((g) => g.sets));
   return (
     <div className="card">
-      <h3 className="section-title">Muscle Balance (Last 30 Days)</h3>
+      <h3 className="section-title">
+        {isCustomRange ? "Muscle Balance (Selected Period)" : "Muscle Balance (Last 30 Days)"}
+      </h3>
       {safe.length === 0 ? (
         <p className="muted small">Complete sets to see which muscle groups you're hitting most.</p>
       ) : (
@@ -2141,10 +2335,29 @@ function HistoryScreen({
   const [selectedExercise, setSelectedExercise] = useState<string>("");
   const [progMetric, setProgMetric] = useState<ProgressionMetric>("max_weight");
   const [weeklyMetric, setWeeklyMetric] = useState<ActivityMetric>("workouts");
+  const [activityLevel, setActivityLevel] = useState<ActivityLevel>("week");
+  const [period, setPeriod] = useState<StatsPeriod>("default");
+  const [customStart, setCustomStart] = useState<string>(() => shiftIsoDate(todayIso(), -89));
+  const [customEnd, setCustomEnd] = useState<string>(() => todayIso());
   const [archived, setArchived] = useState<SessionSummary[]>([]);
   const [archivedError, setArchivedError] = useState<unknown>(null);
   const [restoringId, setRestoringId] = useState<number | null>(null);
   const chartRef = useRef<HTMLDivElement | null>(null);
+
+  const { startDate, endDate } = useMemo(() => {
+    const today = todayIso();
+    if (period === "week") return { startDate: shiftIsoDate(today, -6), endDate: today };
+    if (period === "month") return { startDate: shiftIsoDate(today, -29), endDate: today };
+    if (period === "year") return { startDate: shiftIsoDate(today, -364), endDate: today };
+    if (period === "all") return { startDate: "1970-01-01", endDate: today };
+    if (period === "custom") {
+      return {
+        startDate: customStart || undefined,
+        endDate: customEnd || undefined,
+      };
+    }
+    return { startDate: undefined, endDate: undefined };
+  }, [period, customStart, customEnd]);
 
   const loadStats = useCallback(async () => {
     setStatsError(null);
@@ -2154,12 +2367,14 @@ function HistoryScreen({
           unit,
           date: todayIso(),
           exercise: selectedExercise || undefined,
+          start_date: startDate,
+          end_date: endDate,
         }),
       );
     } catch (err) {
       setStatsError(err);
     }
-  }, [unit, selectedExercise]);
+  }, [unit, selectedExercise, startDate, endDate]);
 
   const loadArchived = useCallback(async () => {
     setArchivedError(null);
@@ -2229,6 +2444,57 @@ function HistoryScreen({
 
       {tab === "stats" && (
         <>
+          <div className="card stats-period-bar">
+            <div className="stats-period-row">
+              <span className="muted small">Period</span>
+              <div className="stats-metric-pills" role="group" aria-label="Stats period">
+                {(
+                  [
+                    ["default", "Default"],
+                    ["week", "Week"],
+                    ["month", "Month"],
+                    ["year", "Year"],
+                    ["all", "All"],
+                    ["custom", "Custom"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className={"pill" + (period === key ? " active" : "")}
+                    aria-pressed={period === key}
+                    onClick={() => setPeriod(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {period === "custom" && (
+              <div className="stats-date-range">
+                <label className="stats-date-field">
+                  <span className="muted small">Start</span>
+                  <input
+                    type="date"
+                    className="input"
+                    value={customStart}
+                    max={customEnd || undefined}
+                    onChange={(e) => setCustomStart(e.target.value)}
+                  />
+                </label>
+                <label className="stats-date-field">
+                  <span className="muted small">End</span>
+                  <input
+                    type="date"
+                    className="input"
+                    value={customEnd}
+                    min={customStart || undefined}
+                    onChange={(e) => setCustomEnd(e.target.value)}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
           {statsError !== null && <p className="error-text">{errorMessage(statsError)}</p>}
           {stats && (
             <>
@@ -2252,16 +2518,20 @@ function HistoryScreen({
                 />
               </div>
 
-              <WeeklyConsistencyChart
+              <ActivityConsistencyChart
                 weeks={stats.weekly_activity ?? []}
+                months={stats.monthly_activity ?? []}
+                years={stats.yearly_activity ?? []}
                 unit={stats.unit}
+                level={activityLevel}
                 metric={weeklyMetric}
+                onLevelChange={setActivityLevel}
                 onMetricChange={setWeeklyMetric}
               />
 
               <div className="stats-two-col">
                 <MonthlyStatsCard months={stats.monthly_activity ?? []} unit={stats.unit} />
-                <MuscleBalanceCard groups={stats.muscle_groups ?? []} />
+                <MuscleBalanceCard groups={stats.muscle_groups ?? []} isCustomRange={period !== "default"} />
               </div>
 
               <div className="card">
@@ -2923,8 +3193,110 @@ function BlockCard({
   const [adding, setAdding] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  const [swapOpen, setSwapOpen] = useState(false);
+  const [swapQuery, setSwapQuery] = useState("");
+  const [swapGroup, setSwapGroup] = useState<string>("all");
+  const [swapResults, setSwapResults] = useState<Exercise[]>([]);
+  const [swapLoading, setSwapLoading] = useState(false);
+  const [swapBusy, setSwapBusy] = useState(false);
+  const [undoSwap, setUndoSwap] = useState<{
+    fromName: string;
+    exercise_id: number | null;
+    exercise_name: string;
+    muscle_group: string | null;
+    block_type: string;
+  } | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [removing, setRemoving] = useState(false);
   const sets = block.sets ?? [];
   const unit: WeightUnit = block.weight_unit === "kg" ? "kg" : "lb";
+
+  useEffect(() => {
+    if (!swapOpen) return;
+    let cancelled = false;
+    setSwapLoading(true);
+    const timer = window.setTimeout(() => {
+      listExercises({
+        q: swapQuery.trim() || undefined,
+        muscle_group: swapGroup === "all" ? undefined : (swapGroup as MuscleGroup),
+      })
+        .then((list) => {
+          if (!cancelled) setSwapResults(Array.isArray(list) ? list : []);
+        })
+        .catch(() => {
+          if (!cancelled) setSwapResults([]);
+        })
+        .finally(() => {
+          if (!cancelled) setSwapLoading(false);
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [swapOpen, swapQuery, swapGroup]);
+
+  async function handleSwapExercise(ex: Exercise) {
+    if (swapBusy) return;
+    const prev = {
+      fromName: block.exercise_name,
+      exercise_id: block.exercise_id,
+      exercise_name: block.exercise_name,
+      muscle_group: block.muscle_group,
+      block_type: block.block_type,
+    };
+    setSwapBusy(true);
+    setError(null);
+    try {
+      const updated = await updateBlock(block.id, {
+        exercise_id: ex.id,
+        exercise_name: ex.name,
+        muscle_group: ex.muscle_group,
+        block_type: ex.muscle_group === "conditioning" ? "conditioning" : "strength",
+      });
+      onBlockUpdated(updated);
+      setUndoSwap(prev);
+      setSwapOpen(false);
+      setSwapQuery("");
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSwapBusy(false);
+    }
+  }
+
+  async function handleUndoSwap() {
+    if (!undoSwap || swapBusy) return;
+    setSwapBusy(true);
+    setError(null);
+    try {
+      const updated = await updateBlock(block.id, {
+        exercise_id: undoSwap.exercise_id ?? undefined,
+        exercise_name: undoSwap.exercise_name,
+        muscle_group: undoSwap.muscle_group ?? "",
+        block_type: undoSwap.block_type,
+      });
+      onBlockUpdated(updated);
+      setUndoSwap(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSwapBusy(false);
+    }
+  }
+
+  async function handleRemoveBlock() {
+    if (removing) return;
+    setRemoving(true);
+    setError(null);
+    try {
+      await deleteBlock(block.id);
+      await onChanged();
+    } catch (err) {
+      setError(err);
+      setRemoving(false);
+    }
+  }
 
   // Overall exercise note (saved on blur). Re-syncs when the block reloads,
   // e.g. after a set note changes and the backend updates block.notes.
@@ -2980,11 +3352,125 @@ function BlockCard({
     <section className="card block">
       <div className="block-header">
         <h3>{block.exercise_name}</h3>
-        <span className="block-tags">
-          {block.muscle_group && <span className="badge muscle">{capitalize(block.muscle_group)}</span>}
-          <span className={"badge " + block.block_type}>{block.block_type}</span>
-        </span>
+        <div className="block-header-right">
+          <span className="block-tags">
+            {block.muscle_group && <span className="badge muscle">{capitalize(block.muscle_group)}</span>}
+            <span className={"badge " + block.block_type}>{block.block_type}</span>
+          </span>
+          <div className="block-actions">
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => {
+                setSwapOpen((v) => !v);
+                setConfirmRemove(false);
+              }}
+            >
+              {swapOpen ? "Cancel" : "Swap"}
+            </button>
+            <button
+              type="button"
+              className="btn small danger-outline"
+              onClick={() => {
+                setConfirmRemove((v) => !v);
+                setSwapOpen(false);
+              }}
+            >
+              Remove
+            </button>
+          </div>
+        </div>
       </div>
+
+      {undoSwap && (
+        <div className="block-banner" role="status">
+          <span className="small">
+            Swapped from <strong>{undoSwap.fromName}</strong>
+          </span>
+          <div className="block-banner-actions">
+            <button type="button" className="btn small" disabled={swapBusy} onClick={() => void handleUndoSwap()}>
+              {swapBusy ? "Undoing…" : "Undo"}
+            </button>
+            <button
+              type="button"
+              className="btn link small"
+              onClick={() => setUndoSwap(null)}
+              aria-label="Dismiss swap notice"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
+      {confirmRemove && (
+        <div className="block-confirm-archive" role="alertdialog" aria-label="Confirm archive exercise">
+          <span className="small">
+            Move <strong>{block.exercise_name}</strong> to archive?
+          </span>
+          <div className="block-banner-actions">
+            <button
+              type="button"
+              className="btn small danger"
+              disabled={removing}
+              onClick={() => void handleRemoveBlock()}
+            >
+              {removing ? "Archiving…" : "Archive"}
+            </button>
+            <button type="button" className="btn small" disabled={removing} onClick={() => setConfirmRemove(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {swapOpen && (
+        <div className="block-swap-box">
+          <div className="block-swap-controls">
+            <input
+              className="input"
+              placeholder="Search exercise to swap in…"
+              value={swapQuery}
+              onChange={(e) => setSwapQuery(e.target.value)}
+              autoFocus
+            />
+            <select
+              className="input stats-select"
+              value={swapGroup}
+              onChange={(e) => setSwapGroup(e.target.value)}
+              aria-label="Filter muscle group"
+            >
+              <option value="all">All muscles</option>
+              {MUSCLE_GROUPS.map((g) => (
+                <option key={g} value={g}>
+                  {capitalize(g)}
+                </option>
+              ))}
+            </select>
+          </div>
+          {swapLoading ? (
+            <p className="muted small">Searching…</p>
+          ) : swapResults.length === 0 ? (
+            <p className="muted small">No matching exercises.</p>
+          ) : (
+            <ul className="block-swap-list">
+              {swapResults.slice(0, 25).map((ex) => (
+                <li key={ex.id}>
+                  <button
+                    type="button"
+                    className="block-swap-item"
+                    disabled={swapBusy}
+                    onClick={() => void handleSwapExercise(ex)}
+                  >
+                    <span>{ex.name}</span>
+                    <span className="muted small">{capitalize(ex.muscle_group)}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       {block.last_time && (
         <p className="last-time" title={block.last_time.session_title}>

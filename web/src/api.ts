@@ -171,6 +171,10 @@ export interface UpdateBlockRequest {
   weight_unit?: WeightUnit;
   convert_weights?: boolean; // when true and the unit changes, convert every set weight
   notes?: string;
+  exercise_id?: number;
+  exercise_name?: string;
+  muscle_group?: string;
+  block_type?: string;
 }
 
 /** Mirrors Rust: CreateSetRequest. */
@@ -340,6 +344,16 @@ export function updateBlock(blockId: number, body: UpdateBlockRequest): Promise<
   return request<Block>("PATCH", "/api/blocks/" + blockId, body);
 }
 
+/** DELETE /api/blocks/{id} -> 204; soft-archives the exercise block. */
+export function deleteBlock(blockId: number): Promise<void> {
+  return request<void>("DELETE", "/api/blocks/" + blockId);
+}
+
+/** POST /api/blocks/{id}/restore -> unarchives a soft-archived exercise block. */
+export function restoreBlock(blockId: number): Promise<Block> {
+  return request<Block>("POST", "/api/blocks/" + blockId + "/restore", {});
+}
+
 /** POST /api/blocks/{id}/sets -> 201 + the new set. */
 export function createSet(blockId: number, body: CreateSetRequest): Promise<WorkoutSet> {
   return request<WorkoutSet>("POST", "/api/blocks/" + blockId + "/sets", body);
@@ -425,6 +439,9 @@ export interface User {
   phone: string | null;
   role: string; // "client" | "trainer"
   is_admin: boolean;
+  default_weight_unit: WeightUnit;
+  default_rest_sec: number;
+  warn_minutes: number;
 }
 
 export interface RegisterRequest {
@@ -441,6 +458,9 @@ export interface UpdateMeRequest {
   phone?: string; // "" clears the phone
   current_password?: string;
   new_password?: string;
+  default_weight_unit?: WeightUnit;
+  default_rest_sec?: number;
+  warn_minutes?: number;
 }
 
 /** GET /api/auth/me -> the logged-in user (throws ApiError 401 when not signed in). */
@@ -545,6 +565,13 @@ export interface MonthlyStat {
   volume: number;
 }
 
+export interface YearlyStat {
+  year: string; // "YYYY"
+  workouts: number;
+  completed_sets: number;
+  volume: number;
+}
+
 export interface MuscleGroupStat {
   muscle_group: string;
   sets: number;
@@ -571,6 +598,7 @@ export interface Stats {
   best_weights: BestWeight[];
   weekly_activity: WeeklyStat[];
   monthly_activity: MonthlyStat[];
+  yearly_activity: YearlyStat[];
   muscle_groups: MuscleGroupStat[];
   exercises: string[];
   progression_exercise: string | null;
@@ -578,6 +606,89 @@ export interface Stats {
 }
 
 /** GET /api/stats -> stats for the logged-in user (401 if not signed in). */
-export function getStats(params: { unit?: WeightUnit; date?: string; exercise?: string } = {}): Promise<Stats> {
+export function getStats(
+  params: {
+    unit?: WeightUnit;
+    date?: string;
+    exercise?: string;
+    start_date?: string;
+    end_date?: string;
+  } = {},
+): Promise<Stats> {
   return request<Stats>("GET", "/api/stats" + query(params));
+}
+
+export interface ImportedSet {
+  weight: number | null;
+  reps: number | null;
+  duration_sec: number | null;
+  distance_m: number | null;
+  calories: number | null;
+  completed: boolean;
+  notes: string | null;
+}
+
+export interface ImportedBlock {
+  exercise_name: string;
+  block_type: string;
+  weight_unit: string;
+  notes: string | null;
+  sets: ImportedSet[];
+}
+
+export interface ImportedSession {
+  session_date: string;
+  title: string;
+  notes: string | null;
+  weight_unit: string;
+  blocks: ImportedBlock[];
+}
+
+export interface ParseTrainHeroicResponse {
+  sessions: ImportedSession[];
+  total_rows: number;
+  total_sets: number;
+}
+
+export interface ImportTrainHeroicBatchResponse {
+  imported_sessions: number;
+  skipped_sessions: number;
+  imported_blocks: number;
+  imported_sets: number;
+}
+
+/** POST /api/import/trainheroic/parse -> parses TrainHeroic CSV into grouped sessions. */
+export async function parseTrainHeroicCsv(csvText: string): Promise<ParseTrainHeroicResponse> {
+  let response: Response;
+  try {
+    response = await fetch("/api/import/trainheroic/parse", {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: csvText,
+      credentials: "include",
+    });
+  } catch {
+    throw new ApiError("Could not reach the gym-note backend.", 0);
+  }
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    let message = "";
+    try {
+      const parsed = text ? JSON.parse(text) : null;
+      if (parsed && typeof parsed.error === "string") message = parsed.error;
+    } catch {
+      // ignore
+    }
+    throw new ApiError(message || "Failed to parse TrainHeroic CSV.", response.status);
+  }
+  return (await response.json()) as ParseTrainHeroicResponse;
+}
+
+/** POST /api/import/trainheroic/batch -> imports a batch of parsed sessions. */
+export function importTrainHeroicBatch(
+  sessions: ImportedSession[],
+): Promise<ImportTrainHeroicBatchResponse> {
+  return request<ImportTrainHeroicBatchResponse>("POST", "/api/import/trainheroic/batch", {
+    sessions,
+  });
 }

@@ -1,7 +1,7 @@
 pub mod db;
 
 use axum::{
-    extract::{Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -243,6 +243,7 @@ fn load_last_time(conn: &rusqlite::Connection, block_id: i64) -> rusqlite::Resul
              FROM blocks b JOIN sessions s ON s.id = b.session_id
              WHERE s.user_id = ?1
                AND s.archived_at IS NULL
+               AND b.archived_at IS NULL
                AND s.id != ?2
                AND (COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) < ?3
                     OR (COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) = ?3 AND s.id < ?2))
@@ -348,7 +349,7 @@ fn load_session(
     };
 
     let mut stmt = conn.prepare(
-        "SELECT id, exercise_name, block_type, exercise_id, muscle_group, weight_unit, notes FROM blocks WHERE session_id = ?1 ORDER BY sort_order",
+        "SELECT id, exercise_name, block_type, exercise_id, muscle_group, weight_unit, notes FROM blocks WHERE session_id = ?1 AND archived_at IS NULL ORDER BY sort_order",
     )?;
 
     let blocks = stmt
@@ -844,7 +845,7 @@ fn copy_session_blocks(
     let blocks: Vec<SourceBlockRow> = {
         let mut stmt = tx.prepare(
             "SELECT id, exercise_name, block_type, exercise_id, muscle_group, weight_unit
-             FROM blocks WHERE session_id = ?1 ORDER BY sort_order, id",
+             FROM blocks WHERE session_id = ?1 AND archived_at IS NULL ORDER BY sort_order, id",
         )?;
         let rows = stmt
             .query_map([source_id], |row| {
@@ -1855,6 +1856,10 @@ struct UpdateBlockRequest {
     weight_unit: Option<String>,
     convert_weights: Option<bool>,
     notes: Option<String>,
+    exercise_id: Option<i64>,
+    exercise_name: Option<String>,
+    muscle_group: Option<String>,
+    block_type: Option<String>,
 }
 
 /// Loads one block (with its sets) in the same shape as blocks inside a session.
@@ -2048,10 +2053,132 @@ async fn update_block(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
+    if let Some(b_type) = payload.block_type.as_deref().map(str::trim) {
+        if b_type != "strength" && b_type != "conditioning" {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        tx.execute(
+            "UPDATE blocks SET block_type = ?1 WHERE id = ?2",
+            (b_type, block_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    if payload.exercise_id.is_some() || payload.exercise_name.is_some() {
+        let mut resolved_id: Option<i64> = payload.exercise_id;
+        let mut resolved_name: Option<String> = payload
+            .exercise_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut resolved_muscle: Option<String> = payload
+            .muscle_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if let Some(eid) = resolved_id {
+            let ex_row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT name, muscle_group FROM exercises WHERE id = ?1",
+                    [eid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if let Some((ename, emuscle)) = ex_row {
+                if resolved_name.is_none() {
+                    resolved_name = Some(ename);
+                }
+                if resolved_muscle.is_none() {
+                    resolved_muscle = Some(emuscle);
+                }
+            } else {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        } else if let Some(ref ename) = resolved_name {
+            let ex_row: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT id, muscle_group FROM exercises WHERE LOWER(name) = LOWER(?1) LIMIT 1",
+                    [ename],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if let Some((eid, emuscle)) = ex_row {
+                resolved_id = Some(eid);
+                if resolved_muscle.is_none() {
+                    resolved_muscle = Some(emuscle);
+                }
+            }
+        }
+
+        let Some(final_name) = resolved_name else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        tx.execute(
+            "UPDATE blocks SET exercise_id = ?1, exercise_name = ?2, muscle_group = ?3 WHERE id = ?4",
+            (resolved_id, final_name, resolved_muscle, block_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    } else if let Some(mg) = payload.muscle_group.as_deref().map(str::trim) {
+        let final_mg = if mg.is_empty() { None } else { Some(mg.to_string()) };
+        tx.execute(
+            "UPDATE blocks SET muscle_group = ?1 WHERE id = ?2",
+            (final_mg, block_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
     let block = load_block(&tx, block_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
     tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(block))
+}
+
+async fn delete_block(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(block_id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_block_access(&conn, block_id, &authed)?;
+    let n = conn
+        .execute(
+            "UPDATE blocks SET archived_at = datetime('now') WHERE id = ?1 AND archived_at IS NULL",
+            [block_id],
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if n == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn restore_block(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(block_id): Path<i64>,
+) -> Result<Json<BlockResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_block_access(&conn, block_id, &authed)?;
+    let n = conn
+        .execute(
+            "UPDATE blocks SET archived_at = NULL WHERE id = ?1 AND archived_at IS NOT NULL",
+            [block_id],
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if n == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let block = load_block(&conn, block_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(block))
 }
 
@@ -3804,7 +3931,7 @@ async fn save_session_template(
          SELECT ?1, b.exercise_id, b.exercise_name, b.muscle_group, b.block_type,
                 (SELECT COUNT(*) FROM sets st WHERE st.block_id = b.id),
                 b.sort_order
-         FROM blocks b WHERE b.session_id = ?2 ORDER BY b.sort_order, b.id",
+         FROM blocks b WHERE b.session_id = ?2 AND b.archived_at IS NULL ORDER BY b.sort_order, b.id",
         (template_id, session_id),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -3830,6 +3957,9 @@ struct UserSummary {
     phone: Option<String>,
     role: String,
     is_admin: bool,
+    default_weight_unit: String,
+    default_rest_sec: i64,
+    warn_minutes: i64,
 }
 
 #[derive(Deserialize)]
@@ -3854,6 +3984,9 @@ struct UpdateMeRequest {
     phone: Option<String>,
     current_password: Option<String>,
     new_password: Option<String>,
+    default_weight_unit: Option<String>,
+    default_rest_sec: Option<i64>,
+    warn_minutes: Option<i64>,
 }
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
@@ -3948,7 +4081,8 @@ fn extract_auth_user(
     };
     let token_hash = sha256_hex(&token);
     db.query_row(
-        "SELECT u.id, u.name, u.email, u.phone, u.role, u.is_admin
+        "SELECT u.id, u.name, u.email, u.phone, u.role, u.is_admin,
+                u.default_weight_unit, u.default_rest_sec, u.warn_minutes
          FROM auth_sessions a JOIN users u ON u.id = a.user_id
          WHERE a.token_hash = ?1 AND a.expires_at > datetime('now')",
         [token_hash],
@@ -3960,6 +4094,9 @@ fn extract_auth_user(
                 phone: row.get(3)?,
                 role: row.get(4)?,
                 is_admin: row.get::<_, i64>(5)? != 0,
+                default_weight_unit: row.get(6)?,
+                default_rest_sec: row.get(7)?,
+                warn_minutes: row.get(8)?,
             })
         },
     )
@@ -3991,7 +4128,9 @@ fn clear_cookie() -> HeaderValue {
 
 fn load_user_summary(db: &rusqlite::Connection, user_id: i64) -> Result<Option<UserSummary>, ApiError> {
     db.query_row(
-        "SELECT id, name, email, phone, role, is_admin FROM users WHERE id = ?1",
+        "SELECT id, name, email, phone, role, is_admin,
+                default_weight_unit, default_rest_sec, warn_minutes
+         FROM users WHERE id = ?1",
         [user_id],
         |row| {
             Ok(UserSummary {
@@ -4001,6 +4140,9 @@ fn load_user_summary(db: &rusqlite::Connection, user_id: i64) -> Result<Option<U
                 phone: row.get(3)?,
                 role: row.get(4)?,
                 is_admin: row.get::<_, i64>(5)? != 0,
+                default_weight_unit: row.get(6)?,
+                default_rest_sec: row.get(7)?,
+                warn_minutes: row.get(8)?,
             })
         },
     )
@@ -4199,6 +4341,36 @@ async fn auth_update_me(
     if let Some(hash) = &new_hash {
         conn.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2", (hash, user.id))
             .map_err(|_| db_error())?;
+    }
+    if let Some(unit) = payload.default_weight_unit.as_deref().map(str::trim) {
+        if !is_valid_weight_unit(unit) {
+            return Err(api_error(StatusCode::BAD_REQUEST, "default_weight_unit must be lb or kg"));
+        }
+        conn.execute(
+            "UPDATE users SET default_weight_unit = ?1 WHERE id = ?2",
+            (unit, user.id),
+        )
+        .map_err(|_| db_error())?;
+    }
+    if let Some(rest_sec) = payload.default_rest_sec {
+        if rest_sec < 5 {
+            return Err(api_error(StatusCode::BAD_REQUEST, "default_rest_sec must be at least 5"));
+        }
+        conn.execute(
+            "UPDATE users SET default_rest_sec = ?1 WHERE id = ?2",
+            (rest_sec, user.id),
+        )
+        .map_err(|_| db_error())?;
+    }
+    if let Some(warn_min) = payload.warn_minutes {
+        if warn_min < 1 {
+            return Err(api_error(StatusCode::BAD_REQUEST, "warn_minutes must be at least 1"));
+        }
+        conn.execute(
+            "UPDATE users SET warn_minutes = ?1 WHERE id = ?2",
+            (warn_min, user.id),
+        )
+        .map_err(|_| db_error())?;
     }
     let updated = load_user_summary(&conn, user.id)?.ok_or_else(db_error)?;
     Ok(Json(updated))
@@ -4683,6 +4855,9 @@ async fn admin_purge_flagged(
 struct StatsQuery {
     unit: Option<String>,
     date: Option<String>,
+    exercise: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -4695,6 +4870,47 @@ struct BestWeight {
 }
 
 #[derive(Serialize)]
+struct WeeklyStat {
+    week_start: String,
+    workouts: i64,
+    completed_sets: i64,
+    volume: f64,
+}
+
+#[derive(Serialize)]
+struct MonthlyStat {
+    month: String,
+    workouts: i64,
+    completed_sets: i64,
+    volume: f64,
+}
+
+#[derive(Serialize)]
+struct YearlyStat {
+    year: String,
+    workouts: i64,
+    completed_sets: i64,
+    volume: f64,
+}
+
+#[derive(Serialize)]
+struct MuscleGroupStat {
+    muscle_group: String,
+    sets: i64,
+}
+
+#[derive(Serialize)]
+struct ProgressionPoint {
+    session_date: String,
+    session_id: i64,
+    max_weight: f64,
+    est_1rm: f64,
+    volume: f64,
+    best_reps: Option<i64>,
+    sets: i64,
+}
+
+#[derive(Serialize)]
 struct StatsResponse {
     unit: String,
     total_workouts: i64,
@@ -4703,11 +4919,43 @@ struct StatsResponse {
     weekly_streak: i64,
     completed_sets: i64,
     best_weights: Vec<BestWeight>,
+    weekly_activity: Vec<WeeklyStat>,
+    monthly_activity: Vec<MonthlyStat>,
+    yearly_activity: Vec<YearlyStat>,
+    muscle_groups: Vec<MuscleGroupStat>,
+    exercises: Vec<String>,
+    progression_exercise: Option<String>,
+    progression: Vec<ProgressionPoint>,
 }
 
 /// Monday-based week index for a day number (1970-01-01 was a Thursday).
 fn week_index(day: i64) -> i64 {
     (day + 3).div_euclid(7)
+}
+
+fn day_to_iso(day: i64) -> String {
+    let (y, m, d) = civil_from_days(day);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn shift_year_month(year: i64, month: i64, delta_months: i64) -> (i64, i64) {
+    let total = year * 12 + (month - 1) + delta_months;
+    (total.div_euclid(12), total.rem_euclid(12) + 1)
+}
+
+fn estimate_1rm(weight: f64, reps: Option<i64>) -> f64 {
+    match reps {
+        Some(r) if r > 1 => weight * (1.0 + r as f64 / 30.0),
+        _ => weight,
+    }
+}
+
+fn to_unit(in_lb: f64, unit: &str) -> f64 {
+    if unit == "kg" {
+        round_1(in_lb / LB_PER_KG)
+    } else {
+        round_1(in_lb)
+    }
 }
 
 async fn get_stats(
@@ -4741,25 +4989,107 @@ async fn get_stats(
     let week_start = today_day - (today_day + 3).rem_euclid(7);
     let week_end = week_start + 6;
     let month_prefix = today[..7].to_string();
+    let current_week = week_index(today_day);
 
-    let dates: Vec<String> = {
+    let start_date = match query.start_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            if !is_valid_date(s) {
+                return Err(api_error(StatusCode::BAD_REQUEST, "start_date must be YYYY-MM-DD"));
+            }
+            Some(s.to_string())
+        }
+        None => None,
+    };
+    let end_date = match query.end_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            if !is_valid_date(s) {
+                return Err(api_error(StatusCode::BAD_REQUEST, "end_date must be YYYY-MM-DD"));
+            }
+            Some(s.to_string())
+        }
+        None => None,
+    };
+    let has_custom_range = start_date.is_some() || end_date.is_some();
+
+    let all_dates: Vec<String> = {
         let mut stmt = conn
-            .prepare("SELECT session_date FROM sessions WHERE user_id = ?1 AND archived_at IS NULL")
+            .prepare("SELECT COALESCE(NULLIF(session_date, ''), substr(created_at, 1, 10)) FROM sessions WHERE user_id = ?1 AND archived_at IS NULL")
             .map_err(|_| db_error())?;
         let rows = stmt
-            .query_map([user.id], |r| r.get::<_, Option<String>>(0))
+            .query_map([user.id], |r| r.get::<_, String>(0))
             .map_err(|_| db_error())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| db_error())?;
-        rows.into_iter().flatten().collect()
+        rows
     };
-    let total_workouts: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sessions WHERE user_id = ?1 AND archived_at IS NULL",
-            [user.id],
-            |r| r.get(0),
-        )
-        .map_err(|_| db_error())?;
+
+    let in_range = |d_str: &str| -> bool {
+        if let Some(sd) = &start_date {
+            if d_str < sd.as_str() {
+                return false;
+            }
+        }
+        if let Some(ed) = &end_date {
+            if d_str > ed.as_str() {
+                return false;
+            }
+        }
+        true
+    };
+
+    let dates: Vec<String> = all_dates.into_iter().filter(|d_str| in_range(d_str)).collect();
+    let total_workouts = dates.len() as i64;
+
+    let mut weekly_map: std::collections::BTreeMap<i64, (i64, i64, f64)> = std::collections::BTreeMap::new();
+    let mut monthly_map: std::collections::BTreeMap<String, (i64, i64, f64)> = std::collections::BTreeMap::new();
+    let mut yearly_map: std::collections::BTreeMap<String, (i64, i64, f64)> = std::collections::BTreeMap::new();
+
+    if has_custom_range {
+        let min_data_date = dates.iter().min().cloned();
+        let effective_start = match (&start_date, &min_data_date) {
+            (Some(sd), Some(md)) if sd == "1970-01-01" => md.clone(),
+            (Some(sd), Some(md)) if sd < md && (days_from_civil(y, m, d) - parse_date(sd).map(|(sy, sm, sd_d)| days_from_civil(sy, sm, sd_d)).unwrap_or(0)) > 400 => md.clone(),
+            (Some(sd), _) => sd.clone(),
+            (None, Some(md)) => md.clone(),
+            (None, None) => today.clone(),
+        };
+        let effective_end = end_date.clone().unwrap_or_else(|| today.clone());
+        if let (Some((sy, sm, sd_d)), Some((ey, em, ed_d))) = (parse_date(&effective_start), parse_date(&effective_end)) {
+            let s_day = days_from_civil(sy, sm, sd_d);
+            let e_day = days_from_civil(ey, em, ed_d);
+            if s_day <= e_day {
+                let sw = week_index(s_day);
+                let ew = week_index(e_day);
+                let start_w = if ew - sw > 260 { ew - 260 } else { sw };
+                for wi in start_w..=ew {
+                    weekly_map.insert(wi, (0, 0, 0.0));
+                }
+                let mut cur_y = sy;
+                let mut cur_m = sm;
+                let mut count = 0;
+                while (cur_y < ey || (cur_y == ey && cur_m <= em)) && count < 120 {
+                    monthly_map.insert(format!("{cur_y:04}-{cur_m:02}"), (0, 0, 0.0));
+                    let next = shift_year_month(cur_y, cur_m, 1);
+                    cur_y = next.0;
+                    cur_m = next.1;
+                    count += 1;
+                }
+                for yy in sy..=ey {
+                    yearly_map.insert(format!("{yy:04}"), (0, 0, 0.0));
+                }
+            }
+        }
+    } else {
+        // Default: last 12 weeks and last 6 months.
+        for offset in (0..12).rev() {
+            weekly_map.insert(current_week - offset, (0, 0, 0.0));
+        }
+        for offset in (0..6).rev() {
+            let (my, mm) = shift_year_month(y, m, -offset);
+            monthly_map.insert(format!("{my:04}-{mm:02}"), (0, 0, 0.0));
+        }
+        yearly_map.insert(format!("{y:04}"), (0, 0, 0.0));
+    }
 
     let mut this_week = 0;
     let mut this_month = 0;
@@ -4770,15 +5100,33 @@ async fn get_stats(
             if day >= week_start && day <= week_end {
                 this_week += 1;
             }
-            weeks.insert(week_index(day));
+            let wi = week_index(day);
+            weeks.insert(wi);
+            if let Some(entry) = weekly_map.get_mut(&wi) {
+                entry.0 += 1;
+            }
         }
         if date.starts_with(&month_prefix) {
             this_month += 1;
         }
+        if date.len() >= 7 {
+            if let Some(entry) = monthly_map.get_mut(&date[..7]) {
+                entry.0 += 1;
+            }
+        }
+        if date.len() >= 4 {
+            let yr = date[..4].to_string();
+            if has_custom_range {
+                if let Some(entry) = yearly_map.get_mut(&yr) {
+                    entry.0 += 1;
+                }
+            } else {
+                yearly_map.entry(yr).or_insert((0, 0, 0.0)).0 += 1;
+            }
+        }
     }
     // Streak: consecutive weeks with >= 1 workout, ending this week (or last week if
     // this week has none yet, so an unfinished week doesn't break the streak).
-    let current_week = week_index(today_day);
     let mut cursor = if weeks.contains(&current_week) {
         current_week
     } else {
@@ -4790,61 +5138,159 @@ async fn get_stats(
         cursor -= 1;
     }
 
-    let completed_sets: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sets st
-             JOIN blocks b ON b.id = st.block_id
-             JOIN sessions s ON s.id = b.session_id
-             WHERE s.user_id = ?1 AND s.archived_at IS NULL AND st.completed = 1",
-            [user.id],
-            |r| r.get(0),
-        )
-        .map_err(|_| db_error())?;
-
-    // Best weight per exercise: heaviest set that is completed, or has both weight and reps.
-    // Compared in lb, reported in the requested unit.
+    // Load all non-archived sets once and compute completed count, weekly/monthly volume,
+    // 30-day muscle balance, best weights, exercise list, and per-exercise progression.
+    let mut completed_sets: i64 = 0;
+    let mut muscle_counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     let mut best: std::collections::HashMap<String, (String, f64, Option<i64>, String)> = std::collections::HashMap::new();
+    let mut exercise_display: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    // Map: lower_exercise_name -> (session_date, session_id) -> (max_lb, best_reps, best_1rm_lb, vol_lb, sets)
+    let mut per_ex_sessions: std::collections::HashMap<
+        String,
+        std::collections::BTreeMap<(String, i64), (f64, Option<i64>, f64, f64, i64)>,
+    > = std::collections::HashMap::new();
+    let muscle_window_start = today_day - 29;
+
     {
         let mut stmt = conn
             .prepare(
-                "SELECT b.exercise_name, st.weight, st.reps, b.weight_unit, s.session_date
+                "SELECT s.id, COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)),
+                        b.exercise_name, b.muscle_group, b.weight_unit,
+                        st.weight, st.reps, st.completed
                  FROM sets st
                  JOIN blocks b ON b.id = st.block_id
                  JOIN sessions s ON s.id = b.session_id
-                 WHERE s.user_id = ?1 AND s.archived_at IS NULL
-                   AND st.weight IS NOT NULL AND st.weight > 0
-                   AND (st.completed = 1 OR st.reps IS NOT NULL)",
+                 WHERE s.user_id = ?1 AND s.archived_at IS NULL AND b.archived_at IS NULL",
             )
             .map_err(|_| db_error())?;
         let rows = stmt
             .query_map([user.id], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, f64>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<f64>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, i64>(7)? != 0,
                 ))
             })
             .map_err(|_| db_error())?;
+
         for row in rows {
-            let (name, weight, reps, set_unit, date) = row.map_err(|_| db_error())?;
-            let in_lb = if set_unit == "kg" { weight * LB_PER_KG } else { weight };
-            let key = name.trim().to_lowercase();
-            let better = match best.get(&key) {
-                Some((_, prev, _, prev_date)) => in_lb > *prev + 1e-9 || ((in_lb - *prev).abs() <= 1e-9 && date > *prev_date),
-                None => true,
-            };
-            if better {
-                best.insert(key, (name.trim().to_string(), in_lb, reps, date));
+            let (session_id, date, name, muscle_group, set_unit, weight, reps, completed) =
+                row.map_err(|_| db_error())?;
+            if !in_range(&date) {
+                continue;
+            }
+            let parsed_day = parse_date(&date).map(|(yy, mm, dd)| days_from_civil(yy, mm, dd));
+            let counted_for_volume = completed || reps.is_some();
+
+            if completed {
+                completed_sets += 1;
+                if let Some(day) = parsed_day {
+                    if let Some(entry) = weekly_map.get_mut(&week_index(day)) {
+                        entry.1 += 1;
+                    }
+                }
+                if date.len() >= 7 {
+                    if let Some(entry) = monthly_map.get_mut(&date[..7]) {
+                        entry.1 += 1;
+                    }
+                }
+                if date.len() >= 4 {
+                    let yr = date[..4].to_string();
+                    if has_custom_range {
+                        if let Some(entry) = yearly_map.get_mut(&yr) {
+                            entry.1 += 1;
+                        }
+                    } else {
+                        yearly_map.entry(yr).or_insert((0, 0, 0.0)).1 += 1;
+                    }
+                }
+            }
+
+            if let Some(day) = parsed_day {
+                let in_muscle_window = if has_custom_range {
+                    true
+                } else {
+                    day >= muscle_window_start && day <= today_day
+                };
+                if in_muscle_window && (completed || (weight.is_some() && reps.is_some())) {
+                    if let Some(mg) = muscle_group.as_deref() {
+                        for tag in mg.split(',').map(str::trim).filter(|g| !g.is_empty()) {
+                            *muscle_counts.entry(tag.to_lowercase()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+
+            if let Some(w) = weight {
+                if w > 0.0 && counted_for_volume {
+                    let in_lb = if set_unit == "kg" { w * LB_PER_KG } else { w };
+                    let vol_lb = in_lb * reps.unwrap_or(0).max(0) as f64;
+
+                    if let Some(day) = parsed_day {
+                        if let Some(entry) = weekly_map.get_mut(&week_index(day)) {
+                            entry.2 += vol_lb;
+                        }
+                    }
+                    if date.len() >= 7 {
+                        if let Some(entry) = monthly_map.get_mut(&date[..7]) {
+                            entry.2 += vol_lb;
+                        }
+                    }
+                    if date.len() >= 4 {
+                        let yr = date[..4].to_string();
+                        if has_custom_range {
+                            if let Some(entry) = yearly_map.get_mut(&yr) {
+                                entry.2 += vol_lb;
+                            }
+                        } else {
+                            yearly_map.entry(yr).or_insert((0, 0, 0.0)).2 += vol_lb;
+                        }
+                    }
+
+                    let trimmed = name.trim().to_string();
+                    let key = trimmed.to_lowercase();
+                    exercise_display.entry(key.clone()).or_insert_with(|| trimmed.clone());
+
+                    let better = match best.get(&key) {
+                        Some((_, prev, _, prev_date)) => {
+                            in_lb > *prev + 1e-9 || ((in_lb - *prev).abs() <= 1e-9 && date > *prev_date)
+                        }
+                        None => true,
+                    };
+                    if better {
+                        best.insert(key.clone(), (trimmed.clone(), in_lb, reps, date.clone()));
+                    }
+
+                    let est_1rm_lb = estimate_1rm(in_lb, reps);
+                    let pt = per_ex_sessions
+                        .entry(key)
+                        .or_default()
+                        .entry((date, session_id))
+                        .or_insert((0.0, None, 0.0, 0.0, 0));
+                    if in_lb > pt.0 + 1e-9 || ((in_lb - pt.0).abs() <= 1e-9 && reps.unwrap_or(0) > pt.1.unwrap_or(0)) {
+                        pt.0 = in_lb;
+                        pt.1 = reps;
+                    }
+                    if est_1rm_lb > pt.2 {
+                        pt.2 = est_1rm_lb;
+                    }
+                    pt.3 += vol_lb;
+                    pt.4 += 1;
+                }
             }
         }
     }
+
     let mut best_weights: Vec<BestWeight> = best
         .into_values()
         .map(|(exercise_name, in_lb, reps, session_date)| BestWeight {
             exercise_name,
-            weight: if unit == "kg" { round_1(in_lb / LB_PER_KG) } else { round_1(in_lb) },
+            weight: to_unit(in_lb, &unit),
             unit: unit.clone(),
             reps,
             session_date,
@@ -4858,6 +5304,84 @@ async fn get_stats(
     });
     best_weights.truncate(10);
 
+    let weekly_activity: Vec<WeeklyStat> = weekly_map
+        .into_iter()
+        .map(|(wi, (workouts, completed_sets, vol_lb))| WeeklyStat {
+            // Monday of week wi: inverse of week_index(day) = (day + 3) / 7
+            week_start: day_to_iso(wi * 7 - 3),
+            workouts,
+            completed_sets,
+            volume: to_unit(vol_lb, &unit),
+        })
+        .collect();
+
+    let monthly_activity: Vec<MonthlyStat> = monthly_map
+        .into_iter()
+        .map(|(month, (workouts, completed_sets, vol_lb))| MonthlyStat {
+            month,
+            workouts,
+            completed_sets,
+            volume: to_unit(vol_lb, &unit),
+        })
+        .collect();
+
+    let yearly_activity: Vec<YearlyStat> = yearly_map
+        .into_iter()
+        .map(|(year, (workouts, completed_sets, vol_lb))| YearlyStat {
+            year,
+            workouts,
+            completed_sets,
+            volume: to_unit(vol_lb, &unit),
+        })
+        .collect();
+
+    let mut muscle_groups: Vec<MuscleGroupStat> = muscle_counts
+        .into_iter()
+        .map(|(muscle_group, sets)| MuscleGroupStat { muscle_group, sets })
+        .collect();
+    muscle_groups.sort_by(|a, b| b.sets.cmp(&a.sets).then_with(|| a.muscle_group.cmp(&b.muscle_group)));
+
+    let mut exercises: Vec<String> = exercise_display.values().cloned().collect();
+    exercises.sort_by_key(|a| a.to_lowercase());
+
+    // Pick requested exercise (case-insensitive), or default to the one with the most logged sessions.
+    let requested_key = query
+        .exercise
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let chosen_key = match requested_key {
+        Some(k) if per_ex_sessions.contains_key(&k) => Some(k),
+        _ => per_ex_sessions
+            .iter()
+            .max_by(|(ka, va), (kb, vb)| {
+                va.len()
+                    .cmp(&vb.len())
+                    .then_with(|| kb.cmp(ka))
+            })
+            .map(|(k, _)| k.clone()),
+    };
+
+    let progression_exercise = chosen_key.as_ref().and_then(|k| exercise_display.get(k).cloned());
+    let progression: Vec<ProgressionPoint> = chosen_key
+        .and_then(|k| per_ex_sessions.remove(&k))
+        .map(|map| {
+            map.into_iter()
+                .map(|((session_date, session_id), (max_lb, best_reps, est_1rm_lb, vol_lb, sets))| {
+                    ProgressionPoint {
+                        session_date,
+                        session_id,
+                        max_weight: to_unit(max_lb, &unit),
+                        est_1rm: to_unit(est_1rm_lb, &unit),
+                        volume: to_unit(vol_lb, &unit),
+                        best_reps,
+                        sets,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(Json(StatsResponse {
         unit,
         total_workouts,
@@ -4866,6 +5390,450 @@ async fn get_stats(
         weekly_streak,
         completed_sets,
         best_weights,
+        weekly_activity,
+        monthly_activity,
+        yearly_activity,
+        muscle_groups,
+        exercises,
+        progression_exercise,
+        progression,
+    }))
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct ImportedSet {
+    weight: Option<f64>,
+    reps: Option<i32>,
+    duration_sec: Option<i32>,
+    distance_m: Option<f64>,
+    calories: Option<i32>,
+    completed: bool,
+    notes: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct ImportedBlock {
+    exercise_name: String,
+    block_type: String,
+    weight_unit: String,
+    notes: Option<String>,
+    sets: Vec<ImportedSet>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct ImportedSession {
+    session_date: String,
+    title: String,
+    notes: Option<String>,
+    weight_unit: String,
+    blocks: Vec<ImportedBlock>,
+}
+
+#[derive(Serialize)]
+struct ParseTrainHeroicResponse {
+    sessions: Vec<ImportedSession>,
+    total_rows: usize,
+    total_sets: usize,
+}
+
+#[derive(Deserialize)]
+struct ImportTrainHeroicBatchRequest {
+    sessions: Vec<ImportedSession>,
+}
+
+#[derive(Serialize)]
+struct ImportTrainHeroicBatchResponse {
+    imported_sessions: usize,
+    skipped_sessions: usize,
+    imported_blocks: usize,
+    imported_sets: usize,
+}
+
+#[derive(Deserialize)]
+struct TrainHeroicRow {
+    #[serde(rename = "WorkoutTitle")]
+    workout_title: Option<String>,
+    #[serde(rename = "ScheduledDate")]
+    scheduled_date: Option<String>,
+    #[serde(rename = "RescheduledDate")]
+    rescheduled_date: Option<String>,
+    #[serde(rename = "WorkoutNotes")]
+    workout_notes: Option<String>,
+    #[serde(rename = "BlockInstructions")]
+    block_instructions: Option<String>,
+    #[serde(rename = "BlockNotes")]
+    block_notes: Option<String>,
+    #[serde(rename = "ExerciseTitle")]
+    exercise_title: Option<String>,
+    #[serde(rename = "ExerciseData")]
+    exercise_data: Option<String>,
+    #[serde(rename = "ExerciseNotes")]
+    exercise_notes: Option<String>,
+}
+
+fn strip_unit_tokens(s: &str) -> (Vec<&str>, Vec<&str>) {
+    let mut nums = Vec::new();
+    let mut units = Vec::new();
+    for raw_tok in s.split(|c: char| c == ',' || c.is_whitespace()) {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.chars().all(|c| c.is_ascii_digit() || c == '.') && tok.chars().any(|c| c.is_ascii_digit()) {
+            nums.push(tok);
+        } else {
+            units.push(tok);
+        }
+    }
+    (nums, units)
+}
+
+fn parse_trainheroic_exercise_data(raw: &str) -> (String, String, Vec<ImportedSet>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "x" {
+        return ("strength".to_string(), "lb".to_string(), Vec::new());
+    }
+
+    let (left_str, right_str) = match trimmed.split_once('x') {
+        Some((l, r)) => (l.trim(), r.trim()),
+        None => (trimmed, ""),
+    };
+
+    let (left_nums, left_units) = strip_unit_tokens(left_str);
+    let (right_nums, right_units) = strip_unit_tokens(right_str);
+
+    let left_unit = left_units.first().map(|u| u.to_lowercase()).unwrap_or_default();
+    let right_unit = right_units.first().map(|u| u.to_lowercase()).unwrap_or_default();
+
+    let weight_unit = if right_unit == "kilogram" || right_unit == "kg" {
+        "kg".to_string()
+    } else {
+        "lb".to_string()
+    };
+
+    let is_conditioning = matches!(
+        left_unit.as_str(),
+        "meter" | "yard" | "foot" | "second" | "time"
+    ) || matches!(
+        right_unit.as_str(),
+        "time" | "second" | "calorie" | "meter"
+    );
+
+    let block_type = if is_conditioning {
+        "conditioning".to_string()
+    } else {
+        "strength".to_string()
+    };
+
+    let count = left_nums.len().max(right_nums.len());
+    if count == 0 {
+        return (block_type, weight_unit, Vec::new());
+    }
+
+    let is_weight_unit = right_unit.is_empty()
+        || right_unit == "pound"
+        || right_unit == "lb"
+        || right_unit == "kilogram"
+        || right_unit == "kg";
+
+    let mut sets = Vec::with_capacity(count);
+    for i in 0..count {
+        let l_val = left_nums.get(i).and_then(|s| s.parse::<f64>().ok());
+        let r_val = right_nums.get(i).and_then(|s| s.parse::<f64>().ok());
+
+        let mut reps: Option<i32> = None;
+        let mut weight: Option<f64> = None;
+        let mut duration_sec: Option<i32> = None;
+        let mut distance_m: Option<f64> = None;
+        let mut calories: Option<i32> = None;
+        let mut note_parts: Vec<String> = Vec::new();
+
+        if let Some(lv) = l_val {
+            match left_unit.as_str() {
+                "meter" => distance_m = Some(lv),
+                "yard" => distance_m = Some(round_1(lv * 0.9144)),
+                "foot" => distance_m = Some(round_1(lv * 0.3048)),
+                "second" | "time" => duration_sec = Some(lv.round() as i32),
+                "pound" => weight = Some(lv),
+                _ => reps = Some(lv.round() as i32),
+            }
+        }
+
+        if let Some(rv) = r_val {
+            if is_weight_unit && weight.is_none() {
+                weight = Some(rv);
+            } else if right_unit == "time" || right_unit == "second" {
+                duration_sec = Some(rv.round() as i32);
+            } else if right_unit == "calorie" {
+                calories = Some(rv.round() as i32);
+            } else if right_unit == "meter" {
+                distance_m = Some(rv);
+            } else if right_unit == "percent" {
+                note_parts.push(format!("{rv}%"));
+            } else if right_unit == "rpe" {
+                note_parts.push(format!("RPE {rv}"));
+            } else if !right_unit.is_empty() {
+                note_parts.push(format!("{rv} {right_unit}"));
+            }
+        }
+
+        let notes = if note_parts.is_empty() {
+            None
+        } else {
+            Some(note_parts.join(", "))
+        };
+
+        sets.push(ImportedSet {
+            weight,
+            reps,
+            duration_sec,
+            distance_m,
+            calories,
+            completed: true,
+            notes,
+        });
+    }
+
+    (block_type, weight_unit, sets)
+}
+
+async fn import_trainheroic_parse(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> Result<Json<ParseTrainHeroicResponse>, ApiError> {
+    {
+        let conn = state.db.lock().await;
+        extract_auth_user(&headers, &conn)
+            .map_err(|_| db_error())?
+            .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    }
+
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .flexible(true)
+        .from_reader(body.as_bytes());
+
+    let mut session_map: std::collections::BTreeMap<(String, String), ImportedSession> =
+        std::collections::BTreeMap::new();
+    let mut total_rows = 0usize;
+    let mut total_sets = 0usize;
+
+    for result in reader.deserialize::<TrainHeroicRow>() {
+        let row = result.map_err(|e| {
+            api_error(StatusCode::BAD_REQUEST, &format!("Invalid CSV format: {e}"))
+        })?;
+        total_rows += 1;
+
+        let resched = row.rescheduled_date.as_deref().map(str::trim).unwrap_or("");
+        let sched = row.scheduled_date.as_deref().map(str::trim).unwrap_or("");
+        let session_date = if is_valid_date(resched) {
+            resched.to_string()
+        } else if is_valid_date(sched) {
+            sched.to_string()
+        } else {
+            continue;
+        };
+
+        let exercise_name = match row.exercise_title.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => continue,
+        };
+
+        let title = match row.workout_title.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => "Imported Workout".to_string(),
+        };
+
+        let workout_notes = row
+            .workout_notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut note_chunks: Vec<String> = Vec::new();
+        for opt in [
+            row.exercise_notes.as_deref(),
+            row.block_notes.as_deref(),
+            row.block_instructions.as_deref(),
+        ] {
+            if let Some(s) = opt.map(str::trim).filter(|s| !s.is_empty()) {
+                if !note_chunks.iter().any(|existing| existing == s) {
+                    note_chunks.push(s.to_string());
+                }
+            }
+        }
+        let block_notes = if note_chunks.is_empty() {
+            None
+        } else {
+            Some(note_chunks.join("\n\n"))
+        };
+
+        let (block_type, weight_unit, sets) =
+            parse_trainheroic_exercise_data(row.exercise_data.as_deref().unwrap_or(""));
+        total_sets += sets.len();
+
+        let entry = session_map
+            .entry((session_date.clone(), title.clone()))
+            .or_insert_with(|| ImportedSession {
+                session_date,
+                title,
+                notes: workout_notes.clone(),
+                weight_unit: weight_unit.clone(),
+                blocks: Vec::new(),
+            });
+
+        if entry.notes.is_none() && workout_notes.is_some() {
+            entry.notes = workout_notes;
+        }
+        if weight_unit == "kg" {
+            entry.weight_unit = "kg".to_string();
+        }
+
+        entry.blocks.push(ImportedBlock {
+            exercise_name,
+            block_type,
+            weight_unit,
+            notes: block_notes,
+            sets,
+        });
+    }
+
+    let sessions: Vec<ImportedSession> = session_map.into_values().collect();
+    Ok(Json(ParseTrainHeroicResponse {
+        sessions,
+        total_rows,
+        total_sets,
+    }))
+}
+
+async fn import_trainheroic_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<ImportTrainHeroicBatchRequest>,
+) -> Result<Json<ImportTrainHeroicBatchResponse>, ApiError> {
+    let mut conn = state.db.lock().await;
+    let user = extract_auth_user(&headers, &conn)
+        .map_err(|_| db_error())?
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+
+    let tx = conn.transaction().map_err(|_| db_error())?;
+
+    let mut imported_sessions = 0usize;
+    let mut skipped_sessions = 0usize;
+    let mut imported_blocks = 0usize;
+    let mut imported_sets = 0usize;
+
+    for sess in payload.sessions {
+        let existing_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM sessions WHERE user_id = ?1 AND session_date = ?2 AND title = ?3 AND archived_at IS NULL LIMIT 1",
+                (user.id, &sess.session_date, &sess.title),
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| db_error())?;
+
+        if existing_id.is_some() {
+            skipped_sessions += 1;
+            continue;
+        }
+
+        let unit = if sess.weight_unit == "kg" { "kg" } else { "lb" };
+        tx.execute(
+            "INSERT INTO sessions (user_id, created_by, title, notes, session_date, weight_unit)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (
+                user.id,
+                user.id,
+                &sess.title,
+                &sess.notes,
+                &sess.session_date,
+                unit,
+            ),
+        )
+        .map_err(|_| db_error())?;
+        let session_id = tx.last_insert_rowid();
+        imported_sessions += 1;
+
+        for (idx, block) in sess.blocks.into_iter().enumerate() {
+            let ex_row: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT id, muscle_group FROM exercises WHERE LOWER(name) = LOWER(?1) LIMIT 1",
+                    [&block.exercise_name],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| db_error())?;
+
+            let (exercise_id, muscle_group) = match ex_row {
+                Some((id, mg)) => (id, mg),
+                None => {
+                    let default_mg = "conditioning".to_string();
+                    tx.execute(
+                        "INSERT INTO exercises (name, muscle_group, equipment, is_custom) VALUES (?1, ?2, '', 1)",
+                        (&block.exercise_name, &default_mg),
+                    )
+                    .map_err(|_| db_error())?;
+                    (tx.last_insert_rowid(), default_mg)
+                }
+            };
+
+            let b_type = if block.block_type == "conditioning" {
+                "conditioning"
+            } else {
+                "strength"
+            };
+            let b_unit = if block.weight_unit == "kg" { "kg" } else { "lb" };
+
+            tx.execute(
+                "INSERT INTO blocks (session_id, exercise_name, block_type, notes, sort_order, exercise_id, muscle_group, weight_unit)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (
+                    session_id,
+                    &block.exercise_name,
+                    b_type,
+                    &block.notes,
+                    idx as i32,
+                    exercise_id,
+                    &muscle_group,
+                    b_unit,
+                ),
+            )
+            .map_err(|_| db_error())?;
+            let block_id = tx.last_insert_rowid();
+            imported_blocks += 1;
+
+            for (set_idx, s) in block.sets.into_iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO sets (block_id, set_number, weight, reps, duration_sec, distance_m, calories, completed, notes)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    (
+                        block_id,
+                        (set_idx + 1) as i32,
+                        s.weight,
+                        s.reps,
+                        s.duration_sec,
+                        s.distance_m,
+                        s.calories,
+                        if s.completed { 1 } else { 0 },
+                        &s.notes,
+                    ),
+                )
+                .map_err(|_| db_error())?;
+                imported_sets += 1;
+            }
+        }
+    }
+
+    tx.commit().map_err(|_| db_error())?;
+
+    Ok(Json(ImportTrainHeroicBatchResponse {
+        imported_sessions,
+        skipped_sessions,
+        imported_blocks,
+        imported_sets,
     }))
 }
 
@@ -4917,9 +5885,15 @@ pub fn create_app(db_path: &str) -> rusqlite::Result<Router> {
         .route("/api/template-schedule/{day}", put(set_template_schedule_day))
         .route("/api/sessions/{id}/save-template", post(save_session_template))
         .route("/api/sessions/{id}/restore", post(restore_session))
-        .route("/api/blocks/{id}", patch(update_block))
+        .route("/api/blocks/{id}", patch(update_block).delete(delete_block))
+        .route("/api/blocks/{id}/restore", post(restore_block))
         .route("/api/blocks/{id}/sets", post(create_set))
         .route("/api/sets/{id}", patch(update_set))
+        .route(
+            "/api/import/trainheroic/parse",
+            post(import_trainheroic_parse).layer(DefaultBodyLimit::max(15 * 1024 * 1024)),
+        )
+        .route("/api/import/trainheroic/batch", post(import_trainheroic_batch))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth_middleware));
 
     let app = public
