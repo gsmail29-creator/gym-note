@@ -1,0 +1,525 @@
+// API client for the gym-note Rust backend.
+//
+// The TypeScript types below mirror the serde structs in src/lib.rs exactly
+// (same field names, same nullability). Rust's Option<T> becomes "T | null"
+// in responses, and optional request fields can simply be left out.
+
+// ---------- Types ----------
+
+export type WeightUnit = "lb" | "kg";
+
+export const GOALS = ["full_body", "specific_day", "cardio", "custom"] as const;
+export type Goal = (typeof GOALS)[number];
+
+export const GOAL_LABELS: Record<Goal, string> = {
+  full_body: "Full Body",
+  specific_day: "Specific Day",
+  cardio: "Cardio & Conditioning",
+  custom: "Custom",
+};
+
+export const MUSCLE_GROUPS = [
+  "chest",
+  "back",
+  "legs",
+  "shoulders",
+  "biceps",
+  "triceps",
+  "core",
+  "conditioning",
+] as const;
+export type MuscleGroup = (typeof MUSCLE_GROUPS)[number];
+
+/** Mirrors Rust: SessionSummary (GET /api/sessions, POST/PATCH /api/sessions...). */
+export interface SessionSummary {
+  id: number;
+  user_id: number;
+  created_by: number | null;
+  subscription_id: number | null;
+  supervised: boolean;
+  title: string;
+  notes: string | null;
+  created_at: string; // SQLite datetime, UTC: "YYYY-MM-DD HH:MM:SS"
+  session_date: string; // "YYYY-MM-DD"
+  weight_unit: WeightUnit;
+  readiness_sleep: number | null; // 1..=5
+  readiness_energy: number | null; // 1..=5
+  readiness_stress: number | null; // 1..=5 (lower = calmer)
+  readiness_mood: number | null; // 1..=5
+  goal: Goal | null;
+}
+
+/** Mirrors Rust: SetResponse. */
+export interface WorkoutSet {
+  id: number;
+  set_number: number;
+  weight: number | null;
+  reps: number | null;
+  completed: boolean;
+  notes: string | null;
+}
+
+/** Mirrors Rust: LastTimeBlock (the most recent earlier time this exercise was done). */
+export interface LastTimeBlock {
+  session_id: number;
+  session_date: string; // "YYYY-MM-DD"
+  session_title: string;
+  weight_unit: WeightUnit;
+  notes: string | null;
+  sets: WorkoutSet[];
+}
+
+/** Mirrors Rust: BlockResponse. */
+export interface Block {
+  id: number;
+  exercise_name: string;
+  block_type: string; // "strength" | "conditioning"
+  exercise_id: number | null;
+  muscle_group: string | null;
+  weight_unit: WeightUnit; // per-exercise unit ("lb" | "kg")
+  notes: string | null; // overall exercise note (auto-syncs set notes)
+  sets: WorkoutSet[];
+  last_time: LastTimeBlock | null;
+}
+
+/** Mirrors Rust: SessionResponse (GET /api/sessions/{id}). */
+export interface SessionDetail extends SessionSummary {
+  blocks: Block[];
+}
+
+/** Mirrors Rust: CreateSessionRequest. Only "title" is required. */
+export interface CreateSessionRequest {
+  title: string;
+  notes?: string;
+  user_id?: number; // omitted -> backend uses the first (default) user
+  created_by?: number;
+  subscription_id?: number;
+  session_date?: string; // "YYYY-MM-DD", omitted -> today
+  weight_unit?: WeightUnit; // omitted -> "lb"
+  readiness_sleep?: number;
+  readiness_energy?: number;
+  readiness_stress?: number;
+  readiness_mood?: number;
+  goal?: Goal;
+  template_id?: number; // pre-populate from a template (not with copy_from_session_id)
+  copy_from_session_id?: number; // repeat a past session's exercises with empty sets
+}
+
+/** Mirrors Rust: UpdateSessionRequest (PATCH /api/sessions/{id}). */
+export interface UpdateSessionRequest {
+  title?: string;
+  notes?: string;
+  session_date?: string;
+  weight_unit?: WeightUnit;
+  readiness_sleep?: number;
+  readiness_energy?: number;
+  readiness_stress?: number;
+  readiness_mood?: number;
+  goal?: Goal;
+}
+
+/** Mirrors Rust: TemplateBlockResponse. */
+export interface TemplateBlock {
+  id: number;
+  exercise_id: number | null;
+  exercise_name: string;
+  muscle_group: string | null;
+  block_type: string;
+  default_sets: number;
+  sort_order: number;
+}
+
+/** Mirrors Rust: TemplateResponse. */
+export interface WorkoutTemplate {
+  id: number;
+  user_id: number | null;
+  name: string;
+  goal: Goal;
+  is_builtin: boolean;
+  created_at: string;
+  blocks: TemplateBlock[];
+}
+
+export interface CreateTemplateRequest {
+  name: string;
+  goal?: Goal;
+  user_id?: number;
+  blocks?: {
+    exercise_id?: number;
+    exercise_name?: string;
+    muscle_group?: string;
+    block_type?: BlockType;
+    default_sets?: number;
+  }[];
+}
+
+export type BlockType = "strength" | "conditioning";
+
+/** Mirrors Rust: CreateBlockRequest. Send exercise_name and/or exercise_id. */
+export interface CreateBlockRequest {
+  exercise_name?: string;
+  exercise_id?: number;
+  muscle_group?: string;
+  block_type: BlockType;
+  notes?: string;
+  sort_order?: number;
+  weight_unit?: WeightUnit; // omitted -> "lb"
+}
+
+/** Mirrors Rust: UpdateBlockRequest (PATCH /api/blocks/{id}). notes: "" clears. */
+export interface UpdateBlockRequest {
+  weight_unit?: WeightUnit;
+  convert_weights?: boolean; // when true and the unit changes, convert every set weight
+  notes?: string;
+}
+
+/** Mirrors Rust: CreateSetRequest. */
+export interface CreateSetRequest {
+  set_number?: number;
+  weight?: number;
+  reps?: number;
+  completed?: boolean;
+  notes?: string;
+}
+
+/** Mirrors Rust: UpdateSetRequest. notes: "" clears the note. */
+export interface UpdateSetRequest {
+  weight?: number;
+  reps?: number;
+  completed?: boolean;
+  notes?: string;
+}
+
+/** Mirrors Rust: ExerciseResponse. */
+export interface Exercise {
+  id: number;
+  name: string;
+  muscle_group: MuscleGroup;
+  equipment: string | null;
+  is_custom: boolean;
+  created_at: string;
+}
+
+/** Mirrors Rust: CreateExerciseRequest. */
+export interface CreateExerciseRequest {
+  name: string;
+  muscle_group: MuscleGroup;
+  equipment?: string;
+}
+
+/** Mirrors Rust: RecoveryCheckResponse. */
+export interface RecoveryCheck {
+  same_exercise_dates: string[];
+  same_muscle_dates: string[];
+  warning: string | null;
+}
+
+// ---------- Errors ----------
+
+/** A failed API call. status is 0 when the backend could not be reached at all. */
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+
+  /** True when the request never got a response from the Rust server. */
+  get isNetworkError(): boolean {
+    return this.status === 0;
+  }
+}
+
+// ---------- Low-level request helper ----------
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      // Send the HttpOnly session cookie with every request (incl. through the Vite proxy).
+      credentials: "include",
+    });
+  } catch {
+    // fetch() only throws when the server can't be reached (or the dev proxy
+    // couldn't connect to it).
+    throw new ApiError("Could not reach the gym-note backend.", 0);
+  }
+
+  if (!response.ok) {
+    // Vite's proxy answers 500/502/504 when the backend on port 3000 is down.
+    if ([500, 502, 503, 504].includes(response.status)) {
+      throw new ApiError(
+        "The gym-note backend returned a server error (is it running on port 3000?).",
+        response.status,
+      );
+    }
+    // Auth endpoints return { "error": "..." }; show that message when present.
+    const text = await response.text().catch(() => "");
+    let message = "";
+    try {
+      const parsed = text ? JSON.parse(text) : null;
+      if (parsed && typeof parsed.error === "string") message = parsed.error;
+    } catch {
+      // Not JSON: fall back to the generic message.
+    }
+    if (message) throw new ApiError(message, response.status);
+    if (response.status === 401) {
+      throw new ApiError("Please sign in again.", 401);
+    }
+    if (response.status === 409) {
+      throw new ApiError("That already exists (duplicate).", 409);
+    }
+    throw new ApiError("Request failed (" + response.status + " " + response.statusText + ").", response.status);
+  }
+
+  // 204 No Content (e.g. DELETE) has no body to parse.
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  const text = await response.text();
+  return (text === "" ? undefined : JSON.parse(text)) as T;
+}
+
+function query(params: Record<string, string | number | boolean | undefined>): string {
+  const q = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") q.set(key, String(value));
+  }
+  const s = q.toString();
+  return s ? "?" + s : "";
+}
+
+// ---------- Sessions ----------
+
+/** GET /api/sessions -> newest first. Optional filters: user_id, date, month, archived. */
+export function listSessions(
+  filters: { user_id?: number; date?: string; month?: string; archived?: boolean } = {},
+): Promise<SessionSummary[]> {
+  return request<SessionSummary[]>("GET", "/api/sessions" + query(filters));
+}
+
+/** POST /api/sessions -> 201 + the created session. user_id is optional. */
+export function createSession(body: CreateSessionRequest): Promise<SessionSummary> {
+  return request<SessionSummary>("POST", "/api/sessions", body);
+}
+
+/** GET /api/sessions/{id} -> session with its blocks and sets. */
+export function getSession(sessionId: number): Promise<SessionDetail> {
+  return request<SessionDetail>("GET", "/api/sessions/" + sessionId);
+}
+
+/** DELETE /api/sessions/{id} -> 204 No Content. Soft-archives the session (data is kept). */
+export function deleteSession(sessionId: number): Promise<void> {
+  return request<void>("DELETE", "/api/sessions/" + sessionId);
+}
+
+/** POST /api/sessions/{id}/restore -> 200 + the restored session summary. */
+export function restoreSession(sessionId: number): Promise<SessionSummary> {
+  return request<SessionSummary>("POST", "/api/sessions/" + sessionId + "/restore", {});
+}
+
+/** PATCH /api/sessions/{id} -> updated session summary. */
+export function updateSession(sessionId: number, body: UpdateSessionRequest): Promise<SessionSummary> {
+  return request<SessionSummary>("PATCH", "/api/sessions/" + sessionId, body);
+}
+
+// ---------- Blocks & sets ----------
+
+/** POST /api/sessions/{id}/blocks -> 201 + the new block (sets: []). */
+export function createBlock(sessionId: number, body: CreateBlockRequest): Promise<Block> {
+  return request<Block>("POST", "/api/sessions/" + sessionId + "/blocks", body);
+}
+
+/** PATCH /api/blocks/{id} -> the updated block (with its sets). */
+export function updateBlock(blockId: number, body: UpdateBlockRequest): Promise<Block> {
+  return request<Block>("PATCH", "/api/blocks/" + blockId, body);
+}
+
+/** POST /api/blocks/{id}/sets -> 201 + the new set. */
+export function createSet(blockId: number, body: CreateSetRequest): Promise<WorkoutSet> {
+  return request<WorkoutSet>("POST", "/api/blocks/" + blockId + "/sets", body);
+}
+
+/** PATCH /api/sets/{id} -> the updated set. Only the fields you send change. */
+export function updateSet(setId: number, body: UpdateSetRequest): Promise<WorkoutSet> {
+  return request<WorkoutSet>("PATCH", "/api/sets/" + setId, body);
+}
+
+// ---------- Exercise library & recovery ----------
+
+/** GET /api/exercises -> ordered by muscle_group, name. */
+export function listExercises(filters: { muscle_group?: string; q?: string } = {}): Promise<Exercise[]> {
+  return request<Exercise[]>("GET", "/api/exercises" + query(filters));
+}
+
+/** POST /api/exercises -> 201 + custom exercise (409 if the name already exists). */
+export function createExercise(body: CreateExerciseRequest): Promise<Exercise> {
+  return request<Exercise>("POST", "/api/exercises", body);
+}
+
+/** GET /api/recovery-check -> recent same-exercise / same-muscle dates + warning. */
+export function recoveryCheck(params: {
+  date?: string;
+  exercise_name?: string;
+  muscle_group?: string;
+  user_id?: number;
+}): Promise<RecoveryCheck> {
+  return request<RecoveryCheck>("GET", "/api/recovery-check" + query(params));
+}
+
+// ---------- Workout templates ----------
+
+/** GET /api/templates -> built-in templates first, then saved ones. */
+export function listTemplates(filters: { goal?: Goal; user_id?: number } = {}): Promise<WorkoutTemplate[]> {
+  return request<WorkoutTemplate[]>("GET", "/api/templates" + query(filters));
+}
+
+/** POST /api/templates -> 201 + the created custom template. */
+export function createTemplate(body: CreateTemplateRequest): Promise<WorkoutTemplate> {
+  return request<WorkoutTemplate>("POST", "/api/templates", body);
+}
+
+/** POST /api/sessions/{id}/save-template -> 201 + template built from the session's blocks. */
+export function saveSessionAsTemplate(
+  sessionId: number,
+  body: { name?: string; goal?: Goal } = {},
+): Promise<WorkoutTemplate> {
+  return request<WorkoutTemplate>("POST", "/api/sessions/" + sessionId + "/save-template", body);
+}
+
+// ---------- Auth ----------
+
+/** Mirrors Rust: UserSummary. Never includes the password hash. */
+export interface User {
+  id: number;
+  name: string;
+  email: string;
+  phone: string | null;
+  role: string; // "client" | "trainer"
+  is_admin: boolean;
+}
+
+export interface RegisterRequest {
+  name: string;
+  email: string;
+  password: string;
+  phone?: string;
+  role?: "client" | "trainer";
+  invite_code?: string; // required unless this is the first-time admin setup
+}
+
+export interface UpdateMeRequest {
+  name?: string;
+  phone?: string; // "" clears the phone
+  current_password?: string;
+  new_password?: string;
+}
+
+/** GET /api/auth/me -> the logged-in user (throws ApiError 401 when not signed in). */
+export function getMe(): Promise<User> {
+  return request<User>("GET", "/api/auth/me");
+}
+
+/** POST /api/auth/register -> 201 + user, and sets the session cookie. */
+export function register(body: RegisterRequest): Promise<User> {
+  return request<User>("POST", "/api/auth/register", body);
+}
+
+/** POST /api/auth/login -> 200 + user, and sets the session cookie. */
+export function login(body: { email: string; password: string }): Promise<User> {
+  return request<User>("POST", "/api/auth/login", body);
+}
+
+/** POST /api/auth/logout -> 204; clears the session cookie. */
+export function logout(): Promise<void> {
+  return request<void>("POST", "/api/auth/logout", {});
+}
+
+/** PATCH /api/auth/me -> updated user. */
+export function updateMe(body: UpdateMeRequest): Promise<User> {
+  return request<User>("PATCH", "/api/auth/me", body);
+}
+
+// ---------- Invite-only sign-up & admin ----------
+
+export type SignupStatus = "pending" | "approved" | "rejected" | "used";
+
+/** Mirrors Rust: SignupRequestRow. */
+export interface SignupRequest {
+  id: number;
+  email: string;
+  status: SignupStatus;
+  flagged_reason: string | null;
+  expires_at: string | null;
+  created_at: string;
+}
+
+/** GET /api/auth/status -> whether the first admin account still needs to be created. */
+export function getAuthStatus(): Promise<{ needs_setup: boolean }> {
+  return request<{ needs_setup: boolean }>("GET", "/api/auth/status");
+}
+
+/** POST /api/auth/request-access -> waitlist request. "website" is the hidden honeypot field. */
+export function requestAccess(email: string, website = ""): Promise<{ message: string }> {
+  return request<{ message: string }>("POST", "/api/auth/request-access", { email, website });
+}
+
+/** GET /api/admin/signup-requests -> newest first (admin only). */
+export function listSignupRequests(): Promise<SignupRequest[]> {
+  return request<SignupRequest[]>("GET", "/api/admin/signup-requests");
+}
+
+/** POST /api/admin/signup-requests/{id}/approve -> request + the plain invite code (shown once). */
+export function approveSignupRequest(id: number): Promise<{ request: SignupRequest; invite_code: string }> {
+  return request<{ request: SignupRequest; invite_code: string }>(
+    "POST",
+    "/api/admin/signup-requests/" + id + "/approve",
+    {},
+  );
+}
+
+/** POST /api/admin/signup-requests/{id}/reject -> updated request. */
+export function rejectSignupRequest(id: number): Promise<SignupRequest> {
+  return request<SignupRequest>("POST", "/api/admin/signup-requests/" + id + "/reject", {});
+}
+
+/** DELETE /api/admin/signup-requests/{id} -> 204. */
+export function deleteSignupRequest(id: number): Promise<void> {
+  return request<void>("DELETE", "/api/admin/signup-requests/" + id);
+}
+
+/** POST /api/admin/signup-requests/purge-flagged -> { deleted }. */
+export function purgeFlaggedRequests(): Promise<{ deleted: number }> {
+  return request<{ deleted: number }>("POST", "/api/admin/signup-requests/purge-flagged", {});
+}
+
+// ---------- Stats ----------
+
+export interface BestWeight {
+  exercise_name: string;
+  weight: number;
+  unit: WeightUnit;
+  reps: number | null;
+  session_date: string;
+}
+
+/** Mirrors Rust: StatsResponse (GET /api/stats). Archived sessions are excluded. */
+export interface Stats {
+  unit: WeightUnit;
+  total_workouts: number;
+  this_week: number;
+  this_month: number;
+  weekly_streak: number;
+  completed_sets: number;
+  best_weights: BestWeight[];
+}
+
+/** GET /api/stats -> stats for the logged-in user (401 if not signed in). */
+export function getStats(params: { unit?: WeightUnit; date?: string } = {}): Promise<Stats> {
+  return request<Stats>("GET", "/api/stats" + query(params));
+}
