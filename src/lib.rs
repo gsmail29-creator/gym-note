@@ -1,6 +1,7 @@
 pub mod db;
 
 use axum::{
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::StatusCode,
     middleware::{self, Next},
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
+use tower_http::services::{ServeDir, ServeFile};
 
 #[derive(Clone)]
 struct AppState {
@@ -38,6 +40,10 @@ struct SessionSummary {
     readiness_stress: Option<i64>,
     readiness_mood: Option<i64>,
     goal: Option<String>,
+    post_rpe: Option<i64>,
+    post_feeling: Option<i64>,
+    duration_seconds: Option<i64>,
+    finished_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +83,10 @@ struct UpdateSessionRequest {
     readiness_stress: Option<i64>,
     readiness_mood: Option<i64>,
     goal: Option<String>,
+    post_rpe: Option<i64>,
+    post_feeling: Option<i64>,
+    duration_seconds: Option<i64>,
+    finished_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -165,6 +175,7 @@ struct UpdateSetRequest {
     reps: Option<i32>,
     completed: Option<bool>,
     notes: Option<String>,
+    set_number: Option<i32>,
 }
 
 #[derive(Serialize)]
@@ -184,6 +195,10 @@ struct SessionResponse {
     readiness_stress: Option<i64>,
     readiness_mood: Option<i64>,
     goal: Option<String>,
+    post_rpe: Option<i64>,
+    post_feeling: Option<i64>,
+    duration_seconds: Option<i64>,
+    finished_at: Option<String>,
     blocks: Vec<BlockResponse>,
 }
 
@@ -305,7 +320,7 @@ fn load_session(
 ) -> rusqlite::Result<Option<SessionResponse>> {
     let session = conn
         .query_row(
-            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal FROM sessions WHERE id = ?1 AND archived_at IS NULL",
+            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at FROM sessions WHERE id = ?1 AND archived_at IS NULL",
             [session_id],
             |row| {
                 Ok((
@@ -323,6 +338,10 @@ fn load_session(
                     row.get::<_, Option<i64>>(11)?,
                     row.get::<_, Option<i64>>(12)?,
                     row.get::<_, Option<String>>(13)?,
+                    row.get::<_, Option<i64>>(14)?,
+                    row.get::<_, Option<i64>>(15)?,
+                    row.get::<_, Option<i64>>(16)?,
+                    row.get::<_, Option<String>>(17)?,
                 ))
             },
         )
@@ -343,6 +362,10 @@ fn load_session(
         readiness_stress,
         readiness_mood,
         goal,
+        post_rpe,
+        post_feeling,
+        duration_seconds,
+        finished_at,
     )) = session
     else {
         return Ok(None);
@@ -409,6 +432,10 @@ fn load_session(
         readiness_stress,
         readiness_mood,
         goal,
+        post_rpe,
+        post_feeling,
+        duration_seconds,
+        finished_at,
         blocks: blocks_with_sets,
     }))
 }
@@ -433,6 +460,10 @@ fn session_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session
         readiness_stress: row.get(11)?,
         readiness_mood: row.get(12)?,
         goal: row.get(13)?,
+        post_rpe: row.get(14)?,
+        post_feeling: row.get(15)?,
+        duration_seconds: row.get(16)?,
+        finished_at: row.get(17)?,
     })
 }
 
@@ -529,7 +560,7 @@ async fn list_sessions(
     // Optional filters combine with AND: user_id, exact day, calendar month.
     let mut stmt = conn
         .prepare(
-            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal FROM sessions
+            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at FROM sessions
              WHERE (?1 IS NULL OR user_id = ?1)
                AND (?2 IS NULL OR session_date = ?2)
                AND (?3 IS NULL OR substr(session_date, 1, 7) = ?3)
@@ -731,7 +762,7 @@ async fn create_session(
 
     let created = tx
         .query_row(
-            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal FROM sessions WHERE id = ?1",
+            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at FROM sessions WHERE id = ?1",
             [session_id],
             session_summary_from_row,
         )
@@ -926,7 +957,7 @@ async fn restore_session(
     }
     let restored = conn
         .query_row(
-            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal FROM sessions WHERE id = ?1",
+            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at FROM sessions WHERE id = ?1",
             [session_id],
             session_summary_from_row,
         )
@@ -1627,15 +1658,39 @@ async fn update_session(
         }
     }
     let goal = payload.goal.as_deref().map(str::trim);
-    validate_readiness_and_goal(
-        [
-            payload.readiness_sleep,
-            payload.readiness_energy,
-            payload.readiness_stress,
-            payload.readiness_mood,
-        ],
-        goal,
-    )?;
+    if let Some(g) = goal {
+        if !g.is_empty() && !is_valid_goal(g) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    for score in [
+        payload.readiness_sleep,
+        payload.readiness_energy,
+        payload.readiness_stress,
+        payload.readiness_mood,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if score != 0 && !is_valid_readiness(score) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let Some(rpe) = payload.post_rpe {
+        if rpe != 0 && !(1..=10).contains(&rpe) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let Some(f) = payload.post_feeling {
+        if f != 0 && !(1..=5).contains(&f) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let Some(dur) = payload.duration_seconds {
+        if dur < 0 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
 
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
@@ -1643,7 +1698,7 @@ async fn update_session(
 
     let existing = conn
         .query_row(
-            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal FROM sessions WHERE id = ?1",
+            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at FROM sessions WHERE id = ?1",
             [session_id],
             session_summary_from_row,
         )
@@ -1670,25 +1725,46 @@ async fn update_session(
         session.weight_unit = u;
     }
     if let Some(v) = payload.readiness_sleep {
-        session.readiness_sleep = Some(v);
+        session.readiness_sleep = if v == 0 { None } else { Some(v) };
     }
     if let Some(v) = payload.readiness_energy {
-        session.readiness_energy = Some(v);
+        session.readiness_energy = if v == 0 { None } else { Some(v) };
     }
     if let Some(v) = payload.readiness_stress {
-        session.readiness_stress = Some(v);
+        session.readiness_stress = if v == 0 { None } else { Some(v) };
     }
     if let Some(v) = payload.readiness_mood {
-        session.readiness_mood = Some(v);
+        session.readiness_mood = if v == 0 { None } else { Some(v) };
     }
     if let Some(g) = goal {
-        session.goal = Some(g.to_string());
+        session.goal = if g.is_empty() {
+            None
+        } else {
+            Some(g.to_string())
+        };
+    }
+    if let Some(rpe) = payload.post_rpe {
+        session.post_rpe = if rpe == 0 { None } else { Some(rpe) };
+    }
+    if let Some(f) = payload.post_feeling {
+        session.post_feeling = if f == 0 { None } else { Some(f) };
+    }
+    if let Some(dur) = payload.duration_seconds {
+        session.duration_seconds = Some(dur);
+    }
+    if let Some(fa) = payload.finished_at {
+        session.finished_at = if fa.trim().is_empty() {
+            None
+        } else {
+            Some(fa.trim().to_string())
+        };
     }
 
     conn.execute(
         "UPDATE sessions SET title = ?1, notes = ?2, session_date = ?3, weight_unit = ?4,
-             readiness_sleep = ?5, readiness_energy = ?6, readiness_stress = ?7, readiness_mood = ?8, goal = ?9
-         WHERE id = ?10",
+             readiness_sleep = ?5, readiness_energy = ?6, readiness_stress = ?7, readiness_mood = ?8, goal = ?9,
+             post_rpe = ?10, post_feeling = ?11, duration_seconds = ?12, finished_at = ?13
+         WHERE id = ?14",
         (
             &session.title,
             &session.notes,
@@ -1699,6 +1775,10 @@ async fn update_session(
             session.readiness_stress,
             session.readiness_mood,
             &session.goal,
+            session.post_rpe,
+            session.post_feeling,
+            session.duration_seconds,
+            &session.finished_at,
             session_id,
         ),
     )
@@ -1860,6 +1940,7 @@ struct UpdateBlockRequest {
     exercise_name: Option<String>,
     muscle_group: Option<String>,
     block_type: Option<String>,
+    sort_order: Option<i32>,
 }
 
 /// Loads one block (with its sets) in the same shape as blocks inside a session.
@@ -2132,6 +2213,14 @@ async fn update_block(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
+    if let Some(order) = payload.sort_order {
+        tx.execute(
+            "UPDATE blocks SET sort_order = ?1 WHERE id = ?2",
+            (order, block_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
     let block = load_block(&tx, block_id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
@@ -2285,14 +2374,21 @@ async fn update_set(
     if let Some(completed) = payload.completed {
         set.completed = completed;
     }
+    if let Some(num) = payload.set_number {
+        if num < 1 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        set.set_number = num;
+    }
     // notes: omitted = unchanged; blank/whitespace = clear (NULL).
     if payload.notes.is_some() {
         set.notes = normalize_note(payload.notes);
     }
 
     conn.execute(
-        "UPDATE sets SET weight = ?1, reps = ?2, completed = ?3, notes = ?4 WHERE id = ?5",
+        "UPDATE sets SET set_number = ?1, weight = ?2, reps = ?3, completed = ?4, notes = ?5 WHERE id = ?6",
         (
+            set.set_number,
             set.weight,
             set.reps,
             if set.completed { 1 } else { 0 },
@@ -2310,6 +2406,47 @@ async fn update_set(
     }
 
     Ok(Json(set))
+}
+
+async fn delete_set(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(set_id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_set_access(&conn, set_id, &authed)?;
+
+    let block_id: Option<i64> = conn
+        .query_row("SELECT block_id FROM sets WHERE id = ?1", [set_id], |row| row.get(0))
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some(block_id) = block_id else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+
+    conn.execute("DELETE FROM sets WHERE id = ?1", [set_id])
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Renumber remaining sets sequentially (1..N)
+    let mut stmt = conn
+        .prepare("SELECT id FROM sets WHERE block_id = ?1 ORDER BY set_number, id")
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let ids: Vec<i64> = stmt
+        .query_map([block_id], |r| r.get(0))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for (idx, id) in ids.into_iter().enumerate() {
+        conn.execute(
+            "UPDATE sets SET set_number = ?1 WHERE id = ?2",
+            ((idx + 1) as i32, id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    sync_block_notes(&conn, block_id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------
@@ -5838,6 +5975,10 @@ async fn import_trainheroic_batch(
 }
 
 pub fn create_app(db_path: &str) -> rusqlite::Result<Router> {
+    create_app_with_web(db_path, None)
+}
+
+pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Result<Router> {
     let conn = db::init_db(db_path)?;
 
     let state = AppState {
@@ -5846,7 +5987,6 @@ pub fn create_app(db_path: &str) -> rusqlite::Result<Router> {
     };
 
     let public = Router::new()
-        .route("/", get(|| async { "GymNote Rust Server is Live!" }))
         .route("/api/auth/register", post(auth_register))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
@@ -5888,20 +6028,87 @@ pub fn create_app(db_path: &str) -> rusqlite::Result<Router> {
         .route("/api/blocks/{id}", patch(update_block).delete(delete_block))
         .route("/api/blocks/{id}/restore", post(restore_block))
         .route("/api/blocks/{id}/sets", post(create_set))
-        .route("/api/sets/{id}", patch(update_set))
+        .route("/api/sets/{id}", patch(update_set).delete(delete_set))
         .route(
             "/api/import/trainheroic/parse",
             post(import_trainheroic_parse).layer(DefaultBodyLimit::max(15 * 1024 * 1024)),
         )
         .route("/api/import/trainheroic/batch", post(import_trainheroic_batch))
+        .route(
+            "/api/voice/transcribe",
+            post(voice_transcribe).layer(DefaultBodyLimit::max(5 * 1024 * 1024)),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth_middleware));
 
     let app = public
         .merge(protected)
-        .with_state(state)
-        .layer(middleware::from_fn(log_requests));
+        .with_state(state);
+
+    let app = if let Some(dir) = web_dir {
+        let index = format!("{}/index.html", dir.trim_end_matches('/'));
+        app.fallback_service(ServeDir::new(dir).not_found_service(ServeFile::new(index)))
+    } else {
+        app.route("/", get(|| async { "GymNote Rust Server is Live!" }))
+    };
+
+    let app = app.layer(middleware::from_fn(log_requests));
 
     Ok(app)
+}
+
+async fn voice_transcribe(
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    if body.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("audio/webm");
+
+    let addr = std::env::var("GYM_NOTE_WHISPER_ADDR").unwrap_or_else(|_| "127.0.0.1:3001".to_string());
+    let mut stream = tokio::net::TcpStream::connect(&addr)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let req_head = format!(
+        "POST /transcribe HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(req_head.as_bytes())
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    stream
+        .write_all(&body)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    stream.flush().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(StatusCode::BAD_GATEWAY);
+    };
+    let head_str = std::str::from_utf8(&raw[..split]).unwrap_or("");
+    let body_bytes = &raw[split + 4..];
+
+    if !head_str.starts_with("HTTP/1.1 200") && !head_str.starts_with("HTTP/1.0 200") {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+
+    let json: serde_json::Value =
+        serde_json::from_slice(body_bytes).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(Json(json))
 }
 
 async fn log_requests(req: Request, next: Next) -> Response {

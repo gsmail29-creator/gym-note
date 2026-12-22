@@ -47,6 +47,10 @@ export interface SessionSummary {
   readiness_stress: number | null; // 1..=5 (lower = calmer)
   readiness_mood: number | null; // 1..=5
   goal: Goal | null;
+  post_rpe: number | null; // 1..=10
+  post_feeling: number | null; // 1..=5
+  duration_seconds: number | null;
+  finished_at: string | null;
 }
 
 /** Mirrors Rust: SetResponse. */
@@ -115,7 +119,11 @@ export interface UpdateSessionRequest {
   readiness_energy?: number;
   readiness_stress?: number;
   readiness_mood?: number;
-  goal?: Goal;
+  goal?: Goal | "";
+  post_rpe?: number;
+  post_feeling?: number;
+  duration_seconds?: number;
+  finished_at?: string;
 }
 
 /** Mirrors Rust: TemplateBlockResponse. */
@@ -175,6 +183,7 @@ export interface UpdateBlockRequest {
   exercise_name?: string;
   muscle_group?: string;
   block_type?: string;
+  sort_order?: number;
 }
 
 /** Mirrors Rust: CreateSetRequest. */
@@ -192,6 +201,7 @@ export interface UpdateSetRequest {
   reps?: number;
   completed?: boolean;
   notes?: string;
+  set_number?: number;
 }
 
 /** Mirrors Rust: ExerciseResponse. */
@@ -362,6 +372,27 @@ export function createSet(blockId: number, body: CreateSetRequest): Promise<Work
 /** PATCH /api/sets/{id} -> the updated set. Only the fields you send change. */
 export function updateSet(setId: number, body: UpdateSetRequest): Promise<WorkoutSet> {
   return request<WorkoutSet>("PATCH", "/api/sets/" + setId, body);
+}
+
+/** DELETE /api/sets/{id} -> 204 No Content. Removes the set and renumbers remaining sets. */
+export function deleteSet(setId: number): Promise<void> {
+  return request<void>("DELETE", "/api/sets/" + setId);
+}
+
+/** POST /api/voice/transcribe -> { text } via local Whisper server. */
+export async function transcribeAudio(blob: Blob): Promise<{ text: string }> {
+  const res = await fetch("/api/voice/transcribe", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": blob.type || "audio/webm" },
+    body: blob,
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    const msg = text.trim().startsWith("<") ? `Transcription failed (${res.status})` : text || `Transcription failed (${res.status})`;
+    throw new ApiError(msg, res.status);
+  }
+  return (await res.json()) as { text: string };
 }
 
 // ---------- Exercise library & recovery ----------

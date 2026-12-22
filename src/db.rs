@@ -82,6 +82,7 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
     )?;
 
     migrate_sessions_subscription_id(&conn)?;
+    migrate_sessions_post_survey(&conn)?;
 
     conn.execute_batch(
         "
@@ -671,6 +672,28 @@ fn migrate_sessions_subscription_id(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
 
+    Ok(())
+}
+
+fn migrate_sessions_post_survey(conn: &Connection) -> rusqlite::Result<()> {
+    for (col, def) in [
+        ("post_rpe", "INTEGER CHECK(post_rpe BETWEEN 1 AND 10)"),
+        ("post_feeling", "INTEGER CHECK(post_feeling BETWEEN 1 AND 5)"),
+        ("duration_seconds", "INTEGER CHECK(duration_seconds >= 0)"),
+        ("finished_at", "TEXT"),
+    ] {
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1",
+                [col],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            conn.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN {col} {def};"))?;
+        }
+    }
     Ok(())
 }
 
