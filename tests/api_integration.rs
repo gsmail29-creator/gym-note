@@ -1038,9 +1038,8 @@ async fn trainer_client_link_validation() {
     link(&s, t1, t1, None).await.assert_status(400);
     link(&s, c1, c1, None).await.assert_status(400);
 
-    // Wrong roles -> 400
+    // Wrong trainer role -> 400 (any user can be a client of a trainer)
     link(&s, c1, c2, None).await.assert_status(400); // client as trainer
-    link(&s, t1, t2, None).await.assert_status(400); // trainer as client
     link(&s, c2, t2, None).await.assert_status(400); // both swapped
 
     // Missing users -> 404
@@ -1050,17 +1049,33 @@ async fn trainer_client_link_validation() {
     // Invalid status -> 400
     link(&s, t2, c2, Some("paused")).await.assert_status(400);
 
-    // Listing validation: 404 missing user, 400 wrong role
+    // Listing validation: 404 missing user, 400 when trainer id is not a trainer
     s.get("/api/trainers/9999/clients").await.assert_status(404);
     s.get("/api/clients/9999/trainers").await.assert_status(404);
     s.get(&format!("/api/trainers/{c1}/clients")).await.assert_status(400);
-    s.get(&format!("/api/clients/{t1}/trainers")).await.assert_status(400);
+    let list = s.get(&format!("/api/clients/{t1}/trainers")).await;
+    list.assert_status(200);
+    assert!(list.json().as_array().unwrap().is_empty());
 
     // Only the one valid link exists
     let list = s.get(&format!("/api/trainers/{t1}/clients")).await.json();
     assert_eq!(ids_of(&list, "id"), vec![c1]);
     let list = s.get(&format!("/api/trainers/{t2}/clients")).await.json();
     assert_eq!(list.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trainer_can_also_be_a_client_of_another_trainer() {
+    let s = TestServer::start().await;
+    let t1 = create_user(&s, "Trainer One", "t1@example.com", "trainer").await;
+    let t2 = create_user(&s, "Trainer Two", "t2@example.com", "trainer").await;
+
+    link(&s, t1, t2, Some("active")).await.assert_status(201);
+
+    let clients = s.get(&format!("/api/trainers/{t1}/clients")).await.json();
+    assert_eq!(ids_of(&clients, "id"), vec![t2]);
+    let trainers = s.get(&format!("/api/clients/{t2}/trainers")).await.json();
+    assert_eq!(ids_of(&trainers, "id"), vec![t1]);
 }
 
 // ---------------------------------------------------------------------------
@@ -4107,7 +4122,17 @@ async fn session_with_readiness_goal_and_template() {
     assert_eq!(r.json()["readiness_energy"], 5);
     assert_eq!(r.json()["goal"], "custom");
     assert_eq!(r.json()["title"], "Push Day");
-    s.patch(&format!("/api/sessions/{sid}"), json!({ "readiness_mood": 0 })).await.assert_status(400);
+    // Zero readiness scores and empty goal clear the stored values.
+    let cleared = s
+        .patch(&format!("/api/sessions/{sid}"), json!({ "readiness_mood": 0, "readiness_sleep": 0, "goal": "" }))
+        .await;
+    cleared.assert_status(200);
+    assert_eq!(cleared.json()["readiness_mood"], Value::Null);
+    assert_eq!(cleared.json()["readiness_sleep"], Value::Null);
+    assert_eq!(cleared.json()["readiness_energy"], 5);
+    assert_eq!(cleared.json()["goal"], Value::Null);
+    s.patch(&format!("/api/sessions/{sid}"), json!({ "readiness_mood": 6 })).await.assert_status(400);
+    s.patch(&format!("/api/sessions/{sid}"), json!({ "readiness_stress": -1 })).await.assert_status(400);
     s.patch(&format!("/api/sessions/{sid}"), json!({ "goal": "nope" })).await.assert_status(400);
 }
 

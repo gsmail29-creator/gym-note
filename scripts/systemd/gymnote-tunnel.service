@@ -1,0 +1,14 @@
+[Unit]
+Description=GymNote Cloudflare quick tunnel
+After=network-online.target gymnote-backend.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/gym-note
+ExecStart=%h/.local/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

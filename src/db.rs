@@ -43,7 +43,6 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
     migrate_trainer_clients_calendar_shared(&conn)?;
 
     migrate_sessions(&mut conn)?;
-    migrate_blocks_archive(&conn)?;
 
     conn.execute_batch(
         "
@@ -110,6 +109,11 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
         );
         ",
     )?;
+
+    migrate_blocks_archive(&conn)?;
+    migrate_blocks_superset(&conn)?;
+    migrate_sets_type(&conn)?;
+    migrate_sets_video(&conn)?;
 
     conn.execute_batch(
         "
@@ -234,8 +238,58 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
 
     // Weekly template assignments (0=Mon..6=Sun).
     migrate_template_schedule(&conn)?;
+    migrate_coaching(&conn)?;
 
     Ok(conn)
+}
+
+/// Trainer-centric online programming & review: template archiving, client
+/// workout assignments, session feedback comments, and review tracking.
+fn migrate_coaching(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "workout_templates", "archived_at")? {
+        conn.execute_batch("ALTER TABLE workout_templates ADD COLUMN archived_at TEXT;")?;
+    }
+    if !has_column(conn, "sessions", "reviewed_at")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN reviewed_at TEXT;")?;
+    }
+    if !has_column(conn, "sessions", "reviewed_by")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN reviewed_by INTEGER;")?;
+    }
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS workout_assignments (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            trainer_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            client_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            template_id    INTEGER NOT NULL REFERENCES workout_templates(id) ON DELETE CASCADE,
+            scheduled_date TEXT,
+            day_of_week    INTEGER CHECK(day_of_week IS NULL OR (day_of_week >= 0 AND day_of_week <= 6)),
+            start_date     TEXT,
+            end_date       TEXT,
+            notes          TEXT,
+            created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+            archived_at    TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_workout_assignments_client ON workout_assignments (client_id, archived_at);
+        CREATE INDEX IF NOT EXISTS idx_workout_assignments_trainer ON workout_assignments (trainer_id, archived_at);
+
+        CREATE TABLE IF NOT EXISTS session_comments (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            author_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            body       TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_session_comments_session ON session_comments (session_id, id);
+        ",
+    )?;
+    if !has_column(conn, "workout_assignments", "completed_session_id")? {
+        conn.execute_batch("ALTER TABLE workout_assignments ADD COLUMN completed_session_id INTEGER;")?;
+    }
+    if !has_column(conn, "workout_assignments", "completed_at")? {
+        conn.execute_batch("ALTER TABLE workout_assignments ADD COLUMN completed_at TEXT;")?;
+    }
+    Ok(())
 }
 
 /// Readiness/goal columns, template tables, and built-in starter templates.
@@ -835,6 +889,32 @@ fn migrate_user_settings(conn: &Connection) -> rusqlite::Result<()> {
 fn migrate_blocks_archive(conn: &Connection) -> rusqlite::Result<()> {
     if !has_column(conn, "blocks", "archived_at")? {
         conn.execute_batch("ALTER TABLE blocks ADD COLUMN archived_at TEXT;")?;
+    }
+    Ok(())
+}
+
+/// Superset/circuit grouping label on blocks (e.g., "A", "B", or NULL).
+fn migrate_blocks_superset(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "blocks", "superset_group")? {
+        conn.execute_batch("ALTER TABLE blocks ADD COLUMN superset_group TEXT;")?;
+    }
+    Ok(())
+}
+
+/// Set type tag on sets: 'working' (default), 'warmup', 'drop', 'failure'.
+fn migrate_sets_type(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "sets", "set_type")? {
+        conn.execute_batch(
+            "ALTER TABLE sets ADD COLUMN set_type TEXT NOT NULL DEFAULT 'working';",
+        )?;
+    }
+    Ok(())
+}
+
+/// Optional attached video file path on sets.
+fn migrate_sets_video(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "sets", "video_path")? {
+        conn.execute_batch("ALTER TABLE sets ADD COLUMN video_path TEXT;")?;
     }
     Ok(())
 }

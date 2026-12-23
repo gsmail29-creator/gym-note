@@ -53,6 +53,8 @@ export interface SessionSummary {
   finished_at: string | null;
 }
 
+export type SetType = "working" | "warmup" | "drop" | "failure";
+
 /** Mirrors Rust: SetResponse. */
 export interface WorkoutSet {
   id: number;
@@ -61,6 +63,15 @@ export interface WorkoutSet {
   reps: number | null;
   completed: boolean;
   notes: string | null;
+  set_type: SetType;
+  has_video?: boolean;
+}
+
+/** Mirrors Rust: ExercisePrBest. */
+export interface ExercisePrBest {
+  best_weight: number | null;
+  best_e1rm: number | null;
+  best_volume: number | null;
 }
 
 /** Mirrors Rust: LastTimeBlock (the most recent earlier time this exercise was done). */
@@ -82,8 +93,10 @@ export interface Block {
   muscle_group: string | null;
   weight_unit: WeightUnit; // per-exercise unit ("lb" | "kg")
   notes: string | null; // overall exercise note (auto-syncs set notes)
+  superset_group: string | null;
   sets: WorkoutSet[];
   last_time: LastTimeBlock | null;
+  pr_best: ExercisePrBest | null;
 }
 
 /** Mirrors Rust: SessionResponse (GET /api/sessions/{id}). */
@@ -107,6 +120,7 @@ export interface CreateSessionRequest {
   goal?: Goal;
   template_id?: number; // pre-populate from a template (not with copy_from_session_id)
   copy_from_session_id?: number; // repeat a past session's exercises with empty sets
+  assignment_id?: number; // marks an assigned workout completed when started
 }
 
 /** Mirrors Rust: UpdateSessionRequest (PATCH /api/sessions/{id}). */
@@ -172,6 +186,7 @@ export interface CreateBlockRequest {
   notes?: string;
   sort_order?: number;
   weight_unit?: WeightUnit; // omitted -> "lb"
+  superset_group?: string;
 }
 
 /** Mirrors Rust: UpdateBlockRequest (PATCH /api/blocks/{id}). notes: "" clears. */
@@ -184,6 +199,7 @@ export interface UpdateBlockRequest {
   muscle_group?: string;
   block_type?: string;
   sort_order?: number;
+  superset_group?: string;
 }
 
 /** Mirrors Rust: CreateSetRequest. */
@@ -193,6 +209,7 @@ export interface CreateSetRequest {
   reps?: number;
   completed?: boolean;
   notes?: string;
+  set_type?: SetType;
 }
 
 /** Mirrors Rust: UpdateSetRequest. notes: "" clears the note. */
@@ -202,6 +219,7 @@ export interface UpdateSetRequest {
   completed?: boolean;
   notes?: string;
   set_number?: number;
+  set_type?: SetType;
 }
 
 /** Mirrors Rust: ExerciseResponse. */
@@ -337,6 +355,22 @@ export function restoreSession(sessionId: number): Promise<SessionSummary> {
   return request<SessionSummary>("POST", "/api/sessions/" + sessionId + "/restore", {});
 }
 
+/** POST /api/sessions/{id}/reset -> hard-resets all logged sets/notes/survey while keeping exercises. */
+export function resetSession(sessionId: number): Promise<SessionDetail> {
+  return request<SessionDetail>("POST", "/api/sessions/" + sessionId + "/reset", {});
+}
+
+export interface CopySessionRequest {
+  title: string;
+  session_date: string;
+  as_fresh?: boolean;
+}
+
+/** POST /api/sessions/{id}/copy -> 201 + the copied session with blocks/sets. */
+export function copySession(sessionId: number, body: CopySessionRequest): Promise<SessionDetail> {
+  return request<SessionDetail>("POST", "/api/sessions/" + sessionId + "/copy", body);
+}
+
 /** PATCH /api/sessions/{id} -> updated session summary. */
 export function updateSession(sessionId: number, body: UpdateSessionRequest): Promise<SessionSummary> {
   return request<SessionSummary>("PATCH", "/api/sessions/" + sessionId, body);
@@ -377,6 +411,26 @@ export function updateSet(setId: number, body: UpdateSetRequest): Promise<Workou
 /** DELETE /api/sets/{id} -> 204 No Content. Removes the set and renumbers remaining sets. */
 export function deleteSet(setId: number): Promise<void> {
   return request<void>("DELETE", "/api/sets/" + setId);
+}
+
+/** POST /api/sets/{id}/video -> 200 + updated WorkoutSet with has_video=true. */
+export async function uploadSetVideo(setId: number, file: File): Promise<WorkoutSet> {
+  const res = await fetch("/api/sets/" + setId + "/video", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": file.type || "video/mp4" },
+    body: file,
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new ApiError(body || "Video upload failed", res.status);
+  }
+  return (await res.json()) as WorkoutSet;
+}
+
+/** DELETE /api/sets/{id}/video -> 204 No Content. */
+export function deleteSetVideo(setId: number): Promise<void> {
+  return request<void>("DELETE", "/api/sets/" + setId + "/video");
 }
 
 /** POST /api/voice/transcribe -> { text } via local Whisper server. */
@@ -427,6 +481,22 @@ export function listTemplates(filters: { goal?: Goal; user_id?: number } = {}): 
 /** POST /api/templates -> 201 + the created custom template. */
 export function createTemplate(body: CreateTemplateRequest): Promise<WorkoutTemplate> {
   return request<WorkoutTemplate>("POST", "/api/templates", body);
+}
+
+export interface UpdateTemplateRequest {
+  name?: string;
+  goal?: Goal;
+  blocks?: CreateTemplateRequest["blocks"];
+}
+
+/** PATCH /api/templates/{id} -> updated template. */
+export function updateTemplate(templateId: number, body: UpdateTemplateRequest): Promise<WorkoutTemplate> {
+  return request<WorkoutTemplate>("PATCH", "/api/templates/" + templateId, body);
+}
+
+/** DELETE /api/templates/{id} -> 204 (soft-archives a custom template). */
+export function deleteTemplate(templateId: number): Promise<void> {
+  return request<void>("DELETE", "/api/templates/" + templateId);
 }
 
 /** POST /api/sessions/{id}/save-template -> 201 + template built from the session's blocks. */
@@ -492,6 +562,7 @@ export interface UpdateMeRequest {
   default_weight_unit?: WeightUnit;
   default_rest_sec?: number;
   warn_minutes?: number;
+  role?: "client" | "trainer";
 }
 
 /** GET /api/auth/me -> the logged-in user (throws ApiError 401 when not signed in). */
@@ -644,9 +715,149 @@ export function getStats(
     exercise?: string;
     start_date?: string;
     end_date?: string;
+    user_id?: number;
   } = {},
 ): Promise<Stats> {
   return request<Stats>("GET", "/api/stats" + query(params));
+}
+
+// ---------- Trainer coaching: roster, links, assignments, feedback ----------
+
+export interface TrainerClientLink {
+  id: number;
+  trainer_id: number;
+  client_id: number;
+  status: string;
+  calendar_shared: boolean;
+  created_at: string;
+}
+
+export interface RosterClient {
+  relationship_id: number;
+  status: string;
+  calendar_shared: boolean;
+  created_at: string;
+  id: number;
+  name: string;
+  email: string;
+  phone: string | null;
+  last_session_date: string | null;
+  total_sessions: number;
+  unreviewed_sessions: number;
+  sessions_this_week: number;
+}
+
+export interface CoachLink {
+  relationship_id: number;
+  status: string;
+  id: number;
+  name: string;
+  email: string;
+  phone: string | null;
+  role: string;
+  calendar_shared: boolean;
+  created_at: string;
+}
+
+export function getTrainerRoster(): Promise<RosterClient[]> {
+  return request<RosterClient[]>("GET", "/api/trainer/clients");
+}
+
+export function addRosterClient(email: string): Promise<TrainerClientLink> {
+  return request<TrainerClientLink>("POST", "/api/trainer/clients", { email });
+}
+
+export function getCoachLinks(): Promise<CoachLink[]> {
+  return request<CoachLink[]>("GET", "/api/coach-links");
+}
+
+export function respondCoachLink(
+  linkId: number,
+  action: "accept" | "decline" | "end",
+): Promise<TrainerClientLink> {
+  return request<TrainerClientLink>("POST", "/api/trainer-clients/" + linkId + "/" + action, {});
+}
+
+export interface Assignment {
+  id: number;
+  trainer_id: number;
+  client_id: number;
+  template_id: number;
+  template_name: string;
+  scheduled_date: string | null;
+  day_of_week: number | null;
+  start_date: string | null;
+  end_date: string | null;
+  notes: string | null;
+  created_at: string;
+  completed_session_id: number | null;
+  completed_at: string | null;
+  template: WorkoutTemplate | null;
+}
+
+export interface CreateAssignmentRequest {
+  client_id: number;
+  template_id: number;
+  scheduled_date?: string;
+  day_of_week?: number;
+  start_date?: string;
+  end_date?: string;
+  notes?: string;
+}
+
+export function listAssignments(clientId?: number): Promise<Assignment[]> {
+  return request<Assignment[]>("GET", "/api/assignments" + query({ client_id: clientId }));
+}
+
+export function createAssignment(body: CreateAssignmentRequest): Promise<Assignment> {
+  return request<Assignment>("POST", "/api/assignments", body);
+}
+
+export function updateAssignment(
+  assignmentId: number,
+  body: Omit<CreateAssignmentRequest, "client_id">,
+): Promise<Assignment> {
+  return request<Assignment>("PATCH", "/api/assignments/" + assignmentId, body);
+}
+
+export function deleteAssignment(assignmentId: number): Promise<void> {
+  return request<void>("DELETE", "/api/assignments/" + assignmentId);
+}
+
+export interface SessionComment {
+  id: number;
+  session_id: number;
+  author_id: number;
+  author_name: string;
+  author_role: string;
+  body: string;
+  created_at: string;
+}
+
+export interface SessionFeedback {
+  comments: SessionComment[];
+  reviewed_at: string | null;
+  reviewed_by: number | null;
+}
+
+export function getSessionFeedback(sessionId: number): Promise<SessionFeedback> {
+  return request<SessionFeedback>("GET", "/api/sessions/" + sessionId + "/comments");
+}
+
+export function addSessionComment(sessionId: number, body: string): Promise<SessionFeedback> {
+  return request<SessionFeedback>("POST", "/api/sessions/" + sessionId + "/comments", { body });
+}
+
+export function setSessionReviewed(sessionId: number, reviewed: boolean): Promise<SessionFeedback> {
+  return request<SessionFeedback>("PATCH", "/api/sessions/" + sessionId + "/review", { reviewed });
+}
+
+export function updateSessionComment(commentId: number, body: string): Promise<SessionFeedback> {
+  return request<SessionFeedback>("PATCH", "/api/session-comments/" + commentId, { body });
+}
+
+export function deleteSessionComment(commentId: number): Promise<void> {
+  return request<void>("DELETE", "/api/session-comments/" + commentId);
 }
 
 export interface ImportedSet {

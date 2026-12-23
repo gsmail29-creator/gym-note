@@ -1,0 +1,13 @@
+[Unit]
+Description=GymNote backend (API + web)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/gym-note
+ExecStart=%h/gym-note/target/debug/gym_note
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

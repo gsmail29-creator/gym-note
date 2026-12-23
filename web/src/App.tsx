@@ -1,25 +1,41 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import { createPortal } from "react-dom";
 import {
   ApiError,
+  addRosterClient,
+  addSessionComment,
+  copySession,
+  createAssignment,
   createBlock,
   createExercise,
   createSession,
   createSet,
+  createTemplate,
+  deleteAssignment,
   deleteBlock,
   deleteSession,
+  deleteSessionComment,
+  deleteTemplate,
   approveSignupRequest,
   deleteSignupRequest,
   getAuthStatus,
+  getCoachLinks,
   getMe,
   getSession,
+  getSessionFeedback,
   getStats,
   getTemplateSchedule,
+  getTrainerRoster,
   importTrainHeroicBatch,
+  listAssignments,
   listSignupRequests,
   listExercises,
   listSessions,
   listTemplates,
+  respondCoachLink,
+  setSessionReviewed,
+  updateTemplate,
   login,
   logout,
   parseTrainHeroicCsv,
@@ -28,14 +44,19 @@ import {
   register,
   rejectSignupRequest,
   requestAccess,
+  resetSession,
   restoreSession,
   saveSessionAsTemplate,
   setTemplateScheduleDay,
+  updateAssignment,
   updateBlock,
   updateMe,
   updateSession,
+  updateSessionComment,
   updateSet,
   deleteSet,
+  uploadSetVideo,
+  deleteSetVideo,
   transcribeAudio,
 } from "./api";
 import {
@@ -49,16 +70,22 @@ import {
   saveCachedSessions,
 } from "./offline";
 import type {
+  Assignment,
   Block,
+  CoachLink,
   Exercise,
+  ExercisePrBest,
   MuscleGroup,
   ProgressionPoint,
+  RosterClient,
+  SessionFeedback,
   SessionDetail,
   Goal,
   LastTimeBlock,
   MonthlyStat,
   MuscleGroupStat,
   SessionSummary,
+  SetType,
   SignupRequest,
   Stats,
   TemplateScheduleEntry,
@@ -70,7 +97,7 @@ import type {
   WeightUnit,
   WorkoutSet,
 } from "./api";
-import { GOAL_LABELS, MUSCLE_GROUPS } from "./api";
+import { GOAL_LABELS, GOALS, MUSCLE_GROUPS } from "./api";
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -176,30 +203,75 @@ function formatNumber(n: number): string {
 }
 
 type VoiceAction =
-  | { kind: "log"; setNumber?: number; weight?: number; reps?: number }
+  | { kind: "log"; setNumber?: number; weight?: number; reps?: number; setType?: SetType }
+  | { kind: "multi_log"; count?: number; weight?: number; repsList: number[]; setType?: SetType }
+  | { kind: "add_sets"; count: number; weight?: number; reps?: number; setType?: SetType }
+  | { kind: "delta"; setNumber?: number; delta: number }
   | { kind: "same"; setNumber?: number }
   | { kind: "done"; setNumber?: number }
-  | { kind: "note"; setNumber?: number; text: string };
+  | { kind: "delete"; setNumber?: number }
+  | { kind: "note"; setNumber?: number; text: string }
+  | { kind: "exercise_note"; text: string }
+  | { kind: "set_type"; setNumber?: number; setType: SetType }
+  | { kind: "rest"; mode: "start" | "pause" | "reset"; seconds?: number }
+  | { kind: "switch"; direction?: "next" | "prev" }
+  | { kind: "encourage" };
 
 interface ParsedVoiceCommand {
   block: Block;
   action: VoiceAction;
 }
 
-const SPOKEN_NUMBERS: Record<string, number> = {
+const ENCOURAGEMENT_REPLIES = [
+  "You've got this—take a breath, drop the weight if needed, and just win this next set.",
+  "Hard sets are where the growth happens. One rep at a time.",
+  "You don't have to be perfect today—showing up and finishing one more set counts.",
+  "Shake it out, grab some water, and take 60s. You're stronger than you feel right now.",
+  "Fatigue is temporary. Lower the ego, focus on clean form, and finish strong.",
+  "Even a tough, messy workout beats skipping. Lock in for just one more set!",
+];
+const SPOKEN_ONES: Record<string, number> = {
   zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5,
   six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
   eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
-  sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20,
+  sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19,
+};
+const SPOKEN_TENS: Record<string, number> = {
+  twenty: 20, thirty: 30, forty: 40, fifty: 50,
+  sixty: 60, seventy: 70, eighty: 80, ninety: 90,
 };
 
 function normalizeVoiceText(raw: string): string {
-  return raw
-    .toLowerCase()
-    .replace(/\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b/g, (w) =>
-      String(SPOKEN_NUMBERS[w] ?? w),
-    )
+  let s = raw.toLowerCase();
+  // "one thirty five" / "two twenty five" -> 135 / 225
+  s = s.replace(
+    /\b(one|two|three|four|five)\s+(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:\s+(one|two|three|four|five|six|seven|eight|nine))?\b/g,
+    (_, h: string, t: string, o?: string) =>
+      String((SPOKEN_ONES[h] ?? 0) * 100 + (SPOKEN_TENS[t] ?? 0) + (o ? SPOKEN_ONES[o] ?? 0 : 0)),
+  );
+  // "twenty five" -> 25
+  s = s.replace(
+    /\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[-\s]+(one|two|three|four|five|six|seven|eight|nine))?\b/g,
+    (_, t: string, o?: string) => String((SPOKEN_TENS[t] ?? 0) + (o ? SPOKEN_ONES[o] ?? 0 : 0)),
+  );
+  // Single spoken numbers 0..19
+  s = s.replace(
+    /\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)\b/g,
+    (w) => String(SPOKEN_ONES[w] ?? w),
+  );
+  // "22 and a half" / "22.5"
+  s = s.replace(/(\d+)\s+and\s+a\s+half\b/g, (_, n: string) => `${n}.5`);
+  // Ordinals for set numbers: "first set" -> "set 1"
+  s = s
+    .replace(/\b1st\s+set\b|\bfirst\s+set\b/g, "set 1")
+    .replace(/\b2nd\s+set\b|\bsecond\s+set\b/g, "set 2")
+    .replace(/\b3rd\s+set\b|\bthird\s+set\b/g, "set 3")
+    .replace(/\b4th\s+set\b|\bfourth\s+set\b/g, "set 4")
+    .replace(/\b5th\s+set\b|\bfifth\s+set\b/g, "set 5");
+
+  return s
     .replace(/\b(lbs?|pounds?|kilos?|kilograms?|kgs?)\b/g, " ")
+    .replace(/(?<!\d)\.(?!\d)|[,!?;:]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -207,11 +279,8 @@ function normalizeVoiceText(raw: string): string {
 function matchBlockInTranscript(text: string, blocks: Block[]): { block: Block | null; rest: string } {
   let best: { block: Block; score: number; rest: string } | null = null;
   for (const b of blocks) {
-    const words = b.exercise_name
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, " ")
-      .split(/\s+/)
-      .filter((w) => w.length >= 3);
+    const cleanName = b.exercise_name.toLowerCase().replace(/[^a-z0-9\s]/g, " ").trim();
+    const words = cleanName.split(/\s+/).filter((w) => w.length >= 3);
     if (words.length === 0) continue;
     let hits = 0;
     let rest = text;
@@ -220,6 +289,18 @@ function matchBlockInTranscript(text: string, blocks: Block[]): { block: Block |
       if (re.test(rest)) {
         hits += 1;
         rest = rest.replace(re, " ").replace(/\s+/g, " ").trim();
+      }
+    }
+    // Also match spaced variants of compound names (e.g. "dead lift" -> "deadlift")
+    if (hits === 0 && words.length === 1 && words[0].length >= 6) {
+      const w = words[0];
+      const spaced = rest.match(/\b([a-z]{3,})\s+([a-z]{2,})\b/g) ?? [];
+      for (const pair of spaced) {
+        if (pair.replace(/\s+/g, "") === w) {
+          hits = 1;
+          rest = rest.replace(pair, " ").replace(/\s+/g, " ").trim();
+          break;
+        }
       }
     }
     if (hits > 0 && (!best || hits > best.score)) {
@@ -236,7 +317,6 @@ function parseVoiceCommand(
 ): ParsedVoiceCommand | null {
   if (blocks.length === 0) return null;
   const norm = normalizeVoiceText(raw);
-  const { block: matchedBlock, rest: afterEx } = matchBlockInTranscript(norm, blocks);
 
   // Default target: last interacted exercise -> first block with an incomplete set -> last block.
   const preferred =
@@ -245,9 +325,62 @@ function parseVoiceCommand(
     preferred ??
     blocks.find((b) => (b.sets ?? []).some((s) => !s.completed)) ??
     blocks[blocks.length - 1];
+
+  // 1. Rest timer commands (global, independent of exercise)
+  if (/\b(?:pause|stop)\s+(?:rest|timer)\b/.test(norm)) {
+    return { block: defaultBlock, action: { kind: "rest", mode: "pause" } };
+  }
+  if (/\breset\s+(?:rest|timer)\b/.test(norm)) {
+    return { block: defaultBlock, action: { kind: "rest", mode: "reset" } };
+  }
+  const restMinMatch = norm.match(/\b(?:start\s+)?(?:rest|timer)\s+(?:for\s+)?(\d+(?:\.\d+)?)\s*(?:min|mins|minute|minutes)\b/);
+  if (restMinMatch) {
+    return {
+      block: defaultBlock,
+      action: { kind: "rest", mode: "start", seconds: Math.round(Number(restMinMatch[1]) * 60) },
+    };
+  }
+  const restSecMatch = norm.match(/\b(?:start\s+)?(?:rest|timer)(?:\s+(?:for\s+)?(\d+)\s*(?:sec|secs|second|seconds)?)?\b/);
+  if (restSecMatch && (restSecMatch[1] || /\b(start\s+rest|start\s+timer|rest\s+timer)\b/.test(norm))) {
+    return {
+      block: defaultBlock,
+      action: { kind: "rest", mode: "start", seconds: restSecMatch[1] ? Number(restSecMatch[1]) : undefined },
+    };
+  }
+
+  // 2. Switch / next exercise
+  if (/\bnext\s+exercise\b/.test(norm)) {
+    return { block: defaultBlock, action: { kind: "switch", direction: "next" } };
+  }
+  if (/\b(?:prev|previous)\s+exercise\b/.test(norm)) {
+    return { block: defaultBlock, action: { kind: "switch", direction: "prev" } };
+  }
+
+  const { block: matchedBlock, rest: afterEx } = matchBlockInTranscript(norm, blocks);
   const block = matchedBlock ?? defaultBlock;
 
+  if (matchedBlock && (afterEx === "" || /^(?:(?:switch|go|jump|move|select|open|focus|on|to)\s*)+$/.test(afterEx))) {
+    return { block, action: { kind: "switch" } };
+  }
+
   let text = afterEx;
+
+  // Detect optional set type tag anywhere in command
+  let setType: SetType | undefined;
+  if (/\b(?:warm[\s-]?up|warmup)\b/.test(text)) {
+    setType = "warmup";
+    text = text.replace(/\b(?:warm[\s-]?up|warmup)\b/g, " ").replace(/\s+/g, " ").trim();
+  } else if (/\bdrop(?:\s+set)?\b/.test(text)) {
+    setType = "drop";
+    text = text.replace(/\bdrop(?:\s+set)?\b/g, " ").replace(/\s+/g, " ").trim();
+  } else if (/\b(?:to\s+)?failure\b/.test(text)) {
+    setType = "failure";
+    text = text.replace(/\b(?:to\s+)?failure\b/g, " ").replace(/\s+/g, " ").trim();
+  } else if (/\bworking(?:\s+set)?\b/.test(text)) {
+    setType = "working";
+    text = text.replace(/\bworking(?:\s+set)?\b/g, " ").replace(/\s+/g, " ").trim();
+  }
+
   let setNumber: number | undefined;
   const setMatch = text.match(/\bset\s+(\d+)\b/);
   if (setMatch) {
@@ -255,13 +388,65 @@ function parseVoiceCommand(
     text = text.replace(setMatch[0], " ").replace(/\s+/g, " ").trim();
   }
 
+  // Exercise-level note vs set note
+  const exNoteMatch = text.match(/\bexercise\s+note\s+(.+)$/);
+  if (exNoteMatch && exNoteMatch[1].trim()) {
+    return { block, action: { kind: "exercise_note", text: exNoteMatch[1].trim() } };
+  }
+
   const noteMatch = text.match(/\bnote\s+(.+)$/);
   if (noteMatch && noteMatch[1].trim()) {
     return { block, action: { kind: "note", setNumber, text: noteMatch[1].trim() } };
   }
 
+  // Undo / delete set
+  if (/\b(?:undo|delete|remove)(?:\s+(?:last\s+)?set)?\b/.test(text)) {
+    return { block, action: { kind: "delete", setNumber } };
+  }
+
   if (/\b(same|repeat)\b/.test(text)) {
     return { block, action: { kind: "same", setNumber } };
+  }
+
+  // Delta weight: "up 5", "add 10", "increase 5", "minus 5", "lower 10"
+  const upMatch = text.match(/\b(?:up|add|plus|increase(?:\s+by)?)\s+(\d+(?:\.\d+)?)\b/);
+  if (upMatch && !/\bsets?\b/.test(text)) {
+    return { block, action: { kind: "delta", setNumber, delta: Number(upMatch[1]) } };
+  }
+  const downMatch = text.match(/\b(?:minus|down|lower|decrease(?:\s+by)?)\s+(\d+(?:\.\d+)?)\b/);
+  if (downMatch && !/\bsets?\b/.test(text)) {
+    return { block, action: { kind: "delta", setNumber, delta: -Number(downMatch[1]) } };
+  }
+
+  // Multi-set: "3 sets of 185 for 8" or "add 3 sets"
+  const multiSetWithWeight = text.match(
+    /\b(\d+)\s+sets?(?:\s+of)?\s+(\d+(?:\.\d+)?)\s*(?:for|x|by|at|times|\*|,)?\s*(\d+)\b/,
+  );
+  if (multiSetWithWeight) {
+    const count = Math.min(10, Math.max(1, Number(multiSetWithWeight[1])));
+    const weight = Number(multiSetWithWeight[2]);
+    const reps = Math.round(Number(multiSetWithWeight[3]));
+    return { block, action: { kind: "add_sets", count, weight, reps, setType } };
+  }
+  const addSetsOnly = text.match(/\b(?:add\s+)?(\d+)\s+sets?\b/);
+  if (addSetsOnly) {
+    const count = Math.min(10, Math.max(1, Number(addSetsOnly[1])));
+    return { block, action: { kind: "add_sets", count, setType } };
+  }
+
+  // Multi-rep list at one weight: "185 for 8, 8, and 7"
+  const multiRepList = text.match(
+    /^(\d+(?:\.\d+)?)\s*(?:for|at|x)?\s*(\d+(?:\s*(?:,|and)\s*\d+)+)\b/,
+  );
+  if (multiRepList) {
+    const weight = Number(multiRepList[1]);
+    const repsList = multiRepList[2]
+      .split(/\s*(?:,|and)\s*/)
+      .map((n) => Math.round(Number(n)))
+      .filter((n) => n > 0 && n <= 50);
+    if (repsList.length >= 2) {
+      return { block, action: { kind: "multi_log", weight, repsList, setType } };
+    }
   }
 
   // "135 4 8" where "for" was transcribed as "4"
@@ -274,6 +459,7 @@ function parseVoiceCommand(
         setNumber,
         weight: Number(threeNumFor[1]),
         reps: Math.round(Number(threeNumFor[2])),
+        setType,
       },
     };
   }
@@ -295,6 +481,7 @@ function parseVoiceCommand(
           setNumber,
           weight: w,
           reps: r,
+          setType,
         },
       };
     }
@@ -310,6 +497,7 @@ function parseVoiceCommand(
         setNumber,
         weight: Number(gluedFor[1]),
         reps: Number(gluedFor[2]),
+        setType,
       },
     };
   }
@@ -319,12 +507,26 @@ function parseVoiceCommand(
   if (repsOnly) {
     return {
       block,
-      action: { kind: "log", setNumber, reps: Math.round(Number(repsOnly[1])) },
+      action: { kind: "log", setNumber, reps: Math.round(Number(repsOnly[1])), setType },
     };
   }
 
   if (/\b(done|check|complete|finished)\b/.test(text)) {
     return { block, action: { kind: "done", setNumber } };
+  }
+
+  // Just a set type command (e.g. "mark set 2 warmup" or "warmup")
+  if (setType && text.length <= 12) {
+    return { block, action: { kind: "set_type", setNumber, setType } };
+  }
+
+  // Motivational support for self-doubt, fatigue, or frustration
+  if (
+    /\b(can'?t do (?:this|it)|cannot do (?:this|it)|can'?t handle|can'?t lift|can'?t keep going|can'?t finish|don'?t (?:want to|wanna|feel like)|not (?:feeling it|in the mood|gonna make it|going to make it)|too hard|so hard|too heavy|so heavy|want to quit|wanna quit|i quit|give up|giving up|exhausted|drained|feeling weak|feel weak|i'?m weak|losing it|mentally|i'?m done|hate this|hate working out|no energy|so tired|i'?m tired|burnt out|burned out|gassed|wiped|cooked|struggling|impossible|skip this)\b/i.test(
+      raw,
+    )
+  ) {
+    return { block, action: { kind: "encourage" } };
   }
 
   return null;
@@ -404,13 +606,65 @@ function safeDate(sessionDate: string | null | undefined, createdAt?: string | n
   return todayIso();
 }
 
+const SET_TYPE_ORDER: SetType[] = ["working", "warmup", "drop", "failure"];
+const SET_TYPE_META: Record<SetType, { badge: string; label: string }> = {
+  working: { badge: "", label: "Working set" },
+  warmup: { badge: "W", label: "Warmup set" },
+  drop: { badge: "D", label: "Drop set" },
+  failure: { badge: "F", label: "To failure" },
+};
+
+function nextSetType(current: SetType | undefined): SetType {
+  const idx = SET_TYPE_ORDER.indexOf(current ?? "working");
+  return SET_TYPE_ORDER[(idx + 1) % SET_TYPE_ORDER.length];
+}
+
+function convertWeightClient(w: number, from: WeightUnit, to: WeightUnit): number {
+  if (from === to) return w;
+  const factor = 2.2046226218;
+  const raw = from === "lb" ? w / factor : w * factor;
+  return Math.round(raw * 10) / 10;
+}
+
+function computeSetPr(set: WorkoutSet, prBest: ExercisePrBest | null | undefined): string | null {
+  if (!set.completed || set.set_type === "warmup") return null;
+  if (set.weight === null || set.reps === null || set.weight <= 0 || set.reps <= 0) return null;
+  if (!prBest) return null; // Need prior history to celebrate beating a PR
+  const e1rm = Math.round(set.weight * (1 + set.reps / 30) * 10) / 10;
+  if (prBest.best_weight !== null && set.weight > prBest.best_weight) return "Weight PR";
+  if (prBest.best_e1rm !== null && e1rm > prBest.best_e1rm) return "1RM PR";
+  const vol = Math.round(set.weight * set.reps * 10) / 10;
+  if (prBest.best_volume !== null && vol > prBest.best_volume) return "Vol PR";
+  return null;
+}
+
+function calcPlatesPerSide(targetWeight: number, barWeight: number, unit: WeightUnit): { plates: number[]; remainder: number } {
+  const available = unit === "kg" ? [25, 20, 15, 10, 5, 2.5, 1.25] : [45, 35, 25, 10, 5, 2.5];
+  let perSide = Math.max(0, (targetWeight - barWeight) / 2);
+  const plates: number[] = [];
+  for (const p of available) {
+    while (perSide + 1e-6 >= p) {
+      plates.push(p);
+      perSide -= p;
+    }
+  }
+  return { plates, remainder: Math.round(perSide * 2 * 10) / 10 };
+}
+
 /** Makes a session safe to render even if the backend omitted fields. */
 function normalizeDetail(d: SessionDetail): SessionDetail {
   const blocks = (d.blocks ?? []).map((b) => ({
     ...b,
     weight_unit: b.weight_unit === "kg" ? ("kg" as WeightUnit) : ("lb" as WeightUnit),
-    sets: b.sets ?? [],
-    last_time: b.last_time ? { ...b.last_time, sets: b.last_time.sets ?? [] } : null,
+    superset_group: b.superset_group ?? null,
+    pr_best: b.pr_best ?? null,
+    sets: (b.sets ?? []).map((s) => ({ ...s, set_type: (s.set_type ?? "working") as SetType })),
+    last_time: b.last_time
+      ? {
+          ...b.last_time,
+          sets: (b.last_time.sets ?? []).map((s) => ({ ...s, set_type: (s.set_type ?? "working") as SetType })),
+        }
+      : null,
   }));
   return { ...d, session_date: safeDate(d.session_date, d.created_at), blocks };
 }
@@ -1150,7 +1404,7 @@ function AccountModal({
   );
 }
 
-type Screen = "today" | "templates" | "history" | "exercises";
+type Screen = "today" | "templates" | "history" | "exercises" | "clients" | "client" | "programs";
 
 function WorkoutApp({
   currentUser,
@@ -1172,8 +1426,11 @@ function WorkoutApp({
   const [schedule, setSchedule] = useState<TemplateScheduleEntry[]>([]);
   const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
 
-  const [screen, setScreen] = useState<Screen>("today");
+  const [screen, setScreen] = useState<Screen>(currentUser.role === "trainer" ? "clients" : "today");
+  const [selectedClientId, setSelectedClientId] = useState<number | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>(todayIso());
+  const [myAssignments, setMyAssignments] = useState<Assignment[]>([]);
+  const [coachLinks, setCoachLinks] = useState<CoachLink[]>([]);
   // Which session tab is open on the selected day (null = first one).
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<SessionDetail | null>(null);
@@ -1200,6 +1457,7 @@ function WorkoutApp({
   // Pre-session wizard; presetTemplate is set by "Use template".
   const [wizardOpen, setWizardOpen] = useState(false);
   const [presetTemplate, setPresetTemplate] = useState<WorkoutTemplate | null>(null);
+  const [presetAssignmentId, setPresetAssignmentId] = useState<number | null>(null);
   const [timerKick, setTimerKick] = useState(0);
 
   const [accountOpen, setAccountOpen] = useState(false);
@@ -1313,6 +1571,26 @@ function WorkoutApp({
   useEffect(() => {
     void loadScheduleAndTemplates();
   }, [loadScheduleAndTemplates]);
+
+  useEffect(() => {
+    listAssignments()
+      .then((list) => setMyAssignments(Array.isArray(list) ? list : []))
+      .catch(() => {});
+    getCoachLinks()
+      .then((list) => setCoachLinks(Array.isArray(list) ? list : []))
+      .catch(() => {});
+  }, [currentUser.id]);
+
+  async function respondCoach(linkId: number, action: "accept" | "decline" | "end") {
+    await respondCoachLink(linkId, action);
+    setCoachLinks(await getCoachLinks());
+    if (action === "accept") {
+      await Promise.all([loadSessions(true), loadScheduleAndTemplates()]);
+    }
+    listAssignments()
+      .then((list) => setMyAssignments(Array.isArray(list) ? list : []))
+      .catch(() => {});
+  }
 
   const scheduleByDay = useMemo(() => {
     const map = new Map<number, TemplateScheduleEntry>();
@@ -1547,9 +1825,18 @@ function WorkoutApp({
   const replaceBlock = useCallback((updated: Block) => {
     setDetail((current) => {
       if (!current) return current;
-      const safe = { ...updated, sets: updated.sets ?? [] };
+      const safe: Block = {
+        ...updated,
+        superset_group: updated.superset_group ?? null,
+        pr_best: updated.pr_best ?? null,
+        sets: (updated.sets ?? []).map((s) => ({ ...s, set_type: (s.set_type ?? "working") as SetType })),
+      };
       if (safe.last_time === undefined) {
         safe.last_time = current.blocks?.find((b) => b.id === safe.id)?.last_time ?? null;
+      }
+      if (safe.pr_best === null) {
+        const prevPr = current.blocks?.find((b) => b.id === safe.id)?.pr_best ?? null;
+        if (prevPr) safe.pr_best = prevPr;
       }
       const next = {
         ...current,
@@ -1594,8 +1881,9 @@ function WorkoutApp({
     setScreen("today");
   }
 
-  function openWizard(template: WorkoutTemplate | null) {
+  function openWizard(template: WorkoutTemplate | null, assignmentId: number | null = null) {
     setPresetTemplate(template);
+    setPresetAssignmentId(assignmentId);
     setWizardOpen(true);
   }
 
@@ -1612,6 +1900,23 @@ function WorkoutApp({
     }
     setSessions(list);
     if (activeId === session.id) setSelectedId(null);
+  }
+
+  async function handleSessionMoved(moved: SessionSummary) {
+    const safe = { ...moved, session_date: safeDate(moved.session_date, moved.created_at) };
+    setSessions((current) => {
+      const exists = current.some((s) => s.id === safe.id);
+      const next = exists
+        ? current.map((s) => (s.id === safe.id ? { ...s, ...safe } : s))
+        : [safe, ...current];
+      saveCachedSessions(currentUser.id, next);
+      return next;
+    });
+    setSelectedDate(safe.session_date);
+    setSelectedId(safe.id);
+    setScreen("today");
+    void loadSessions(true);
+    await loadDetail(safe.id);
   }
 
   async function handleSessionStarted(created: SessionSummary) {
@@ -1631,7 +1936,11 @@ function WorkoutApp({
     }
     setWizardOpen(false);
     setPresetTemplate(null);
+    setPresetAssignmentId(null);
     setTimerKick((k) => k + 1);
+    listAssignments()
+      .then((list) => setMyAssignments(Array.isArray(list) ? list : []))
+      .catch(() => {});
   }
 
   async function handleLogout() {
@@ -1647,12 +1956,25 @@ function WorkoutApp({
   const today = todayIso();
   const isToday = selectedDate === today;
   
-  const navItems: { id: Screen; label: string }[] = [
-    { id: "today", label: "Today" },
-    { id: "templates", label: "Templates" },
-    { id: "history", label: "History & Stats" },
-    { id: "exercises", label: "Exercises" },
-  ];
+  const navItems: { id: Screen; label: string }[] =
+    currentUser.role === "trainer"
+      ? [
+          { id: "clients", label: "Clients" },
+          { id: "programs", label: "Programs" },
+          { id: "today", label: "Today" },
+          { id: "templates", label: "Templates" },
+          { id: "history", label: "History & Stats" },
+          { id: "exercises", label: "Exercises" },
+        ]
+      : [
+          { id: "today", label: "Today" },
+          { id: "templates", label: "Templates" },
+          { id: "history", label: "History & Stats" },
+          { id: "exercises", label: "Exercises" },
+        ];
+  const pendingCoachLinks = coachLinks.filter((l) => l.status === "pending");
+  const activeCoachLinks = coachLinks.filter((l) => l.status === "active");
+  const selectedDateAssignments = myAssignments.filter((a) => assignmentMatchesDate(a, selectedDate));
 
   return (
     <div
@@ -1830,6 +2152,73 @@ function WorkoutApp({
 
       <div className="layout">
         <main className="main">
+          {(pendingCoachLinks.length > 0 || activeCoachLinks.length > 0) && (
+            <div className="card coach-request-card">
+              <h3 className="section-title">My Coaches</h3>
+              <ul className="coach-link-list">
+                {pendingCoachLinks.map((l) => (
+                  <li key={l.relationship_id}>
+                    <span>
+                      <strong>{l.name}</strong> wants to coach you.
+                    </span>
+                    <span className="coach-link-actions">
+                      <button type="button" className="btn small primary" onClick={() => void respondCoach(l.relationship_id, "accept")}>
+                        Accept
+                      </button>
+                      <button type="button" className="btn small" onClick={() => void respondCoach(l.relationship_id, "decline")}>
+                        Decline
+                      </button>
+                    </span>
+                  </li>
+                ))}
+                {activeCoachLinks.map((l) => (
+                  <li key={l.relationship_id}>
+                    <span>
+                      <strong>{l.name}</strong> <span className="muted small">is coaching you</span>
+                    </span>
+                    <span className="coach-link-actions">
+                      <button
+                        type="button"
+                        className="btn small danger-outline"
+                        onClick={() => {
+                          if (window.confirm("Leave " + l.name + " as your coach?")) {
+                            void respondCoach(l.relationship_id, "end");
+                          }
+                        }}
+                      >
+                        Leave
+                      </button>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {screen === "today" && selectedDateAssignments.length > 0 && (
+            <div className="card assigned-today-card">
+              <h3 className="section-title">Assigned for {formatDayCompact(selectedDate)}</h3>
+              {selectedDateAssignments.map((a) => (
+                <div key={a.id} className="assigned-today-row">
+                  <div>
+                    <strong>{a.template_name}</strong>
+                    {a.completed_at && <span className="badge"> ✓ Completed</span>}
+                    {a.notes && <p className="muted small">{a.notes}</p>}
+                  </div>
+                  {a.template && !a.completed_at && (
+                    <button
+                      type="button"
+                      className="btn small primary"
+                      onClick={() => openWizard(a.template, a.id)}
+                    >
+                      Start assigned workout
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
           {screen === "today" && (() => {
             const prevDate = shiftIsoDate(selectedDate, -1);
             const nextDate = shiftIsoDate(selectedDate, 1);
@@ -2024,10 +2413,14 @@ function WorkoutApp({
                   onSetUpdated={replaceSet}
                   onChanged={refreshDetail}
                   onSessionNotesSaved={handleSessionNotesSaved}
+                  onMoved={handleSessionMoved}
                   onDelete={handleDeleteSession}
                   activeBlockId={activeBlockId}
                   onActiveBlockChange={setActiveBlockId}
                 />
+              )}
+              {detail && detail.id === activeId && !detailLoading && detailError === null && (
+                <SessionFeedbackPanel sessionId={detail.id} currentUser={currentUser} />
               )}
 
               {!sessionsLoading && sessionsError === null && daySessions.length > 0 && (
@@ -2067,6 +2460,27 @@ function WorkoutApp({
             />
           )}
 
+          {screen === "clients" && currentUser.role === "trainer" && (
+            <TrainerClientsScreen
+              onOpenClient={(c) => {
+                setSelectedClientId(c.id);
+                setScreen("client");
+              }}
+            />
+          )}
+
+          {screen === "client" && currentUser.role === "trainer" && selectedClientId !== null && (
+            <TrainerClientScreen
+              clientId={selectedClientId}
+              currentUser={currentUser}
+              defaultUnit={defaultUnit}
+              warnMinutes={warnMinutes}
+              onBack={() => setScreen("clients")}
+            />
+          )}
+
+          {screen === "programs" && currentUser.role === "trainer" && <TrainerProgramsScreen />}
+
           {screen === "templates" && (
             <TemplatesScreen
               schedule={schedule}
@@ -2097,9 +2511,11 @@ function WorkoutApp({
           userId={currentUser.id}
           sessions={sessions}
           presetTemplate={presetTemplate}
+          assignmentId={presetAssignmentId}
           onCancel={() => {
             setWizardOpen(false);
             setPresetTemplate(null);
+            setPresetAssignmentId(null);
           }}
           onStarted={handleSessionStarted}
         />
@@ -2111,7 +2527,6 @@ function WorkoutApp({
           initialElapsedSec={sessionElapsedRef.current}
           onClose={() => setPostSurveySession(null)}
           onSaved={async () => {
-            setPostSurveySession(null);
             await refreshDetail();
           }}
         />
@@ -2133,9 +2548,20 @@ function WorkoutApp({
           defaultUnit={defaultUnit}
           defaultRest={defaultRest}
           warnMinutes={warnMinutes}
+          isTrainer={currentUser.role === "trainer"}
           onUnit={changeDefaultUnit}
           onRest={changeDefaultRest}
           onWarn={changeWarnMinutes}
+          onEnableTrainer={async () => {
+            const updated = await updateMe({ role: "trainer" });
+            onUserUpdated(updated);
+            setScreen("clients");
+          }}
+          onDisableTrainer={async () => {
+            const updated = await updateMe({ role: "client" });
+            onUserUpdated(updated);
+            setScreen("today");
+          }}
           onClose={() => setSettingsOpen(false)}
         />
       )}
@@ -2147,23 +2573,1015 @@ function WorkoutApp({
 // Settings (default unit, default rest, long-session warning)
 // ---------------------------------------------------------------------------
 
+function assignmentMatchesDate(a: Assignment, date: string): boolean {
+  if (a.scheduled_date) return a.scheduled_date === date;
+  if (a.day_of_week === null || a.day_of_week === undefined) return false;
+  if (weekdayIndex(date) !== a.day_of_week) return false;
+  if (a.start_date && date < a.start_date) return false;
+  if (a.end_date && date > a.end_date) return false;
+  return true;
+}
+
+function SessionFeedbackPanel({
+  sessionId,
+  currentUser,
+}: {
+  sessionId: number;
+  currentUser: User;
+}) {
+  const [feedback, setFeedback] = useState<SessionFeedback | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [text, setText] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [editText, setEditText] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      setFeedback(await getSessionFeedback(sessionId));
+      setError(null);
+    } catch (err) {
+      setError(err);
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    setText("");
+    void load();
+  }, [load]);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (!text.trim()) return;
+    setSaving(true);
+    setError(null);
+    try {
+      setFeedback(await addSessionComment(sessionId, text.trim()));
+      setText("");
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function toggleReviewed(reviewed: boolean) {
+    try {
+      setFeedback(await setSessionReviewed(sessionId, reviewed));
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  async function saveEdit(commentId: number) {
+    if (!editText.trim()) return;
+    try {
+      setFeedback(await updateSessionComment(commentId, editText.trim()));
+      setEditingId(null);
+      setEditText("");
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  async function removeComment(commentId: number) {
+    try {
+      await deleteSessionComment(commentId);
+      setFeedback(await getSessionFeedback(sessionId));
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  const isTrainer = currentUser.role === "trainer";
+  const comments = feedback?.comments ?? [];
+
+  return (
+    <div className="card session-feedback-card">
+      <div className="session-feedback-head">
+        <h3 className="section-title">Coach Feedback</h3>
+        {isTrainer ? (
+          <button
+            type="button"
+            className={"btn small" + (feedback?.reviewed_at ? " primary" : "")}
+            onClick={() => void toggleReviewed(!feedback?.reviewed_at)}
+          >
+            {feedback?.reviewed_at ? "✓ Reviewed" : "Mark reviewed"}
+          </button>
+        ) : feedback?.reviewed_at ? (
+          <span className="badge">Reviewed by coach</span>
+        ) : null}
+      </div>
+      {comments.length === 0 && <p className="muted small">No feedback yet.</p>}
+      {comments.length > 0 && (
+        <ul className="feedback-list">
+          {comments.map((c) => (
+            <li key={c.id} className={"feedback-item" + (c.author_role === "trainer" ? " coach" : "")}>
+              <div className="feedback-meta small">
+                <strong>{c.author_name}</strong>
+                {c.author_role === "trainer" && <span className="badge">Coach</span>}
+                <span className="muted">{c.created_at}</span>
+                {c.author_id === currentUser.id && editingId !== c.id && (
+                  <span className="coach-link-actions">
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => {
+                        setEditingId(c.id);
+                        setEditText(c.body);
+                      }}
+                    >
+                      Edit
+                    </button>
+                    <button type="button" className="btn small danger-outline" onClick={() => void removeComment(c.id)}>
+                      Delete
+                    </button>
+                  </span>
+                )}
+              </div>
+              {editingId === c.id ? (
+                <div className="feedback-form">
+                  <textarea value={editText} onChange={(e) => setEditText(e.target.value)} rows={2} />
+                  <button type="button" className="btn small primary" onClick={() => void saveEdit(c.id)}>
+                    Save
+                  </button>
+                  <button type="button" className="btn small" onClick={() => setEditingId(null)}>
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <p>{c.body}</p>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      <form className="feedback-form" onSubmit={(e) => void submit(e)}>
+        <textarea
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder={isTrainer ? "Leave feedback for this workout…" : "Reply to your coach…"}
+          rows={2}
+        />
+        <button type="submit" className="btn small primary" disabled={saving || !text.trim()}>
+          {saving ? "Sending…" : "Post"}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function TrainerClientsScreen({
+  onOpenClient,
+}: {
+  onOpenClient: (client: RosterClient) => void;
+}) {
+  const [roster, setRoster] = useState<RosterClient[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [email, setEmail] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [addMsg, setAddMsg] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      setRoster(await getTrainerRoster());
+      setError(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function addClient(e: FormEvent) {
+    e.preventDefault();
+    if (!email.trim()) return;
+    setAdding(true);
+    setAddMsg(null);
+    setError(null);
+    try {
+      await addRosterClient(email.trim());
+      setEmail("");
+      setAddMsg("Client request sent.");
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setAdding(false);
+    }
+  }
+
+  const q = search.trim().toLowerCase();
+  const matchesSearch = (r: RosterClient) =>
+    !q || r.name.toLowerCase().includes(q) || r.email.toLowerCase().includes(q);
+  const active = roster.filter((r) => r.status === "active" && matchesSearch(r));
+  const pending = roster.filter((r) => r.status === "pending" && matchesSearch(r));
+  const ended = roster.filter((r) => r.status === "ended" && matchesSearch(r));
+
+  function renderClient(c: RosterClient) {
+    return (
+      <li key={c.relationship_id} className="card trainer-client-card">
+        <div>
+          <strong>{c.name}</strong> <span className="muted small">{c.email}</span>
+          <div className="muted small">
+            Last workout: {c.last_session_date ? formatShortDate(c.last_session_date) : "—"} ·{" "}
+            {c.sessions_this_week} this week · {c.total_sessions} total
+            {c.unreviewed_sessions > 0 && (
+              <span className="badge unreviewed"> {c.unreviewed_sessions} unreviewed</span>
+            )}
+          </div>
+        </div>
+        {c.status === "active" && (
+          <span className="coach-link-actions">
+            <button type="button" className="btn small primary" onClick={() => onOpenClient(c)}>
+              Open
+            </button>
+            <button
+              type="button"
+              className="btn small danger-outline"
+              onClick={() => {
+                if (!window.confirm("End coaching access for " + c.name + "?")) return;
+                void respondCoachLink(c.relationship_id, "end").then(() => load());
+              }}
+            >
+              End
+            </button>
+          </span>
+        )}
+        {c.status === "pending" && <span className="badge">Awaiting client</span>}
+        {c.status === "ended" && <span className="badge muted-badge">Ended</span>}
+      </li>
+    );
+  }
+
+  return (
+    <section className="screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Clients</h2>
+        <button type="button" className="btn small" onClick={() => void load()}>
+          ↻ Refresh
+        </button>
+      </div>
+      <form className="card roster-add-form" onSubmit={(e) => void addClient(e)}>
+        <input
+          type="email"
+          className="input"
+          placeholder="client@email.com"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          aria-label="Client email"
+        />
+        <button type="submit" className="btn primary" disabled={adding || !email.trim()}>
+          {adding ? "Sending…" : "Add client"}
+        </button>
+      </form>
+      <input
+        type="search"
+        className="input roster-search"
+        placeholder="Search clients…"
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        aria-label="Search clients"
+      />
+      {addMsg && <p className="muted small">{addMsg}</p>}
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {loading && <p className="muted">Loading clients…</p>}
+      {!loading && roster.length === 0 && (
+        <p className="muted">No clients yet. Add a client by email to send a coaching request.</p>
+      )}
+      {pending.length > 0 && (
+        <>
+          <h3 className="section-title">Pending ({pending.length})</h3>
+          <ul className="trainer-client-list">{pending.map(renderClient)}</ul>
+        </>
+      )}
+      <h3 className="section-title">Active ({active.length})</h3>
+      <ul className="trainer-client-list">{active.map(renderClient)}</ul>
+      {ended.length > 0 && (
+        <>
+          <h3 className="section-title">Ended ({ended.length})</h3>
+          <ul className="trainer-client-list">{ended.map(renderClient)}</ul>
+        </>
+      )}
+    </section>
+  );
+}
+
+function TrainerClientScreen({
+  clientId,
+  currentUser,
+  defaultUnit,
+  warnMinutes,
+  onBack,
+}: {
+  clientId: number;
+  currentUser: User;
+  defaultUnit: WeightUnit;
+  warnMinutes: number;
+  onBack: () => void;
+}) {
+  const [client, setClient] = useState<RosterClient | null>(null);
+  const [tab, setTab] = useState<"overview" | "sessions" | "stats" | "program">("overview");
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [assignments, setAssignments] = useState<Assignment[]>([]);
+  const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [presetTemplate, setPresetTemplate] = useState<WorkoutTemplate | null>(null);
+  const [postSurveySession, setPostSurveySession] = useState<SessionDetail | null>(null);
+
+  const loadClient = useCallback(async () => {
+    try {
+      const [roster, sessionList, assignmentList, templateList, clientTemplateList] = await Promise.all([
+        getTrainerRoster(),
+        listSessions({ user_id: clientId }),
+        listAssignments(clientId),
+        listTemplates(),
+        listTemplates({ user_id: clientId }),
+      ]);
+      setClient(roster.find((r) => r.id === clientId) ?? null);
+      setSessions(Array.isArray(sessionList) ? sessionList.map((s) => ({ ...s, session_date: safeDate(s.session_date, s.created_at) })) : []);
+      setAssignments(Array.isArray(assignmentList) ? assignmentList : []);
+      const merged = new Map<number, WorkoutTemplate>();
+      for (const t of [...(Array.isArray(templateList) ? templateList : []), ...(Array.isArray(clientTemplateList) ? clientTemplateList : [])]) {
+        merged.set(t.id, t);
+      }
+      setTemplates(Array.from(merged.values()));
+      setError(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [clientId]);
+
+  useEffect(() => {
+    void loadClient();
+  }, [loadClient]);
+
+  async function refreshDetail(id: number) {
+    try {
+      const fresh = normalizeDetail(await getSession(id));
+      setDetail(fresh);
+    } catch (err) {
+      setError(err);
+    }
+    await loadClient();
+  }
+
+  async function openSession(id: number) {
+    setError(null);
+    try {
+      setDetail(normalizeDetail(await getSession(id)));
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  async function deleteClientSession(s: SessionSummary) {
+    try {
+      await deleteSession(s.id);
+      if (detail?.id === s.id) setDetail(null);
+      await loadClient();
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  const ordered = [...sessions].sort((a, b) =>
+    a.session_date === b.session_date ? b.id - a.id : a.session_date < b.session_date ? 1 : -1,
+  );
+
+  return (
+    <section className="screen trainer-client-screen">
+      <div className="trainer-client-head">
+        <button type="button" className="btn small" onClick={onBack}>
+          ← Clients
+        </button>
+        <div>
+          <h2 className="screen-title">{client?.name ?? "Client"}</h2>
+          {client && <p className="muted small">{client.email}</p>}
+        </div>
+        <button
+          type="button"
+          className="btn primary"
+          onClick={() => {
+            setPresetTemplate(null);
+            setWizardOpen(true);
+          }}
+        >
+          + Start session
+        </button>
+      </div>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {loading && <p className="muted">Loading client…</p>}
+      <div className="plan-tabs" role="tablist">
+        {([["overview", "Overview"], ["sessions", "Sessions"], ["stats", "Stats & History"], ["program", "Program"]] as const).map(
+          ([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={tab === key}
+              className={"pill" + (tab === key ? " active" : "")}
+              onClick={() => setTab(key)}
+            >
+              {label}
+            </button>
+          ),
+        )}
+      </div>
+
+      {tab === "overview" && (
+        <div className="card trainer-overview">
+          <div className="stats-grid">
+            <div className="card stat">
+              <span className="stat-value">{client?.sessions_this_week ?? 0}</span>
+              <span className="muted small">Sessions this week</span>
+            </div>
+            <div className="card stat">
+              <span className="stat-value">{client?.total_sessions ?? sessions.length}</span>
+              <span className="muted small">Total sessions</span>
+            </div>
+            <div className="card stat">
+              <span className="stat-value">{client?.unreviewed_sessions ?? 0}</span>
+              <span className="muted small">Unreviewed</span>
+            </div>
+            <div className="card stat">
+              <span className="stat-value">
+                {client?.last_session_date ? formatShortDate(client.last_session_date) : "—"}
+              </span>
+              <span className="muted small">Last workout</span>
+            </div>
+          </div>
+          <h3 className="section-title">Recent sessions</h3>
+          <ul className="history-list">
+            {ordered.slice(0, 5).map((s) => (
+              <li key={s.id}>
+                <button
+                  type="button"
+                  className="history-item"
+                  onClick={() => {
+                    setTab("sessions");
+                    void openSession(s.id);
+                  }}
+                >
+                  <span>
+                    <strong>{s.title}</strong>
+                    <span className="muted small"> · {formatDayLong(s.session_date)}</span>
+                  </span>
+                  {!s.finished_at && <span className="badge">In progress</span>}
+                </button>
+              </li>
+            ))}
+            {ordered.length === 0 && <li className="muted small">No sessions logged yet.</li>}
+          </ul>
+          <h3 className="section-title">Assignments</h3>
+          <p className="small">
+            {assignments.length} assigned · {assignments.filter((a) => a.completed_at).length} completed
+          </p>
+        </div>
+      )}
+
+      {tab === "sessions" && (detail ? (
+        <div>
+          <button type="button" className="btn small" onClick={() => setDetail(null)}>
+            ← Sessions
+          </button>
+          <SessionView
+            detail={detail}
+            defaultUnit={defaultUnit}
+            warnMinutes={warnMinutes}
+            overtimeAsk={false}
+            onDismissOvertime={() => {}}
+            onFinishWorkout={() => setPostSurveySession(detail)}
+            onBlockUpdated={(block) =>
+              setDetail((d) =>
+                d ? { ...d, blocks: (d.blocks ?? []).map((b) => (b.id === block.id ? { ...b, ...block } : b)) } : d,
+              )
+            }
+            onSetUpdated={(set) =>
+              setDetail((d) =>
+                d
+                  ? {
+                      ...d,
+                      blocks: (d.blocks ?? []).map((b) => ({
+                        ...b,
+                        sets: (b.sets ?? []).map((s) => (s.id === set.id ? { ...s, ...set } : s)),
+                      })),
+                    }
+                  : d,
+              )
+            }
+            onChanged={() => refreshDetail(detail.id)}
+            onSessionNotesSaved={(id, notes) =>
+              setDetail((d) => (d && d.id === id ? { ...d, notes } : d))
+            }
+            onMoved={async (moved) => {
+              await loadClient();
+              await refreshDetail(moved.id);
+            }}
+            onDelete={deleteClientSession}
+          />
+          <SessionFeedbackPanel sessionId={detail.id} currentUser={currentUser} />
+        </div>
+      ) : (
+        <>
+          <ul className="history-list trainer-session-list">
+            {ordered.length === 0 && <li className="muted">No sessions logged yet.</li>}
+            {ordered.map((s) => (
+              <li key={s.id}>
+                <button type="button" className="history-item" onClick={() => void openSession(s.id)}>
+                  <span>
+                    <strong>{s.title}</strong>
+                    <span className="muted small"> · {formatDayLong(s.session_date)}</span>
+                  </span>
+                  {!s.finished_at && <span className="badge">In progress</span>}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      ))}
+
+      {tab === "stats" && (
+        <HistoryScreen
+          userId={clientId}
+          clientId={clientId}
+          unit={defaultUnit}
+          sessions={sessions}
+          onOpenSession={(s) => {
+            setTab("sessions");
+            void openSession(s.id);
+          }}
+          onRestored={() => loadClient()}
+        />
+      )}
+
+      {tab === "program" && (
+        <ClientProgramPanel
+          clientId={clientId}
+          templates={templates}
+          assignments={assignments}
+          onChanged={loadClient}
+        />
+      )}
+
+      {wizardOpen && (
+        <PreSessionWizard
+          date={todayIso()}
+          defaultUnit={defaultUnit}
+          userId={clientId}
+          sessions={sessions}
+          presetTemplate={presetTemplate}
+          onCancel={() => {
+            setWizardOpen(false);
+            setPresetTemplate(null);
+          }}
+          onStarted={async (created) => {
+            setWizardOpen(false);
+            setPresetTemplate(null);
+            setTab("sessions");
+            await loadClient();
+            await openSession(created.id);
+          }}
+        />
+      )}
+
+      {postSurveySession && (
+        <PostWorkoutModal
+          session={postSurveySession}
+          initialElapsedSec={0}
+          onClose={() => setPostSurveySession(null)}
+          onSaved={async () => {
+            if (postSurveySession) await refreshDetail(postSurveySession.id);
+          }}
+        />
+      )}
+    </section>
+  );
+}
+
+function ClientProgramPanel({
+  clientId,
+  templates,
+  assignments,
+  onChanged,
+}: {
+  clientId: number;
+  templates: WorkoutTemplate[];
+  assignments: Assignment[];
+  onChanged: () => Promise<void>;
+}) {
+  const [templateId, setTemplateId] = useState<number | "">("");
+  const [mode, setMode] = useState<"date" | "weekday">("date");
+  const [date, setDate] = useState(todayIso());
+  const [weekday, setWeekday] = useState(0);
+  const [startDate, setStartDate] = useState(todayIso());
+  const [endDate, setEndDate] = useState(shiftIsoDate(todayIso(), 27));
+  const [notes, setNotes] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [editingId, setEditingId] = useState<number | null>(null);
+
+  function startEdit(a: Assignment) {
+    setEditingId(a.id);
+    setTemplateId(a.template_id);
+    setMode(a.scheduled_date ? "date" : "weekday");
+    setDate(a.scheduled_date ?? todayIso());
+    setWeekday(a.day_of_week ?? 0);
+    setStartDate(a.start_date ?? todayIso());
+    setEndDate(a.end_date ?? shiftIsoDate(todayIso(), 27));
+    setNotes(a.notes ?? "");
+    setError(null);
+  }
+
+  function cancelEdit() {
+    setEditingId(null);
+    setTemplateId("");
+    setNotes("");
+    setError(null);
+  }
+
+  async function addAssignment(e: FormEvent) {
+    e.preventDefault();
+    if (templateId === "") return;
+    setSaving(true);
+    setError(null);
+    try {
+      const payload = {
+        template_id: Number(templateId),
+        scheduled_date: mode === "date" ? date : undefined,
+        day_of_week: mode === "weekday" ? weekday : undefined,
+        start_date: mode === "weekday" ? startDate : undefined,
+        end_date: mode === "weekday" ? endDate : undefined,
+        notes: notes.trim() || undefined,
+      };
+      if (editingId !== null) {
+        await updateAssignment(editingId, payload);
+      } else {
+        await createAssignment({ client_id: clientId, ...payload });
+      }
+      setEditingId(null);
+      setNotes("");
+      await onChanged();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="client-program-panel">
+      <form className="card assignment-form" onSubmit={(e) => void addAssignment(e)}>
+        <h3 className="section-title">{editingId !== null ? "Edit assignment" : "Assign a workout"}</h3>
+        <div className="assignment-form-grid">
+          <label className="small">
+            Template
+            <select className="input" value={templateId} onChange={(e) => setTemplateId(e.target.value === "" ? "" : Number(e.target.value))}>
+              <option value="">Choose template…</option>
+              {templates.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}{t.is_builtin ? " (starter)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="small">
+            Schedule
+            <select className="input" value={mode} onChange={(e) => setMode(e.target.value as "date" | "weekday")}>
+              <option value="date">Specific date</option>
+              <option value="weekday">Repeating weekday</option>
+            </select>
+          </label>
+          {mode === "date" ? (
+            <label className="small">
+              Date
+              <input type="date" className="input" value={date} onChange={(e) => setDate(e.target.value)} />
+            </label>
+          ) : (
+            <>
+              <label className="small">
+                Weekday
+                <select className="input" value={weekday} onChange={(e) => setWeekday(Number(e.target.value))}>
+                  {WEEKDAY_NAMES.map((name, i) => (
+                    <option key={name} value={i}>{name}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="small">
+                From
+                <input type="date" className="input" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+              </label>
+              <label className="small">
+                To
+                <input type="date" className="input" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+              </label>
+            </>
+          )}
+          <label className="small assignment-notes-field">
+            Notes (optional)
+            <input className="input" value={notes} onChange={(e) => setNotes(e.target.value)} />
+          </label>
+        </div>
+        {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+        <div className="survey-actions">
+          <button type="submit" className="btn primary" disabled={saving || templateId === ""}>
+            {saving ? "Saving…" : editingId !== null ? "Save changes" : "Assign workout"}
+          </button>
+          {editingId !== null && (
+            <button type="button" className="btn" onClick={cancelEdit}>
+              Cancel
+            </button>
+          )}
+        </div>
+      </form>
+
+      <h3 className="section-title">Assigned workouts</h3>
+      {assignments.length === 0 && <p className="muted small">No assignments yet.</p>}
+      <ul className="assignment-list">
+        {assignments.map((a) => (
+          <li key={a.id} className="card assignment-row">
+            <div>
+              <strong>{a.template_name}</strong>
+              {a.completed_at && <span className="badge"> ✓ Completed</span>}
+              <div className="muted small">
+                {a.scheduled_date
+                  ? formatShortDateWithYear(a.scheduled_date)
+                  : `${WEEKDAY_NAMES[a.day_of_week ?? 0]} · ${a.start_date ? formatShortDateWithYear(a.start_date) : "any"} → ${a.end_date ? formatShortDateWithYear(a.end_date) : "ongoing"}`}
+              </div>
+              {a.notes && <p className="small">{a.notes}</p>}
+            </div>
+            <span className="coach-link-actions">
+              <button type="button" className="btn small" onClick={() => startEdit(a)}>
+                Edit
+              </button>
+              <button
+                type="button"
+                className="btn small danger-outline"
+                onClick={async () => {
+                  await deleteAssignment(a.id);
+                  await onChanged();
+                }}
+              >
+                Remove
+              </button>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+type EditableTemplateBlock = {
+  exercise_name: string;
+  default_sets: number;
+  block_type: "strength" | "conditioning";
+};
+
+function TrainerProgramsScreen() {
+  const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [editingId, setEditingId] = useState<number | "new" | null>(null);
+  const [name, setName] = useState("");
+  const [goal, setGoal] = useState<Goal>("custom");
+  const [blocks, setBlocks] = useState<EditableTemplateBlock[]>([]);
+  const [saving, setSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const list = await listTemplates();
+      setTemplates(Array.isArray(list) ? list : []);
+      setError(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const custom = templates.filter((t) => !t.is_builtin);
+
+  function startNew() {
+    setEditingId("new");
+    setName("");
+    setGoal("custom");
+    setBlocks([{ exercise_name: "", default_sets: 3, block_type: "strength" }]);
+  }
+
+  function startEdit(t: WorkoutTemplate) {
+    setEditingId(t.id);
+    setName(t.name);
+    setGoal(t.goal);
+    setBlocks(
+      (t.blocks ?? []).map((b) => ({
+        exercise_name: b.exercise_name,
+        default_sets: b.default_sets,
+        block_type: b.block_type === "conditioning" ? "conditioning" : "strength",
+      })),
+    );
+  }
+
+  function updateBlock(idx: number, patch: Partial<EditableTemplateBlock>) {
+    setBlocks((cur) => cur.map((b, i) => (i === idx ? { ...b, ...patch } : b)));
+  }
+
+  function moveBlock(idx: number, delta: -1 | 1) {
+    setBlocks((cur) => {
+      const next = [...cur];
+      const j = idx + delta;
+      if (j < 0 || j >= next.length) return cur;
+      [next[idx], next[j]] = [next[j], next[idx]];
+      return next;
+    });
+  }
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    if (!name.trim() || editingId === null) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const payload = {
+        name: name.trim(),
+        goal,
+        blocks: blocks
+          .filter((b) => b.exercise_name.trim())
+          .map((b) => ({
+            exercise_name: b.exercise_name.trim(),
+            default_sets: Math.max(0, Number(b.default_sets) || 0),
+            block_type: b.block_type,
+          })),
+      };
+      if (editingId === "new") await createTemplate(payload);
+      else await updateTemplate(editingId, payload);
+      setEditingId(null);
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section className="screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Programs</h2>
+        <button type="button" className="btn primary" onClick={startNew}>
+          + New template
+        </button>
+      </div>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {editingId !== null && (
+        <form className="card template-editor" onSubmit={(e) => void save(e)}>
+          <h3 className="section-title">{editingId === "new" ? "New Template" : "Edit Template"}</h3>
+          <div className="assignment-form-grid">
+            <label className="small">
+              Name
+              <input className="input" value={name} onChange={(e) => setName(e.target.value)} required />
+            </label>
+            <label className="small">
+              Goal
+              <select className="input" value={goal} onChange={(e) => setGoal(e.target.value as Goal)}>
+                {GOALS.map((g) => (
+                  <option key={g} value={g}>{GOAL_LABELS[g]}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <ul className="template-editor-blocks">
+            {blocks.map((b, idx) => (
+              <li key={idx}>
+                <input
+                  className="input"
+                  placeholder="Exercise name"
+                  value={b.exercise_name}
+                  onChange={(e) => updateBlock(idx, { exercise_name: e.target.value })}
+                />
+                <input
+                  className="input"
+                  type="number"
+                  min={0}
+                  max={50}
+                  value={b.default_sets}
+                  onChange={(e) => updateBlock(idx, { default_sets: Number(e.target.value) })}
+                  aria-label="Default sets"
+                />
+                <select
+                  className="input"
+                  value={b.block_type}
+                  onChange={(e) => updateBlock(idx, { block_type: e.target.value as "strength" | "conditioning" })}
+                >
+                  <option value="strength">Strength</option>
+                  <option value="conditioning">Conditioning</option>
+                </select>
+                <button type="button" className="btn icon" onClick={() => moveBlock(idx, -1)} aria-label="Move up">↑</button>
+                <button type="button" className="btn icon" onClick={() => moveBlock(idx, 1)} aria-label="Move down">↓</button>
+                <button type="button" className="btn icon" onClick={() => setBlocks((cur) => cur.filter((_, i) => i !== idx))} aria-label="Remove">✕</button>
+              </li>
+            ))}
+          </ul>
+          <div className="survey-actions">
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => setBlocks((cur) => [...cur, { exercise_name: "", default_sets: 3, block_type: "strength" }])}
+            >
+              + Add exercise
+            </button>
+            <button type="submit" className="btn primary" disabled={saving}>
+              {saving ? "Saving…" : "Save template"}
+            </button>
+            <button type="button" className="btn" onClick={() => setEditingId(null)}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+      {loading && <p className="muted">Loading templates…</p>}
+      <ul className="template-grid">
+        {custom.map((t) => (
+          <li key={t.id} className="card template-card">
+            <div className="template-card-head">
+              <strong>{t.name}</strong>
+              <span className="badge">{GOAL_LABELS[t.goal] ?? t.goal}</span>
+            </div>
+            <ul className="template-exercises">
+              {(t.blocks ?? []).map((b) => (
+                <li key={b.id}>
+                  {b.exercise_name} <span className="muted small">×{b.default_sets}</span>
+                </li>
+              ))}
+            </ul>
+            <div className="survey-actions">
+              <button type="button" className="btn small" onClick={() => startEdit(t)}>
+                Edit
+              </button>
+              <button
+                type="button"
+                className="btn small danger-outline"
+                onClick={async () => {
+                  if (!window.confirm("Archive template " + t.name + "?")) return;
+                  await deleteTemplate(t.id);
+                  await load();
+                }}
+              >
+                Delete
+              </button>
+            </div>
+          </li>
+        ))}
+      </ul>
+      {!loading && custom.length === 0 && (
+        <p className="muted">No custom templates yet. Create one to assign to clients.</p>
+      )}
+    </section>
+  );
+}
+
 function SettingsModal({
   defaultUnit,
   defaultRest,
   warnMinutes,
+  isTrainer,
   onUnit,
   onRest,
   onWarn,
+  onEnableTrainer,
+  onDisableTrainer,
   onClose,
 }: {
   defaultUnit: WeightUnit;
   defaultRest: number;
   warnMinutes: number;
+  isTrainer: boolean;
   onUnit: (u: WeightUnit) => void;
   onRest: (s: number) => void;
   onWarn: (m: number) => void;
+  onEnableTrainer: () => Promise<void>;
+  onDisableTrainer: () => Promise<void>;
   onClose: () => void;
 }) {
+  const [enablingTrainer, setEnablingTrainer] = useState(false);
+  const [trainerError, setTrainerError] = useState<unknown>(null);
+
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -2223,6 +3641,34 @@ function SettingsModal({
             }}
           />
         </label>
+        <div className="settings-row">
+          <span>
+            Trainer mode
+            <br />
+            <span className="muted small">Coach clients and manage programs. Your own workout log stays available.</span>
+          </span>
+          <button
+            type="button"
+            className={"btn small" + (isTrainer ? "" : " primary")}
+            disabled={enablingTrainer}
+            onClick={async () => {
+              setEnablingTrainer(true);
+              setTrainerError(null);
+              try {
+                if (isTrainer) await onDisableTrainer();
+                else await onEnableTrainer();
+                onClose();
+              } catch (err) {
+                setTrainerError(err);
+              } finally {
+                setEnablingTrainer(false);
+              }
+            }}
+          >
+            {enablingTrainer ? "Saving…" : isTrainer ? "Disable" : "Enable"}
+          </button>
+        </div>
+        {trainerError !== null && <p className="error-text">{errorMessage(trainerError)}</p>}
         <p className="muted small">Settings are saved to your account.</p>
       </div>
     </div>
@@ -2412,7 +3858,7 @@ function formatCompact(n: number): string {
 type ProgressionMetric = "max_weight" | "est_1rm" | "volume";
 type ActivityMetric = "workouts" | "completed_sets" | "volume";
 type ActivityLevel = "week" | "month" | "year";
-type StatsPeriod = "default" | "week" | "month" | "year" | "all" | "custom";
+type StatsPeriod = "week" | "month" | "year" | "all" | "custom";
 
 function ProgressionChart({
   exerciseName,
@@ -2420,6 +3866,7 @@ function ProgressionChart({
   points,
   unit,
   metric,
+  periodLabel,
   onExerciseChange,
   onMetricChange,
 }: {
@@ -2428,6 +3875,7 @@ function ProgressionChart({
   points: ProgressionPoint[];
   unit: WeightUnit;
   metric: ProgressionMetric;
+  periodLabel: string;
   onExerciseChange: (name: string) => void;
   onMetricChange: (m: ProgressionMetric) => void;
 }) {
@@ -2486,6 +3934,7 @@ function ProgressionChart({
       <div className="stats-chart-head">
         <div>
           <h3 className="section-title">Exercise Progression</h3>
+          <p className="muted small">{periodLabel}</p>
           {delta !== null && (
             <p className={"stats-delta " + (delta > 0 ? "up" : delta < 0 ? "down" : "muted")}>
               {delta > 0 ? "+" : ""}
@@ -2818,15 +4267,23 @@ function ActivityConsistencyChart({
   );
 }
 
-function MonthlyStatsCard({ months, unit }: { months: MonthlyStat[]; unit: WeightUnit }) {
+function MonthlyStatsCard({
+  months,
+  unit,
+  periodLabel,
+}: {
+  months: MonthlyStat[];
+  unit: WeightUnit;
+  periodLabel: string;
+}) {
   const safe = months ?? [];
-  const recent = safe.slice(-6);
-  const maxWorkouts = Math.max(1, ...recent.map((m) => m.workouts));
+  const maxWorkouts = Math.max(1, ...safe.map((m) => m.workouts));
   return (
     <div className="card">
-      <h3 className="section-title">Monthly Summary ({recent.length} Months)</h3>
+      <h3 className="section-title">Monthly Summary ({safe.length} Months)</h3>
+      <p className="muted small">{periodLabel}</p>
       <div className="monthly-bars" aria-hidden="true">
-        {recent.map((m) => {
+        {safe.map((m) => {
           const pct = m.workouts > 0 ? Math.max(8, (m.workouts / maxWorkouts) * 100) : 3;
           return (
             <div key={m.month} className="monthly-bar-col">
@@ -2842,52 +4299,92 @@ function MonthlyStatsCard({ months, unit }: { months: MonthlyStat[]; unit: Weigh
           );
         })}
       </div>
-      <table className="monthly-table">
-        <thead>
-          <tr>
-            <th>Month</th>
-            <th className="num">Workouts</th>
-            <th className="num">Sets</th>
-            <th className="num">Volume ({unit})</th>
-          </tr>
-        </thead>
-        <tbody>
-          {[...recent].reverse().map((m) => (
-            <tr key={m.month}>
-              <td>{m.month}</td>
-              <td className="num">{m.workouts}</td>
-              <td className="num">{m.completed_sets}</td>
-              <td className="num">{formatCompact(m.volume)}</td>
+      <div className="monthly-table-wrap">
+        <table className="monthly-table">
+          <thead>
+            <tr>
+              <th>Month</th>
+              <th className="num">Workouts</th>
+              <th className="num">Sets</th>
+              <th className="num">Volume ({unit})</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {[...safe].reverse().map((m) => (
+              <tr key={m.month}>
+                <td>{m.month}</td>
+                <td className="num">{m.workouts}</td>
+                <td className="num">{m.completed_sets}</td>
+                <td className="num">{formatCompact(m.volume)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
 
-function MuscleBalanceCard({ groups, isCustomRange }: { groups: MuscleGroupStat[]; isCustomRange: boolean }) {
+function MuscleBalanceCard({ groups }: { groups: MuscleGroupStat[] }) {
   const safe = groups ?? [];
   const maxSets = Math.max(1, ...safe.map((g) => g.sets));
+  const totalSets = safe.reduce((sum, g) => sum + g.sets, 0);
+  const top = safe[0];
+  const topShare = top && totalSets > 0 ? top.sets / totalSets : 0;
+  const expectedGroups = 8;
+  const hhi = safe.reduce((sum, g) => sum + (totalSets > 0 ? (g.sets / totalSets) ** 2 : 0), 0);
+  const base = 1 / expectedGroups;
+  const biasPct = Math.round(Math.max(0, Math.min(1, (hhi - base) / (1 - base))) * 100);
+
   return (
     <div className="card">
-      <h3 className="section-title">
-        {isCustomRange ? "Muscle Balance (Selected Period)" : "Muscle Balance (Last 30 Days)"}
-      </h3>
-      {safe.length === 0 ? (
-        <p className="muted small">Complete sets to see which muscle groups you're hitting most.</p>
+      <h3 className="section-title">Muscle Bias (Selected Period)</h3>
+      {safe.length === 0 || !top ? (
+        <p className="muted small">Complete sets to see which muscle groups you've targeted.</p>
       ) : (
-        <ul className="muscle-bars">
-          {safe.map((g) => (
-            <li key={g.muscle_group} className="muscle-bar-row">
-              <span className="muscle-bar-name">{capitalize(g.muscle_group)}</span>
-              <div className="muscle-bar-track">
-                <div className="muscle-bar-fill" style={{ width: Math.max(4, (g.sets / maxSets) * 100) + "%" }} />
+        <>
+          <div className="muscle-bias-summary">
+            <p className="small">
+              Max bias has been on <strong>{capitalize(top.muscle_group)}</strong> for the selected
+              period — {Math.round(topShare * 100)}% of {totalSets} set{totalSets === 1 ? "" : "s"}
+            </p>
+            <div
+              className="muscle-bias-scale"
+              role="meter"
+              aria-label="Muscle bias"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={biasPct}
+            >
+              <div className="muscle-bias-track">
+                <div className="muscle-bias-marker" style={{ left: biasPct + "%" }} />
               </div>
-              <span className="muscle-bar-count muted small">{g.sets}</span>
-            </li>
-          ))}
-        </ul>
+              <div className="muscle-bias-scale-labels muted small">
+                <span>Spread</span>
+                <span>Max bias</span>
+              </div>
+            </div>
+          </div>
+          <ul className="muscle-bars">
+            {safe.map((g) => {
+              const pct = totalSets > 0 ? Math.round((g.sets / totalSets) * 100) : 0;
+              return (
+                <li key={g.muscle_group} className="muscle-bar-row">
+                  <span className="muscle-bar-name">{capitalize(g.muscle_group)}</span>
+                  <div className="muscle-bar-track">
+                    <div
+                      className={"muscle-bar-fill" + (g.muscle_group === top.muscle_group ? " top" : "")}
+                      style={{ width: Math.max(4, (g.sets / maxSets) * 100) + "%" }}
+                    />
+                  </div>
+                  <span className="muscle-bar-count muted small">
+                    {pct}% · {g.sets}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </>
       )}
     </div>
   );
@@ -2895,17 +4392,20 @@ function MuscleBalanceCard({ groups, isCustomRange }: { groups: MuscleGroupStat[
 
 function HistoryScreen({
   userId,
+  clientId,
   unit,
   sessions,
   onOpenSession,
   onRestored,
 }: {
   userId: number;
+  clientId?: number;
   unit: WeightUnit;
   sessions: SessionSummary[];
   onOpenSession: (s: SessionSummary) => void;
   onRestored: () => Promise<void>;
 }) {
+  const targetUserId = clientId ?? userId;
   const [tab, setTab] = useState<"stats" | "history" | "archived">("stats");
   const [stats, setStats] = useState<Stats | null>(null);
   const [statsError, setStatsError] = useState<unknown>(null);
@@ -2913,13 +4413,14 @@ function HistoryScreen({
   const [progMetric, setProgMetric] = useState<ProgressionMetric>("max_weight");
   const [weeklyMetric, setWeeklyMetric] = useState<ActivityMetric>("workouts");
   const [activityLevel, setActivityLevel] = useState<ActivityLevel>("week");
-  const [period, setPeriod] = useState<StatsPeriod>("default");
+  const [period, setPeriod] = useState<StatsPeriod>("all");
   const [customStart, setCustomStart] = useState<string>(() => shiftIsoDate(todayIso(), -89));
   const [customEnd, setCustomEnd] = useState<string>(() => todayIso());
   const [archived, setArchived] = useState<SessionSummary[]>([]);
   const [archivedError, setArchivedError] = useState<unknown>(null);
   const [restoringId, setRestoringId] = useState<number | null>(null);
   const chartRef = useRef<HTMLDivElement | null>(null);
+  const statsReqRef = useRef(0);
 
   const { startDate, endDate } = useMemo(() => {
     const today = todayIso();
@@ -2929,41 +4430,52 @@ function HistoryScreen({
     if (period === "all") return { startDate: "1970-01-01", endDate: today };
     if (period === "custom") {
       return {
-        startDate: customStart || undefined,
-        endDate: customEnd || undefined,
+        startDate: customStart || "1970-01-01",
+        endDate: customEnd || today,
       };
     }
-    return { startDate: undefined, endDate: undefined };
+    return { startDate: "1970-01-01", endDate: today };
+  }, [period, customStart, customEnd]);
+
+  const periodLabel = useMemo(() => {
+    if (period === "all") return "All time";
+    if (period === "week") return "Last 7 days";
+    if (period === "month") return "Last 30 days";
+    if (period === "year") return "Last 12 months";
+    return `${customStart || "Start"} – ${customEnd || "Today"}`;
   }, [period, customStart, customEnd]);
 
   const loadStats = useCallback(async () => {
-    setStatsError(null);
+    const reqId = ++statsReqRef.current;
     try {
-      setStats(
-        await getStats({
-          unit,
-          date: todayIso(),
-          exercise: selectedExercise || undefined,
-          start_date: startDate,
-          end_date: endDate,
-        }),
-      );
+      const next = await getStats({
+        unit,
+        date: todayIso(),
+        exercise: selectedExercise || undefined,
+        start_date: startDate,
+        end_date: endDate,
+        user_id: clientId,
+      });
+      if (reqId !== statsReqRef.current) return;
+      setStats(next);
+      setStatsError(null);
     } catch (err) {
+      if (reqId !== statsReqRef.current) return;
       setStatsError(err);
     }
-  }, [unit, selectedExercise, startDate, endDate]);
+  }, [unit, selectedExercise, startDate, endDate, clientId]);
 
   const loadArchived = useCallback(async () => {
     setArchivedError(null);
     try {
-      const list = await listSessions({ archived: true, user_id: userId });
+      const list = await listSessions({ archived: true, user_id: targetUserId });
       setArchived(
         Array.isArray(list) ? list.map((s) => ({ ...s, session_date: safeDate(s.session_date, s.created_at) })) : [],
       );
     } catch (err) {
       setArchivedError(err);
     }
-  }, [userId]);
+  }, [targetUserId]);
 
   useEffect(() => {
     void loadStats();
@@ -3027,11 +4539,10 @@ function HistoryScreen({
               <div className="stats-metric-pills" role="group" aria-label="Stats period">
                 {(
                   [
-                    ["default", "Default"],
+                    ["all", "All"],
                     ["week", "Week"],
                     ["month", "Month"],
                     ["year", "Year"],
-                    ["all", "All"],
                     ["custom", "Custom"],
                   ] as const
                 ).map(([key, label]) => (
@@ -3090,6 +4601,7 @@ function HistoryScreen({
                   points={stats.progression ?? []}
                   unit={stats.unit}
                   metric={progMetric}
+                  periodLabel={periodLabel}
                   onExerciseChange={setSelectedExercise}
                   onMetricChange={setProgMetric}
                 />
@@ -3107,8 +4619,12 @@ function HistoryScreen({
               />
 
               <div className="stats-two-col">
-                <MonthlyStatsCard months={stats.monthly_activity ?? []} unit={stats.unit} />
-                <MuscleBalanceCard groups={stats.muscle_groups ?? []} isCustomRange={period !== "default"} />
+                <MonthlyStatsCard
+                  months={stats.monthly_activity ?? []}
+                  unit={stats.unit}
+                  periodLabel={periodLabel}
+                />
+                <MuscleBalanceCard groups={stats.muscle_groups ?? []} />
               </div>
 
               <div className="card">
@@ -3412,21 +4928,37 @@ function MonthCalendar({
 // ---------------------------------------------------------------------------
 
 /** Plays a short beep. Silently does nothing if the browser blocks audio. */
-function beep() {
+function beep(muted = false) {
+  if ("vibrate" in navigator) {
+    try {
+      navigator.vibrate([120, 60, 120]);
+    } catch {
+      // Ignore vibration errors
+    }
+  }
+  if (muted) return;
   try {
     const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctx) return;
     const ctx = new Ctx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = "sine";
-    osc.frequency.value = 880;
-    gain.gain.value = 0.15;
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.35);
-    osc.onended = () => void ctx.close();
+    const now = ctx.currentTime;
+    const playTone = (freq: number, startOffset: number, dur: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.001, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(0.16, now + startOffset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + dur);
+      return osc;
+    };
+    playTone(880, 0, 0.16);
+    const last = playTone(1174.66, 0.18, 0.25);
+    last.onended = () => void ctx.close();
   } catch {
     // Audio blocked: ignore.
   }
@@ -3488,6 +5020,7 @@ function DayPeekPanel({
             onSetUpdated={noop}
             onChanged={asyncNoop}
             onSessionNotesSaved={noop}
+            onMoved={asyncNoop}
             onDelete={asyncNoop}
           />
         ) : (
@@ -3703,8 +5236,29 @@ function RestTimer({ defaultRest }: { defaultRest: number }) {
   const [running, setRunning] = useState(false);
   const [custom, setCustom] = useState("");
   const [expanded, setExpanded] = useState(false);
+  const [muted, setMuted] = useState(() => {
+    try {
+      return localStorage.getItem("gymnote:restMuted") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
   const endAt = useRef<number | null>(null);
   const beeped = useRef(false);
+
+  function toggleMuted() {
+    setMuted((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("gymnote:restMuted", next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }
 
   useEffect(() => {
     if (!running) return;
@@ -3716,7 +5270,7 @@ function RestTimer({ defaultRest }: { defaultRest: number }) {
         setRunning(false);
         if (!beeped.current) {
           beeped.current = true;
-          beep();
+          beep(mutedRef.current);
         }
       }
     }, 200);
@@ -3737,6 +5291,24 @@ function RestTimer({ defaultRest }: { defaultRest: number }) {
     const handler = () => startWith(duration);
     window.addEventListener("gymnote:set-completed", handler);
     return () => window.removeEventListener("gymnote:set-completed", handler);
+  }, [duration, startWith]);
+
+  // Voice commands for rest timer ("start rest", "rest 90", "pause rest", "reset rest").
+  useEffect(() => {
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ mode: "start" | "pause" | "reset"; seconds?: number }>).detail;
+      if (!detail) return;
+      if (detail.mode === "start") startWith(detail.seconds && detail.seconds > 0 ? detail.seconds : duration);
+      else if (detail.mode === "pause") setRunning(false);
+      else if (detail.mode === "reset") {
+        setRunning(false);
+        endAt.current = null;
+        setRemaining(duration);
+        idleRef.current = true;
+      }
+    };
+    window.addEventListener("gymnote:rest-command", handler);
+    return () => window.removeEventListener("gymnote:rest-command", handler);
   }, [duration, startWith]);
 
   function resume() {
@@ -3838,7 +5410,17 @@ function RestTimer({ defaultRest }: { defaultRest: number }) {
               />
             </form>
           </div>
-          <span className="muted small">Auto-starts when you check off a set</span>
+          <div className="timer-popover-footer">
+            <span className="muted small">Auto-starts when you check off a set</span>
+            <button
+              type="button"
+              className="btn small"
+              onClick={toggleMuted}
+              title={muted ? "Unmute timer chime" : "Mute timer chime"}
+            >
+              {muted ? "🔇 Muted" : "🔔 Chime"}
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -3861,6 +5443,7 @@ function SessionView({
   onSetUpdated,
   onChanged,
   onSessionNotesSaved,
+  onMoved,
   onDelete,
   activeBlockId,
   onActiveBlockChange,
@@ -3876,12 +5459,44 @@ function SessionView({
   onSetUpdated: (set: WorkoutSet) => void;
   onChanged: () => Promise<void>;
   onSessionNotesSaved: (sessionId: number, notes: string | null) => void;
+  onMoved: (updated: SessionSummary) => Promise<void>;
   onDelete: (s: SessionSummary) => Promise<void>;
   activeBlockId?: number | null;
   onActiveBlockChange?: (blockId: number) => void;
 }) {
   const blocks = detail.blocks ?? [];
   const [surveyOpen, setSurveyOpen] = useState(false);
+  const [headerActionsOpen, setHeaderActionsOpen] = useState(false);
+  const sessionHeaderRef = useRef<HTMLDivElement | null>(null);
+  const titleHoldTimerRef = useRef<number | null>(null);
+  const titleHoldStartRef = useRef<{ x: number; y: number } | null>(null);
+  const cancelTitleHold = () => {
+    if (titleHoldTimerRef.current !== null) {
+      window.clearTimeout(titleHoldTimerRef.current);
+      titleHoldTimerRef.current = null;
+    }
+    titleHoldStartRef.current = null;
+  };
+  useEffect(() => {
+    setHeaderActionsOpen(false);
+    cancelTitleHold();
+  }, [detail.id]);
+  useEffect(() => {
+    if (!headerActionsOpen) return;
+    function onOutside(e: MouseEvent | TouchEvent) {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".modal-backdrop")) return;
+      if (sessionHeaderRef.current && !sessionHeaderRef.current.contains(target)) {
+        setHeaderActionsOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onOutside);
+    document.addEventListener("touchstart", onOutside, { passive: true });
+    return () => {
+      document.removeEventListener("mousedown", onOutside);
+      document.removeEventListener("touchstart", onOutside);
+    };
+  }, [headerActionsOpen]);
   const [checkinPrompt, setCheckinPrompt] = useState(false);
   const [dateEditWarn, setDateEditWarn] = useState<"past" | "future" | null>(null);
   const checkinDismissedRef = useRef<number | null>(null);
@@ -4148,9 +5763,53 @@ function SessionView({
         </div>
       )}
 
-      <div className="session-header">
-        <div>
-          <h2>{detail.title}</h2>
+      <div
+        ref={sessionHeaderRef}
+        className={"session-header" + (headerActionsOpen ? " editing" : "")}
+      >
+        <div
+          className="session-title-trigger"
+          title="Hold session title or tap chevron for options"
+          onContextMenu={(e) => e.preventDefault()}
+          onPointerDown={(e) => {
+            if ((e.target as HTMLElement).closest("button")) return;
+            cancelTitleHold();
+            titleHoldStartRef.current = { x: e.clientX, y: e.clientY };
+            titleHoldTimerRef.current = window.setTimeout(() => {
+              titleHoldTimerRef.current = null;
+              setHeaderActionsOpen((v) => !v);
+              if ("vibrate" in navigator) navigator.vibrate(15);
+            }, 450);
+          }}
+          onPointerMove={(e) => {
+            const s = titleHoldStartRef.current;
+            if (!s) return;
+            if (Math.abs(e.clientX - s.x) > 10 || Math.abs(e.clientY - s.y) > 10) cancelTitleHold();
+          }}
+          onPointerUp={cancelTitleHold}
+          onPointerCancel={cancelTitleHold}
+        >
+          <div className="session-title-row">
+            <h2>{detail.title}</h2>
+            <button
+              type="button"
+              className={"session-chevron-btn" + (headerActionsOpen ? " open" : "")}
+              onClick={() => setHeaderActionsOpen((v) => !v)}
+              aria-expanded={headerActionsOpen}
+              aria-label="Session options (or press and hold title)"
+              title="Hold title or tap for Template, Reset, Archive"
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path
+                  d="M4 6l4 4 4-4"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          </div>
           {detail.supervised && (
             <p className="muted">
               <span className="badge">Supervised</span>
@@ -4158,7 +5817,7 @@ function SessionView({
           )}
           <SessionMetaPills detail={detail} />
         </div>
-        <div className="session-header-actions">
+        <div className="session-header-primary">
           <button
             type="button"
             className="btn small"
@@ -4167,9 +5826,15 @@ function SessionView({
           >
             {surveyOpen ? "Close check-in" : "Check-in"}
           </button>
-          <SaveAsTemplate sessionId={detail.id} defaultName={detail.title} />
-          <DeleteSessionButton session={detail} onDelete={onDelete} />
         </div>
+        {headerActionsOpen && (
+          <div className="session-header-actions" role="toolbar" aria-label="Session options">
+            <SaveAsTemplate sessionId={detail.id} defaultName={detail.title} />
+            <MoveSessionToTodayButton session={detail} onMoved={onMoved} />
+            <ResetSessionButton session={detail} onReset={onChanged} />
+            <DeleteSessionButton session={detail} onDelete={onDelete} />
+          </div>
+        )}
       </div>
 
       {surveyOpen && (
@@ -4186,21 +5851,40 @@ function SessionView({
         </div>
       )}
 
-      {blocks.map((block, idx) => (
-        <BlockCard
-          key={block.id}
-          block={block}
-          cardDomRef={(el) => {
-            blockElsRef.current[idx] = el;
-          }}
-          onDragStart={(e) => startBlockDrag(idx, e)}
-          onInteract={() => onActiveBlockChange?.(block.id)}
-          isActiveTarget={activeBlockId === block.id}
-          onBlockUpdated={onBlockUpdated}
-          onSetUpdated={onSetUpdated}
-          onChanged={onChanged}
-        />
-      ))}
+      {(() => {
+        // Compute A1/A2, B1/B2 labels for blocks with superset_group.
+        const groupCounts = new Map<string, number>();
+        const supersetLabels = new Map<number, string>();
+        for (const b of blocks) {
+          if (b.superset_group) {
+            const n = (groupCounts.get(b.superset_group) ?? 0) + 1;
+            groupCounts.set(b.superset_group, n);
+            supersetLabels.set(b.id, `${b.superset_group}${n}`);
+          }
+        }
+        const usedGroups = new Set(blocks.map((b) => b.superset_group).filter(Boolean) as string[]);
+        const nextUnusedGroup =
+          ["A", "B", "C", "D", "E", "F", "G", "H"].find((g) => !usedGroups.has(g)) ?? "A";
+
+        return blocks.map((block, idx) => (
+          <BlockCard
+            key={block.id}
+            block={block}
+            supersetLabel={supersetLabels.get(block.id) ?? null}
+            nextBlock={blocks[idx + 1] ?? null}
+            nextUnusedGroup={nextUnusedGroup}
+            cardDomRef={(el) => {
+              blockElsRef.current[idx] = el;
+            }}
+            onDragStart={(e) => startBlockDrag(idx, e)}
+            onInteract={() => onActiveBlockChange?.(block.id)}
+            isActiveTarget={activeBlockId === block.id}
+            onBlockUpdated={onBlockUpdated}
+            onSetUpdated={onSetUpdated}
+            onChanged={onChanged}
+          />
+        ));
+      })()}
 
       <ExercisePicker session={detail} defaultUnit={defaultUnit} onChanged={onChanged} />
 
@@ -4208,23 +5892,57 @@ function SessionView({
 
       <div className="finish-workout-bar">
         {detail.finished_at ? (
-          <div className="card finished-summary">
-            <div className="finished-summary-info">
-              <span className="badge finished-badge">✓ Finished</span>
-              {typeof detail.duration_seconds === "number" && detail.duration_seconds > 0 && (
-                <span className="small muted">{Math.round(detail.duration_seconds / 60)}m</span>
-              )}
-              {typeof detail.post_rpe === "number" && (
-                <span className="small muted">· RPE {detail.post_rpe}/10</span>
-              )}
-              {typeof detail.post_feeling === "number" && (
-                <span className="small muted">· {feelingLabels[detail.post_feeling] ?? `${detail.post_feeling}/5`}</span>
-              )}
-            </div>
-            <button type="button" className="btn small" onClick={onFinishWorkout}>
-              Edit checkout
-            </button>
-          </div>
+          (() => {
+            const ach = computeSessionAchievements(detail);
+            return (
+              <div className={"card finished-summary" + (ach.isPartial ? " partial" : "")}>
+                <div className="finished-summary-top">
+                  <div className="finished-summary-info">
+                    <span className={"badge " + (ach.isPartial ? "partial-badge" : "finished-badge")}>
+                      {ach.isPartial ? "⏱ Wrapped Early" : "✓ Finished"}
+                    </span>
+                    {typeof detail.duration_seconds === "number" && detail.duration_seconds > 0 && (
+                      <span className="small muted">{Math.round(detail.duration_seconds / 60)}m</span>
+                    )}
+                    {typeof detail.post_rpe === "number" && (
+                      <span className="small muted">· RPE {detail.post_rpe}/10</span>
+                    )}
+                    {typeof detail.post_feeling === "number" && (
+                      <span className="small muted">· {feelingLabels[detail.post_feeling] ?? `${detail.post_feeling}/5`}</span>
+                    )}
+                  </div>
+                  <button type="button" className="btn small" onClick={onFinishWorkout}>
+                    Edit checkout
+                  </button>
+                </div>
+                <div className="finished-achievements">
+                  <span className="finished-ach-pill">
+                    {ach.totalVolume.toLocaleString()} {ach.unit} volume
+                  </span>
+                  <span className="finished-ach-pill">
+                    {ach.completedSets}/{ach.totalSets} sets
+                  </span>
+                  {ach.prs.length > 0 && (
+                    <span className="finished-ach-pill pr">
+                      🏆 {ach.prs.length} PR{ach.prs.length > 1 ? "s" : ""}
+                    </span>
+                  )}
+                </div>
+                {ach.notices.length > 0 && (
+                  <p className="finished-notices small">{ach.notices.join(" ")}</p>
+                )}
+                {ach.prs.length > 0 && (
+                  <ul className="finished-pr-list">
+                    {ach.prs.slice(0, 5).map((pr, idx) => (
+                      <li key={idx}>
+                        🏆 <strong>{pr.exercise}</strong>: {pr.weight} {pr.unit} × {pr.reps} ({pr.label})
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            );
+          })()
         ) : (
           <button type="button" className="btn primary big finish-workout-btn" onClick={onFinishWorkout}>
             ✓ Finish Workout
@@ -4304,16 +6022,57 @@ function VoiceLogFab({
   async function applyTranscript(transcript: string) {
     const parsed = parseVoiceCommand(transcript, blocks, targetIdRef.current);
     if (!parsed) {
-      showToast(`Heard "${transcript}" — try "135 for 8", "same", or "note …"`, "err");
+      showToast(`Heard "${transcript}" — try "135 for 8", "same", "rest 90", or "note …"`, "err");
       return;
     }
 
     const { block, action } = parsed;
     const sets = block.sets ?? [];
     const targetByNum =
-      action.setNumber !== undefined
+      "setNumber" in action && action.setNumber !== undefined
         ? sets.find((s) => s.set_number === action.setNumber)
         : undefined;
+
+    if (action.kind === "encourage") {
+      const msg = ENCOURAGEMENT_REPLIES[Math.floor(Math.random() * ENCOURAGEMENT_REPLIES.length)];
+      showToast(`💪 ${msg}`);
+      return;
+    }
+
+    if (action.kind === "rest") {
+      window.dispatchEvent(
+        new CustomEvent("gymnote:rest-command", {
+          detail: { mode: action.mode, seconds: action.seconds },
+        }),
+      );
+      if (action.mode === "start") {
+        showToast(`⏳ Rest timer started${action.seconds ? ` (${action.seconds}s)` : ""}`);
+      } else if (action.mode === "pause") {
+        showToast("⏸ Rest timer paused");
+      } else {
+        showToast("↺ Rest timer reset");
+      }
+      return;
+    }
+
+    if (action.kind === "switch") {
+      let nextBlock = block;
+      if (action.direction && blocks.length > 1) {
+        const curIdx = blocks.findIndex((b) => b.id === block.id);
+        const step = action.direction === "prev" ? -1 : 1;
+        nextBlock = blocks[(curIdx + step + blocks.length) % blocks.length];
+      }
+      onSelectBlock(nextBlock.id);
+      showToast(`↳ Switched to ${nextBlock.exercise_name}`);
+      return;
+    }
+
+    if (action.kind === "exercise_note") {
+      await updateBlock(block.id, { notes: action.text });
+      await onChanged();
+      showToast(`✓ ${block.exercise_name} note: "${action.text}"`);
+      return;
+    }
 
     if (action.kind === "note") {
       const target =
@@ -4330,6 +6089,73 @@ function VoiceLogFab({
       return;
     }
 
+    if (action.kind === "delete") {
+      const target = targetByNum ?? sets[sets.length - 1];
+      if (!target) {
+        showToast(`${block.exercise_name}: no sets to remove.`, "err");
+        return;
+      }
+      await deleteSet(target.id);
+      await onChanged();
+      showToast(`✕ Removed ${block.exercise_name} Set ${target.set_number}`);
+      return;
+    }
+
+    if (action.kind === "set_type") {
+      const target = targetByNum ?? sets.find((s) => !s.completed) ?? sets[sets.length - 1];
+      if (!target) {
+        showToast(`${block.exercise_name}: no sets yet.`, "err");
+        return;
+      }
+      const updated = await updateSet(target.id, { set_type: action.setType });
+      onSetUpdated(updated);
+      showToast(`✓ ${block.exercise_name} Set ${updated.set_number} → ${SET_TYPE_META[action.setType].label}`);
+      return;
+    }
+
+    if (action.kind === "add_sets") {
+      const refSet = sets[sets.length - 1];
+      const w = action.weight ?? refSet?.weight ?? undefined;
+      const r = action.reps ?? refSet?.reps ?? undefined;
+      for (let i = 0; i < action.count; i++) {
+        await createSet(block.id, {
+          weight: w,
+          reps: r,
+          ...(action.setType ? { set_type: action.setType } : {}),
+        });
+      }
+      await onChanged();
+      showToast(`✓ Added ${action.count} sets to ${block.exercise_name}`);
+      return;
+    }
+
+    if (action.kind === "multi_log") {
+      const incomplete = sets.filter((s) => !s.completed);
+      for (let i = 0; i < action.repsList.length; i++) {
+        const reps = action.repsList[i];
+        const existing = incomplete[i];
+        if (existing) {
+          await updateSet(existing.id, {
+            ...(action.weight !== undefined ? { weight: action.weight } : {}),
+            reps,
+            ...(action.setType ? { set_type: action.setType } : {}),
+            completed: true,
+          });
+        } else {
+          await createSet(block.id, {
+            weight: action.weight,
+            reps,
+            ...(action.setType ? { set_type: action.setType } : {}),
+            completed: true,
+          });
+        }
+      }
+      await onChanged();
+      window.dispatchEvent(new Event("gymnote:set-completed"));
+      showToast(`✓ ${block.exercise_name}: ${action.weight ?? ""} × ${action.repsList.join(", ")}`);
+      return;
+    }
+
     // Find next incomplete set (or target set by number)
     const nextIncomplete = targetByNum ?? sets.find((s) => !s.completed);
     const prevSet =
@@ -4337,8 +6163,25 @@ function VoiceLogFab({
         ? sets[Math.max(0, sets.indexOf(nextIncomplete) - 1)]
         : sets[sets.length - 1];
 
+    if (action.kind === "delta") {
+      const baseSet = targetByNum ?? nextIncomplete ?? prevSet;
+      const baseWeight = baseSet?.weight ?? prevSet?.weight ?? 0;
+      const newWeight = Math.max(0, Math.round((baseWeight + action.delta) * 10) / 10);
+      if (nextIncomplete) {
+        const updated = await updateSet(nextIncomplete.id, { weight: newWeight });
+        onSetUpdated(updated);
+        showToast(`✓ ${block.exercise_name} Set ${updated.set_number}: ${newWeight}`);
+      } else {
+        await createSet(block.id, { weight: newWeight, reps: prevSet?.reps ?? undefined });
+        await onChanged();
+        showToast(`✓ ${block.exercise_name} new set: ${newWeight}`);
+      }
+      return;
+    }
+
     let weight = action.kind === "log" ? action.weight : undefined;
     let reps = action.kind === "log" ? action.reps : undefined;
+    const setType = action.kind === "log" ? action.setType : undefined;
 
     if (action.kind === "same") {
       weight = prevSet?.weight ?? undefined;
@@ -4355,6 +6198,7 @@ function VoiceLogFab({
       const updated = await updateSet(nextIncomplete.id, {
         ...(weight !== undefined ? { weight } : {}),
         ...(reps !== undefined ? { reps } : {}),
+        ...(setType ? { set_type: setType } : {}),
         completed: true,
       });
       onSetUpdated(updated);
@@ -4370,6 +6214,7 @@ function VoiceLogFab({
       const created = await createSet(block.id, {
         weight,
         reps,
+        ...(setType ? { set_type: setType } : {}),
       });
       const updated = await updateSet(created.id, { completed: true });
       await onChanged();
@@ -4560,6 +6405,108 @@ const POST_FEELINGS: { score: number; label: string }[] = [
   { score: 5, label: "5 · Great" },
 ];
 
+const WORKOUT_QUOTES = [
+  "Consistency beats intensity when intensity isn't consistent.",
+  "You don't have to be extreme, just consistent.",
+  "Every rep is a vote for the person you're becoming.",
+  "Discipline is choosing what you want most over what you want now.",
+  "Stronger than yesterday, one set at a time.",
+  "The hardest part is showing up. You did the work.",
+  "Small daily improvements over time lead to massive results.",
+  "Respect the rest—muscles grow while you recover.",
+];
+
+function getRecoveryTip(
+  rpe: number | null,
+  feeling: number | null,
+  mins: number,
+  completedSets: number,
+  totalSets: number,
+): string {
+  const pct = totalSets > 0 ? completedSets / totalSets : 1;
+  if (completedSets === 0 || (totalSets >= 4 && pct < 0.6)) {
+    return "Partial session — plenty left in the tank. Note any fatigue or time crunch, and pick up the remaining work next session.";
+  }
+  if (mins > 0 && mins < 20) {
+    return "Short session (< 20 min) — great for staying consistent or getting a quick pump. Light recovery needed; stay hydrated.";
+  }
+  if ((rpe !== null && rpe >= 8) || (feeling !== null && feeling <= 2)) {
+    return "High-effort session — prioritize 8h+ sleep, 30–40g protein + carbs, extra water, and light mobility tomorrow.";
+  }
+  if (mins >= 60) {
+    return "Long session — replenish electrolytes and carbs, stretch tight muscle groups, and take a solid rest tonight.";
+  }
+  if (rpe !== null && rpe <= 5) {
+    return "Controlled session — great technique and active recovery. Stay hydrated and keep momentum for next session.";
+  }
+  return "Solid training stimulus — hydrate well, hit your protein target, and aim for quality sleep tonight.";
+}
+
+function computeSessionAchievements(session: SessionDetail, overrideMinutes?: number) {
+  const unit: WeightUnit = session.weight_unit === "kg" ? "kg" : "lb";
+  let totalVolume = 0;
+  let completedSets = 0;
+  let totalSets = 0;
+  const prs: { exercise: string; label: string; weight: number; reps: number; unit: WeightUnit }[] = [];
+
+  for (const block of session.blocks ?? []) {
+    const bUnit: WeightUnit = block.weight_unit === "kg" ? "kg" : "lb";
+    for (const s of block.sets ?? []) {
+      totalSets += 1;
+      if (s.completed) {
+        completedSets += 1;
+        if (s.weight !== null && s.reps !== null && s.weight > 0 && s.reps > 0) {
+          const wInSessionUnit = convertWeightClient(s.weight, bUnit, unit);
+          totalVolume += wInSessionUnit * s.reps;
+        }
+        const prLabel = computeSetPr(s, block.pr_best);
+        if (prLabel && s.weight !== null && s.reps !== null) {
+          prs.push({
+            exercise: block.exercise_name,
+            label: prLabel,
+            weight: s.weight,
+            reps: s.reps,
+            unit: bUnit,
+          });
+        }
+      }
+    }
+  }
+
+  const undoneSets = Math.max(0, totalSets - completedSets);
+  const mins =
+    overrideMinutes !== undefined
+      ? overrideMinutes
+      : typeof session.duration_seconds === "number" && session.duration_seconds > 0
+        ? Math.round(session.duration_seconds / 60)
+        : 0;
+  const mostlyUndone = totalSets > 0 && (completedSets === 0 || (undoneSets >= 3 && completedSets / totalSets < 0.7));
+  const shortSession = mins > 0 && mins < 20;
+  const notices: string[] = [];
+  if (totalSets === 0) {
+    notices.push("No sets logged in this session.");
+  } else if (completedSets === 0) {
+    notices.push(`All ${totalSets} sets were left undone.`);
+  } else if (mostlyUndone) {
+    notices.push(`${undoneSets} of ${totalSets} sets left unfinished.`);
+  }
+  if (shortSession) {
+    notices.push(`Short duration (${mins} min — under 20 min).`);
+  }
+
+  return {
+    totalVolume: Math.round(totalVolume),
+    unit,
+    completedSets,
+    totalSets,
+    undoneSets,
+    exerciseCount: (session.blocks ?? []).length,
+    prs,
+    isPartial: mostlyUndone || shortSession || totalSets === 0,
+    notices,
+  };
+}
+
 function PostWorkoutModal({
   session,
   initialElapsedSec,
@@ -4581,6 +6528,34 @@ function PostWorkoutModal({
   const [notes, setNotes] = useState(session.notes ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [finishedSummary, setFinishedSummary] = useState<{
+    minutes: number;
+    rpe: number | null;
+    feeling: number | null;
+    totalVolume: number;
+    unit: WeightUnit;
+    completedSets: number;
+    totalSets: number;
+    undoneSets: number;
+    exerciseCount: number;
+    prs: { exercise: string; label: string; weight: number; reps: number; unit: WeightUnit }[];
+    isPartial: boolean;
+    notices: string[];
+    tip: string;
+    quote: string;
+  } | null>(null);
+
+  function buildSummary(mins: number) {
+    const ach = computeSessionAchievements(session, mins);
+    return {
+      minutes: mins,
+      rpe,
+      feeling,
+      ...ach,
+      tip: getRecoveryTip(rpe, feeling, mins, ach.completedSets, ach.totalSets),
+      quote: WORKOUT_QUOTES[Math.abs(session.id) % WORKOUT_QUOTES.length],
+    };
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -4599,7 +6574,8 @@ function PostWorkoutModal({
         finished_at: session.finished_at ?? new Date().toISOString(),
         notes: notes.trim(),
       });
-      await onSaved();
+      setFinishedSummary(buildSummary(Math.round(mins)));
+      void onSaved();
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -4613,16 +6589,89 @@ function PostWorkoutModal({
         className="card modal post-workout-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Post-workout check-out"
+        aria-label={finishedSummary ? "Workout complete" : "Post-workout check-out"}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="modal-head">
-          <h3>Finish Workout</h3>
-          <button type="button" className="btn icon" onClick={onClose} aria-label="Close">
-            ✕
-          </button>
-        </div>
-        <form onSubmit={(e) => void handleSubmit(e)} className="post-survey-form">
+        {finishedSummary ? (
+          <div className="workout-celebration">
+            <div className="modal-head">
+              <h3>{finishedSummary.isPartial ? "⏱ Session Wrapped Up" : "🎉 Workout Complete!"}</h3>
+              <button type="button" className="btn icon" onClick={onClose} aria-label="Close">
+                ✕
+              </button>
+            </div>
+            <p className="muted small celebration-subtitle">
+              <strong>{session.title}</strong>
+              {finishedSummary.minutes > 0 && ` · ${finishedSummary.minutes} min`}
+              {finishedSummary.rpe !== null && ` · RPE ${finishedSummary.rpe}/10`}
+            </p>
+
+            {finishedSummary.notices.length > 0 && (
+              <div className="celebration-callout">
+                <div className="celebration-section-title">Heads up</div>
+                <p className="small">{finishedSummary.notices.join(" ")}</p>
+              </div>
+            )}
+
+            <div className="celebration-stats">
+              <div className="celebration-stat">
+                <span className="celebration-stat-val">
+                  {finishedSummary.totalVolume.toLocaleString()} {finishedSummary.unit}
+                </span>
+                <span className="celebration-stat-lbl">Total Volume</span>
+              </div>
+              <div className="celebration-stat">
+                <span className="celebration-stat-val">
+                  {finishedSummary.completedSets}/{finishedSummary.totalSets}
+                </span>
+                <span className="celebration-stat-lbl">Sets Done</span>
+              </div>
+              <div className="celebration-stat">
+                <span className="celebration-stat-val">
+                  {finishedSummary.prs.length > 0 ? `🏆 ${finishedSummary.prs.length}` : finishedSummary.exerciseCount}
+                </span>
+                <span className="celebration-stat-lbl">
+                  {finishedSummary.prs.length > 0 ? "PRs Hit" : "Exercises"}
+                </span>
+              </div>
+            </div>
+
+            {finishedSummary.prs.length > 0 && (
+              <div className="celebration-prs">
+                <div className="celebration-section-title">🏆 Achievements</div>
+                <ul className="celebration-pr-list">
+                  {finishedSummary.prs.slice(0, 5).map((pr, idx) => (
+                    <li key={idx}>
+                      <strong>{pr.exercise}</strong>: {pr.weight} {pr.unit} × {pr.reps}{" "}
+                      <span className="celebration-pr-tag">{pr.label}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div className="celebration-tip">
+              <div className="celebration-section-title">💧 Recovery &amp; Rest</div>
+              <p className="small">{finishedSummary.tip}</p>
+            </div>
+
+            <blockquote className="celebration-quote">“{finishedSummary.quote}”</blockquote>
+
+            <div className="survey-actions">
+              <button type="button" className="btn primary" onClick={onClose}>
+                Done
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="modal-head">
+              <h3>Finish Workout</h3>
+              <button type="button" className="btn icon" onClick={onClose} aria-label="Close">
+                ✕
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleSubmit(e)} className="post-survey-form">
           <div className="post-survey-field">
             <label className="survey-label" htmlFor="post-duration">
               Duration (minutes)
@@ -4657,7 +6706,7 @@ function PostWorkoutModal({
 
           <div className="post-survey-field">
             <span className="survey-label">How do you feel after?</span>
-            <div className="filter-pills" role="group" aria-label="Post-workout feeling">
+            <div className="feeling-grid" role="group" aria-label="Post-workout feeling">
               {POST_FEELINGS.map((f) => (
                 <button
                   key={f.score}
@@ -4697,6 +6746,8 @@ function PostWorkoutModal({
             </button>
           </div>
         </form>
+          </>
+        )}
       </div>
     </div>
   );
@@ -4776,6 +6827,9 @@ function SessionNotesCard({
 
 function BlockCard({
   block,
+  supersetLabel,
+  nextBlock,
+  nextUnusedGroup,
   cardDomRef,
   onDragStart,
   onInteract,
@@ -4785,6 +6839,9 @@ function BlockCard({
   onChanged,
 }: {
   block: Block;
+  supersetLabel?: string | null;
+  nextBlock?: Block | null;
+  nextUnusedGroup?: string;
   cardDomRef?: (el: HTMLElement | null) => void;
   onDragStart?: (e: React.PointerEvent) => void;
   onInteract?: () => void;
@@ -4795,6 +6852,8 @@ function BlockCard({
 }) {
   const [adding, setAdding] = useState(false);
   const [switching, setSwitching] = useState(false);
+  const [plateOpen, setPlateOpen] = useState(false);
+  const [supersetBusy, setSupersetBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [swapOpen, setSwapOpen] = useState(false);
   const [swapQuery, setSwapQuery] = useState("");
@@ -5149,6 +7208,7 @@ function BlockCard({
               reps: body.reps ?? null,
               completed: false,
               notes: null,
+              set_type: "working",
             },
           ],
         });
@@ -5160,13 +7220,75 @@ function BlockCard({
     }
   }
 
+  async function handleToggleSuperset() {
+    setSupersetBusy(true);
+    setError(null);
+    try {
+      if (block.superset_group) {
+        const updated = await updateBlock(block.id, { superset_group: "" });
+        onBlockUpdated(updated);
+      } else if (nextBlock) {
+        const group = nextBlock.superset_group ?? nextUnusedGroup ?? "A";
+        const [u1, u2] = await Promise.all([
+          updateBlock(block.id, { superset_group: group }),
+          nextBlock.superset_group === group ? Promise.resolve(nextBlock) : updateBlock(nextBlock.id, { superset_group: group }),
+        ]);
+        onBlockUpdated(u1);
+        if (u2.id !== block.id) onBlockUpdated(u2);
+      }
+      setEditMode(false);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSupersetBusy(false);
+    }
+  }
+
+  async function handleAddWarmups(workingWeight: number, barWeight: number) {
+    const step = unit === "kg" ? 2.5 : 5;
+    const roundToPlate = (w: number) => Math.max(barWeight, Math.round(w / step) * step);
+    const ramp = [
+      { w: barWeight, reps: 10 },
+      { w: roundToPlate(workingWeight * 0.5), reps: 5 },
+      { w: roundToPlate(workingWeight * 0.7), reps: 3 },
+      { w: roundToPlate(workingWeight * 0.85), reps: 1 },
+    ];
+    const uniqueRamp = ramp.filter((r, i, arr) => i === 0 || r.w > arr[i - 1].w || r.reps !== arr[i - 1].reps);
+    setAdding(true);
+    setError(null);
+    try {
+      const shift = uniqueRamp.length;
+      for (let i = sets.length - 1; i >= 0; i--) {
+        await updateSet(sets[i].id, { set_number: sets[i].set_number + shift });
+      }
+      for (let i = 0; i < uniqueRamp.length; i++) {
+        await createSet(block.id, {
+          set_number: i + 1,
+          weight: uniqueRamp[i].w,
+          reps: uniqueRamp[i].reps,
+          set_type: "warmup",
+        });
+      }
+      setPlateOpen(false);
+      await onChanged();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setAdding(false);
+    }
+  }
+
   return (
     <section
       ref={(el) => {
         cardRef.current = el;
         cardDomRef?.(el);
       }}
-      className={"card block" + (editMode ? " editing" : isActiveTarget ? " voice-target" : "")}
+      className={
+        "card block" +
+        (editMode ? " editing" : isActiveTarget ? " voice-target" : "") +
+        (block.superset_group ? " superset-card" : "")
+      }
       onFocusCapture={() => {
         window.requestAnimationFrame(() => onInteract?.());
       }}
@@ -5208,7 +7330,10 @@ function BlockCard({
           onDragStart?.(e);
         }}
       >
-        <h3>{block.exercise_name}</h3>
+        <h3>
+          {supersetLabel && <span className="superset-badge" title="Superset group">{supersetLabel}</span>}
+          {block.exercise_name}
+        </h3>
         <div className="block-header-right">
           <span className="block-tags">
             {block.muscle_group && <span className="badge muscle">{capitalize(block.muscle_group)}</span>}
@@ -5226,6 +7351,17 @@ function BlockCard({
                 >
                   ⠿
                 </button>
+                {(block.superset_group || nextBlock) && (
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={supersetBusy}
+                    onClick={() => void handleToggleSuperset()}
+                    title={block.superset_group ? "Unlink from superset" : "Link with next exercise as superset"}
+                  >
+                    {block.superset_group ? "Unlink" : "Superset"}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn small"
@@ -5249,6 +7385,17 @@ function BlockCard({
               </>
             ) : (
               <>
+                {block.block_type === "strength" && (
+                  <button
+                    type="button"
+                    className={"btn small" + (plateOpen ? " active-pill" : "")}
+                    onClick={() => setPlateOpen((v) => !v)}
+                    aria-expanded={plateOpen}
+                    title="Plate calculator & warmup sets"
+                  >
+                    🏋️ Plates
+                  </button>
+                )}
                 <button
                   type="button"
                   className={"btn small" + (exerciseNote.trim().length > 0 ? " has-note-btn" : "")}
@@ -5363,6 +7510,20 @@ function BlockCard({
         </div>
       )}
 
+      {plateOpen && (
+        <PlateWarmupPanel
+          unit={unit}
+          defaultWeight={
+            sets.find((s) => s.weight !== null && s.weight > 0)?.weight ??
+            block.last_time?.sets?.find((s) => s.weight !== null && s.weight > 0)?.weight ??
+            (unit === "kg" ? 60 : 135)
+          }
+          onAddWarmups={(w, bar) => void handleAddWarmups(w, bar)}
+          busy={adding}
+          onClose={() => setPlateOpen(false)}
+        />
+      )}
+
       {block.last_time && (
         <p className="last-time" title={block.last_time.session_title}>
           <span className="last-time-label">Last time ({formatShortDate(block.last_time.session_date)}):</span>{" "}
@@ -5435,6 +7596,10 @@ function BlockCard({
               <SetRow
                 key={set.id}
                 set={set}
+                prevSet={block.last_time?.sets?.[idx] ?? null}
+                prevUnit={block.last_time?.weight_unit ?? unit}
+                blockUnit={unit}
+                prBest={block.pr_best ?? null}
                 editMode={editMode}
                 rowDomRef={(el) => {
                   setElsRef.current[idx] = el;
@@ -5458,11 +7623,105 @@ function BlockCard({
 }
 
 // ---------------------------------------------------------------------------
-// One set row: editable weight / reps / notes, done checkbox.
+// Plate & Warmup calculator panel (inline inside strength BlockCard).
+// ---------------------------------------------------------------------------
+
+function PlateWarmupPanel({
+  unit,
+  defaultWeight,
+  busy,
+  onAddWarmups,
+  onClose,
+}: {
+  unit: WeightUnit;
+  defaultWeight: number;
+  busy: boolean;
+  onAddWarmups: (workingWeight: number, barWeight: number) => void;
+  onClose: () => void;
+}) {
+  const [target, setTarget] = useState(String(defaultWeight));
+  const [bar, setBar] = useState(unit === "kg" ? "20" : "45");
+  const targetNum = Math.max(0, Number(target) || 0);
+  const barNum = Math.max(0, Number(bar) || 0);
+  const { plates, remainder } = calcPlatesPerSide(targetNum, barNum, unit);
+
+  return (
+    <div className="plate-panel" role="region" aria-label="Plate and warmup calculator">
+      <div className="plate-panel-head">
+        <strong>Plate &amp; Warmup Calculator</strong>
+        <button type="button" className="btn link small" onClick={onClose} aria-label="Close calculator">
+          ✕
+        </button>
+      </div>
+      <div className="plate-inputs">
+        <label className="small">
+          Target ({unit})
+          <input
+            className="input num"
+            type="number"
+            inputMode="decimal"
+            step="2.5"
+            min="0"
+            value={target}
+            onChange={(e) => setTarget(e.target.value)}
+          />
+        </label>
+        <label className="small">
+          Bar ({unit})
+          <input
+            className="input num"
+            type="number"
+            inputMode="decimal"
+            step="2.5"
+            min="0"
+            value={bar}
+            onChange={(e) => setBar(e.target.value)}
+          />
+        </label>
+      </div>
+      <div className="plate-result">
+        <span className="muted small">Per side:</span>{" "}
+        {targetNum <= barNum ? (
+          <span className="small">Empty bar</span>
+        ) : plates.length === 0 ? (
+          <span className="small muted">No standard plates</span>
+        ) : (
+          <span className="plate-chips">
+            {plates.map((p, i) => (
+              <span key={i} className="plate-chip">
+                {p}
+              </span>
+            ))}
+          </span>
+        )}
+        {remainder > 0 && (
+          <span className="muted small"> (short {remainder} {unit})</span>
+        )}
+      </div>
+      <div className="plate-actions">
+        <button
+          type="button"
+          className="btn small"
+          disabled={busy || targetNum <= barNum}
+          onClick={() => onAddWarmups(targetNum, barNum)}
+        >
+          {busy ? "Adding…" : "+ Add 4 Warmup Sets"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// One set row: editable weight / reps / notes, set type, PR badge, done.
 // ---------------------------------------------------------------------------
 
 function SetRow({
   set,
+  prevSet,
+  prevUnit,
+  blockUnit,
+  prBest,
   editMode,
   rowDomRef,
   onDragStart,
@@ -5471,6 +7730,10 @@ function SetRow({
   onSetUpdated,
 }: {
   set: WorkoutSet;
+  prevSet?: WorkoutSet | null;
+  prevUnit?: WeightUnit;
+  blockUnit?: WeightUnit;
+  prBest?: ExercisePrBest | null;
   editMode: boolean;
   rowDomRef?: (el: HTMLTableRowElement | null) => void;
   onDragStart?: (e: React.PointerEvent) => void;
@@ -5525,6 +7788,7 @@ function SetRow({
           ...(patch.reps !== undefined ? { reps: patch.reps } : {}),
           ...(patch.completed !== undefined ? { completed: patch.completed } : {}),
           ...(patch.notes !== undefined ? { notes: patch.notes.trim() || null } : {}),
+          ...(patch.set_type !== undefined ? { set_type: patch.set_type } : {}),
         };
         saved.current = { weight: optimistic.weight, reps: optimistic.reps, notes: optimistic.notes };
         onSetUpdated(optimistic);
@@ -5573,6 +7837,41 @@ function SetRow({
   }
 
   const [noteOpen, setNoteOpen] = useState(false);
+  const [videoModalOpen, setVideoModalOpen] = useState(false);
+  const [videoUploading, setVideoUploading] = useState(false);
+  const [videoBust, setVideoBust] = useState(0);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
+
+  async function handleVideoPicked(file: File | undefined) {
+    if (!file) return;
+    setVideoUploading(true);
+    setError(null);
+    try {
+      const updated = await uploadSetVideo(set.id, file);
+      setVideoBust(Date.now());
+      onSetUpdated(updated);
+      setNoteOpen(false);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setVideoUploading(false);
+      if (videoInputRef.current) videoInputRef.current.value = "";
+    }
+  }
+
+  async function handleDeleteVideo() {
+    setVideoUploading(true);
+    setError(null);
+    try {
+      await deleteSetVideo(set.id);
+      onSetUpdated({ ...set, has_video: false });
+      setVideoModalOpen(false);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setVideoUploading(false);
+    }
+  }
 
   function handleNotesBlur() {
     const trimmed = notes.trim();
@@ -5582,11 +7881,29 @@ function SetRow({
   }
 
   const hasNote = notes.trim().length > 0;
+  const setType: SetType = set.set_type ?? "working";
+  const typeMeta = SET_TYPE_META[setType];
+  const prLabel = computeSetPr(set, prBest);
+  const ghostWeight =
+    prevSet && prevSet.weight !== null
+      ? String(convertWeightClient(prevSet.weight, prevUnit ?? "lb", blockUnit ?? "lb"))
+      : "";
+  const ghostReps = prevSet && prevSet.reps !== null ? String(prevSet.reps) : "";
 
   return (
     <>
-      <tr ref={rowDomRef} className={"set-main-row" + (set.completed ? " done" : "")}>
-        <td>{set.set_number}</td>
+      <tr ref={rowDomRef} className={"set-main-row" + (set.completed ? " done" : "") + (setType === "warmup" ? " is-warmup" : "")}>
+        <td>
+          <button
+            type="button"
+            className={"set-type-pill type-" + setType}
+            onClick={() => void save({ set_type: nextSetType(setType) })}
+            title={`${typeMeta.label} — tap to cycle (Working → Warmup → Drop → Failure)`}
+            aria-label={`Set ${set.set_number}, ${typeMeta.label}. Tap to change type.`}
+          >
+            {typeMeta.badge || set.set_number}
+          </button>
+        </td>
         <td>
           <input
             className="input num"
@@ -5594,6 +7911,7 @@ function SetRow({
             inputMode="decimal"
             step="0.5"
             min="0"
+            placeholder={ghostWeight}
             value={weight}
             onChange={(e) => setWeight(e.target.value)}
             onBlur={handleWeightBlur}
@@ -5601,17 +7919,25 @@ function SetRow({
           />
         </td>
         <td>
-          <input
-            className="input num"
-            type="number"
-            inputMode="numeric"
-            step="1"
-            min="0"
-            value={reps}
-            onChange={(e) => setReps(e.target.value)}
-            onBlur={handleRepsBlur}
-            aria-label={"Reps for set " + set.set_number}
-          />
+          <div className="rep-input-wrap">
+            <input
+              className={"input num" + (prLabel ? " has-pr" : "")}
+              type="number"
+              inputMode="numeric"
+              step="1"
+              min="0"
+              placeholder={ghostReps}
+              value={reps}
+              onChange={(e) => setReps(e.target.value)}
+              onBlur={handleRepsBlur}
+              aria-label={"Reps for set " + set.set_number}
+            />
+            {prLabel && (
+              <span className="rep-pr-trophy" title={prLabel} aria-label={prLabel}>
+                🏆
+              </span>
+            )}
+          </div>
         </td>
         <td className="center">
           {editMode ? (
@@ -5625,16 +7951,29 @@ function SetRow({
               ⠿
             </button>
           ) : (
-            <button
-              type="button"
-              className={"set-note-btn" + (hasNote ? " has-note" : "")}
-              onClick={() => setNoteOpen((v) => !v)}
-              aria-expanded={noteOpen}
-              aria-label={(hasNote ? "Edit" : "Add") + " note for set " + set.set_number}
-              title={hasNote ? "Edit note" : "Add note"}
-            >
-              ✎
-            </button>
+            <span className="set-note-actions">
+              {set.has_video && (
+                <button
+                  type="button"
+                  className="set-video-btn"
+                  onClick={() => setVideoModalOpen(true)}
+                  aria-label={"Watch video for set " + set.set_number}
+                  title="Watch form / PR video"
+                >
+                  🎬
+                </button>
+              )}
+              <button
+                type="button"
+                className={"set-note-btn" + (hasNote ? " has-note" : "")}
+                onClick={() => setNoteOpen((v) => !v)}
+                aria-expanded={noteOpen}
+                aria-label={(hasNote ? "Edit" : "Add") + " note or video for set " + set.set_number}
+                title={hasNote ? "Edit note / attach video" : "Add note or video"}
+              >
+                ✎
+              </button>
+            </span>
           )}
         </td>
         <td className="center">
@@ -5663,18 +8002,32 @@ function SetRow({
       {noteOpen ? (
         <tr className="set-note-row">
           <td colSpan={5}>
-            <input
-              className="input set-note-input"
-              placeholder="Add set note…"
-              autoFocus
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              onBlur={handleNotesBlur}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
-              }}
-              aria-label={"Notes for set " + set.set_number}
-            />
+            <div className="set-note-editor">
+              <input
+                className="input set-note-input"
+                placeholder="Add set note…"
+                autoFocus
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                onBlur={handleNotesBlur}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") (e.currentTarget as HTMLInputElement).blur();
+                }}
+                aria-label={"Notes for set " + set.set_number}
+              />
+              <button
+                type="button"
+                className="btn small"
+                disabled={videoUploading}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  if (set.has_video) setVideoModalOpen(true);
+                  else videoInputRef.current?.click();
+                }}
+              >
+                {videoUploading ? "Uploading…" : set.has_video ? "🎬 Video" : "🎥 Video"}
+              </button>
+            </div>
           </td>
         </tr>
       ) : (
@@ -5700,6 +8053,64 @@ function SetRow({
           </td>
         </tr>
       )}
+      <input
+        ref={videoInputRef}
+        type="file"
+        accept="video/*"
+        style={{ display: "none" }}
+        onChange={(e) => void handleVideoPicked(e.target.files?.[0])}
+      />
+      {videoModalOpen &&
+        createPortal(
+          <div className="modal-backdrop" role="presentation" onClick={() => !videoUploading && setVideoModalOpen(false)}>
+            <div
+              className="card modal post-workout-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Video for set ${set.set_number}`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-head">
+                <h3>🎬 Set {set.set_number} Video</h3>
+                <button
+                  type="button"
+                  className="btn icon"
+                  disabled={videoUploading}
+                  onClick={() => setVideoModalOpen(false)}
+                  aria-label="Close"
+                >
+                  ✕
+                </button>
+              </div>
+              <video
+                src={`/api/sets/${set.id}/video?t=${videoBust}`}
+                controls
+                playsInline
+                autoPlay
+                className="set-video-player"
+              />
+              <div className="survey-actions" style={{ marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={videoUploading}
+                  onClick={() => videoInputRef.current?.click()}
+                >
+                  {videoUploading ? "Uploading…" : "Replace Video"}
+                </button>
+                <button
+                  type="button"
+                  className="btn danger"
+                  disabled={videoUploading}
+                  onClick={() => void handleDeleteVideo()}
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </>
   );
 }
@@ -6069,6 +8480,7 @@ function PreSessionWizard({
   userId,
   sessions,
   presetTemplate = null,
+  assignmentId = null,
   onCancel,
   onStarted,
 }: {
@@ -6077,6 +8489,7 @@ function PreSessionWizard({
   userId: number;
   sessions: SessionSummary[];
   presetTemplate?: WorkoutTemplate | null;
+  assignmentId?: number | null;
   onCancel: () => void;
   onStarted: (created: SessionSummary) => Promise<void>;
 }) {
@@ -6161,6 +8574,7 @@ function PreSessionWizard({
         goal: goal ?? undefined,
         template_id: plan.kind === "template" ? plan.template.id : undefined,
         copy_from_session_id: plan.kind === "repeat" ? plan.session.id : undefined,
+        assignment_id: assignmentId ?? undefined,
       });
       await onStarted(created);
     } catch (err) {
@@ -6646,6 +9060,367 @@ function summarizeSessionData(detail: SessionDetail): SessionDataSummary {
 
 function plural(n: number, word: string): string {
   return n + " " + word + (n === 1 ? "" : "s");
+}
+
+function hasSessionLoggedData(session: SessionDetail): boolean {
+  const blocks = session.blocks ?? [];
+  const hasBlockData = blocks.some((b) => {
+    if (b.notes?.trim()) return true;
+    return (b.sets ?? []).some(
+      (s) =>
+        s.weight != null ||
+        s.reps != null ||
+        s.completed ||
+        Boolean(s.notes?.trim()),
+    );
+  });
+  if (hasBlockData) return true;
+  return Boolean(
+    session.notes?.trim() ||
+      session.readiness_sleep != null ||
+      session.readiness_energy != null ||
+      session.readiness_stress != null ||
+      session.readiness_mood != null ||
+      session.goal ||
+      session.post_rpe != null ||
+      session.post_feeling != null ||
+      session.duration_seconds != null ||
+      session.finished_at,
+  );
+}
+
+function MoveSessionToTodayButton({
+  session,
+  onMoved,
+}: {
+  session: SessionDetail;
+  onMoved: (updated: SessionSummary) => Promise<void>;
+}) {
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [stage, setStage] = useState<"data" | "mode">("mode");
+  const [asFresh, setAsFresh] = useState(false);
+  const [targetDate, setTargetDate] = useState(todayIso());
+  const [busy, setBusy] = useState<"move" | "copy" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const fromLabel = formatShortDate(session.session_date);
+  const hasLoggedData = hasSessionLoggedData(session);
+
+  useEffect(() => {
+    if (!confirmOpen) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape" && !busy) setConfirmOpen(false);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [confirmOpen, busy]);
+
+  function openDialog() {
+    setError(null);
+    setAsFresh(false);
+    setTargetDate(todayIso());
+    setStage(hasLoggedData ? "data" : "mode");
+    setConfirmOpen(true);
+  }
+
+  function closeDialog() {
+    if (busy) return;
+    setConfirmOpen(false);
+    setStage("mode");
+    setError(null);
+  }
+
+  async function execute(choice: "move" | "copy") {
+    if (!targetDate || targetDate === session.session_date) {
+      setError("Pick a different date.");
+      return;
+    }
+    setBusy(choice);
+    setError(null);
+    const alreadyMarked = /\s+·\s+(?:moved|copied) from .*$/i.test(session.title);
+    const verb = choice === "copy" ? "copied" : "moved";
+    const nextTitle = alreadyMarked ? session.title : `${session.title} · ${verb} from ${fromLabel}`;
+    try {
+      if (choice === "copy") {
+        const created = await copySession(session.id, {
+          title: nextTitle,
+          session_date: targetDate,
+          as_fresh: asFresh,
+        });
+        setConfirmOpen(false);
+        await onMoved(created);
+      } else {
+        if (asFresh) await resetSession(session.id);
+        const updated = await updateSession(session.id, {
+          session_date: targetDate,
+          title: nextTitle,
+        });
+        setConfirmOpen(false);
+        await onMoved(updated);
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="btn small"
+        onClick={openDialog}
+        title="Move or copy this session to another date"
+      >
+        ↪ Move / copy
+      </button>
+      {confirmOpen &&
+        createPortal(
+          <div className="modal-backdrop" role="presentation" onClick={closeDialog}>
+            <div
+              className="card modal post-workout-modal"
+              role="alertdialog"
+              aria-modal="true"
+              aria-label="Move or copy session to another date"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-head">
+                <h3>
+                  {stage === "data"
+                    ? "↪ Keep Logged Data?"
+                    : "↪ Move or Copy Session?"}
+                </h3>
+                <button
+                  type="button"
+                  className="btn icon"
+                  disabled={busy !== null}
+                  onClick={closeDialog}
+                  aria-label="Close"
+                >
+                  ✕
+                </button>
+              </div>
+
+              {stage === "data" ? (
+                <>
+                  <p className="small">
+                    <strong>{session.title}</strong> on <strong>{fromLabel}</strong> has logged
+                    data. Keep it, or start fresh with the same exercises?
+                  </p>
+                  <div className="survey-actions">
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() => {
+                        setAsFresh(false);
+                        setStage("mode");
+                      }}
+                    >
+                      Keep data
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        setAsFresh(true);
+                        setStage("mode");
+                      }}
+                    >
+                      Discard data (fresh)
+                    </button>
+                    <button type="button" className="btn" onClick={closeDialog}>
+                      Cancel
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="small">
+                    <strong>{session.title}</strong> is on <strong>{fromLabel}</strong>.{" "}
+                    {asFresh
+                      ? "Logged data will be cleared."
+                      : "Logged data will be kept."}{" "}
+                    The destination day's existing sessions stay untouched.
+                  </p>
+                  <div className="move-date-row">
+                    <label className="small" htmlFor="move-session-date">
+                      Move/copy to date
+                    </label>
+                    <input
+                      id="move-session-date"
+                      type="date"
+                      value={targetDate}
+                      onChange={(e) => {
+                        setError(null);
+                        setTargetDate(e.target.value);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => {
+                        setError(null);
+                        setTargetDate(todayIso());
+                      }}
+                    >
+                      Today
+                    </button>
+                  </div>
+                  {targetDate === session.session_date && (
+                    <p className="small muted">Pick a different date than {fromLabel}.</p>
+                  )}
+                  {error && <p className="error-text">{error}</p>}
+                  <div className="survey-actions">
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={busy !== null || !targetDate || targetDate === session.session_date}
+                      onClick={() => void execute("move")}
+                    >
+                      {busy === "move"
+                        ? "Moving…"
+                        : `Move to ${targetDate ? formatShortDate(targetDate) : "date"}`}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy !== null || !targetDate || targetDate === session.session_date}
+                      onClick={() => void execute("copy")}
+                    >
+                      {busy === "copy"
+                        ? "Copying…"
+                        : `Copy to ${targetDate ? formatShortDate(targetDate) : "date"} (keep original)`}
+                    </button>
+                    {hasLoggedData && (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy !== null}
+                        onClick={() => {
+                          setError(null);
+                          setStage("data");
+                        }}
+                      >
+                        ← Back
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy !== null}
+                      onClick={closeDialog}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}
+
+function ResetSessionButton({
+  session,
+  onReset,
+}: {
+  session: SessionDetail;
+  onReset: () => Promise<void>;
+}) {
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const completedCount = (session.blocks ?? []).reduce(
+    (n, b) => n + (b.sets ?? []).filter((s) => s.completed).length,
+    0,
+  );
+
+  async function handleReset() {
+    setResetting(true);
+    setError(null);
+    try {
+      await resetSession(session.id);
+      setConfirmOpen(false);
+      await onReset();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setResetting(false);
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="btn small"
+        onClick={() => {
+          setError(null);
+          setConfirmOpen(true);
+        }}
+        title="Hard-reset all logged sets, notes, and checkout for this session"
+      >
+        ↺ Reset
+      </button>
+      {confirmOpen &&
+        createPortal(
+          <div className="modal-backdrop" role="presentation" onClick={() => !resetting && setConfirmOpen(false)}>
+            <div
+              className="card modal post-workout-modal"
+              role="alertdialog"
+              aria-modal="true"
+              aria-label="Confirm hard reset session"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-head">
+                <h3>⚠️ Hard Reset Session?</h3>
+                <button
+                  type="button"
+                  className="btn icon"
+                  disabled={resetting}
+                  onClick={() => setConfirmOpen(false)}
+                  aria-label="Close"
+                >
+                  ✕
+                </button>
+              </div>
+              <p className="small">
+                This will permanently clear all logged <strong>weights, reps, checkmarks, set types, notes, check-in, and finish summary</strong> for{" "}
+                <strong>{session.title}</strong>.
+              </p>
+              <p className="small muted">
+                Your exercise list and empty set rows will stay intact so you can start the workout fresh.
+                {completedCount > 0 && ` (${completedCount} completed set${completedCount === 1 ? "" : "s"} will be cleared.)`}
+              </p>
+              {error && <p className="error-text">{error}</p>}
+              <div className="survey-actions">
+                <button
+                  type="button"
+                  className="btn danger"
+                  disabled={resetting}
+                  onClick={() => void handleReset()}
+                >
+                  {resetting ? "Resetting…" : "Yes, Hard Reset"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={resetting}
+                  onClick={() => setConfirmOpen(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+    </>
+  );
 }
 
 function DeleteSessionButton({
