@@ -1,10 +1,10 @@
 :root {
   color-scheme: light;
-  --bg: #f6f7f9;
+  --bg: #eef1f5;
   --surface: #ffffff;
-  --surface-2: #f8fafc;
-  --border: #e3e6ea;
-  --border-strong: #cbd5e1;
+  --surface-2: #f6f8fb;
+  --border: #dde2e9;
+  --border-strong: #c5ceda;
   --text: #1c2430;
   --text-soft: #334155;
   --muted: #6b7280;
@@ -29,18 +29,18 @@
   --cal-pending: #b45309;
   --cal-canceled: #475569;
   --radius: 12px;
-  --shadow: 0 1px 2px rgba(16, 24, 40, 0.06), 0 1px 3px rgba(16, 24, 40, 0.08);
+  --shadow: 0 1px 2px rgba(16, 24, 40, 0.06), 0 2px 6px rgba(16, 24, 40, 0.06);
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   color: var(--text);
   background: var(--bg);
 }
 :root[data-theme="warm"] {
   color-scheme: light;
-  --bg: #f7f4ef;
+  --bg: #f1ece3;
   --surface: #fffdf9;
   --surface-2: #f3ede4;
-  --border: #e7e0d5;
-  --border-strong: #d4c9ba;
+  --border: #e0d8ca;
+  --border-strong: #cdc2b1;
   --text: #2e2822;
   --text-soft: #4a4037;
   --muted: #7d7165;
@@ -68,11 +68,11 @@
 }
 :root[data-theme="nord"] {
   color-scheme: light;
-  --bg: #eceff4;
+  --bg: #e3e8ef;
   --surface: #f9fbfd;
   --surface-2: #eef2f7;
-  --border: #d8dee9;
-  --border-strong: #c0cad9;
+  --border: #cdd5e1;
+  --border-strong: #b4c0d1;
   --text: #2e3440;
   --text-soft: #3b4252;
   --muted: #61708a;
@@ -100,11 +100,11 @@
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0f172a;
-  --surface: #1a2438;
-  --surface-2: #152033;
-  --border: #2f3c53;
-  --border-strong: #475569;
+  --bg: #0b1220;
+  --surface: #182338;
+  --surface-2: #111b2e;
+  --border: #33425c;
+  --border-strong: #4a5c78;
   --text: #e5edf8;
   --text-soft: #cbd5e1;
   --muted: #94a3b8;
@@ -5904,11 +5904,11 @@ html:root[data-theme="dark"] {
 /* Additional community themes */
 :root[data-theme="rose"] {
   color-scheme: light;
-  --bg: #faf4ed;
+  --bg: #f2e8df;
   --surface: #fffaf3;
   --surface-2: #f2e9e1;
-  --border: #dfdad9;
-  --border-strong: #cecacd;
+  --border: #d8cfce;
+  --border-strong: #c3bcbf;
   --text: #575279;
   --text-soft: #625d7a;
   --muted: #6e6a86;
@@ -5936,11 +5936,11 @@ html:root[data-theme="dark"] {
 }
 :root[data-theme="everforest"] {
   color-scheme: light;
-  --bg: #f5f1e4;
+  --bg: #eee9d9;
   --surface: #fffdf5;
   --surface-2: #efe9d8;
-  --border: #e0dbc8;
-  --border-strong: #cbc5b0;
+  --border: #d6d0bc;
+  --border-strong: #bfb9a3;
   --text: #3a4a44;
   --text-soft: #4f5f57;
   --muted: #637368;
@@ -5968,11 +5968,11 @@ html:root[data-theme="dark"] {
 }
 :root[data-theme="catppuccin"] {
   color-scheme: dark;
-  --bg: #181825;
+  --bg: #11111b;
   --surface: #1e1e2e;
   --surface-2: #262637;
-  --border: #313244;
-  --border-strong: #45475a;
+  --border: #35374b;
+  --border-strong: #4a4d63;
   --text: #cdd6f4;
   --text-soft: #bac2de;
   --muted: #a6adc8;
@@ -6000,11 +6000,11 @@ html:root[data-theme="dark"] {
 }
 :root[data-theme="tokyo"] {
   color-scheme: dark;
-  --bg: #1a1b26;
+  --bg: #15161f;
   --surface: #1f2335;
   --surface-2: #24283b;
-  --border: #2f334d;
-  --border-strong: #3b4261;
+  --border: #333a55;
+  --border-strong: #454e70;
   --text: #c0caf5;
   --text-soft: #a9b1d6;
   --muted: #8f97bd;
@@ -6032,22 +6032,22 @@ html:root[data-theme="dark"] {
 }
 
 /* Swatches for added themes */
-.theme-swatch-rose span:nth-child(1) { background: #faf4ed; }
+.theme-swatch-rose span:nth-child(1) { background: #f2e8df; }
 .theme-swatch-rose span:nth-child(2) { background: #fffaf3; }
 .theme-swatch-rose span:nth-child(3) { background: #6d5a87; }
-.theme-swatch-everforest span:nth-child(1) { background: #f5f1e4; }
+.theme-swatch-everforest span:nth-child(1) { background: #eee9d9; }
 .theme-swatch-everforest span:nth-child(2) { background: #fffdf5; }
 .theme-swatch-everforest span:nth-child(3) { background: #4f7157; }
 .theme-swatch-catppuccin {
   border-color: rgba(255, 255, 255, 0.15);
 }
-.theme-swatch-catppuccin span:nth-child(1) { background: #181825; }
+.theme-swatch-catppuccin span:nth-child(1) { background: #11111b; }
 .theme-swatch-catppuccin span:nth-child(2) { background: #1e1e2e; }
 .theme-swatch-catppuccin span:nth-child(3) { background: #89b4fa; }
 .theme-swatch-tokyo {
   border-color: rgba(255, 255, 255, 0.15);
 }
-.theme-swatch-tokyo span:nth-child(1) { background: #1a1b26; }
+.theme-swatch-tokyo span:nth-child(1) { background: #15161f; }
 .theme-swatch-tokyo span:nth-child(2) { background: #1f2335; }
 .theme-swatch-tokyo span:nth-child(3) { background: #7aa2f7; }
 
@@ -6398,35 +6398,73 @@ textarea {
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px;
 }
 .program-card {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
+  height: 100%;
+  padding: 18px;
+  transition: border-color 120ms ease, box-shadow 120ms ease, transform 120ms ease;
+}
+.program-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: 0 2px 6px rgba(16, 24, 40, 0.08), 0 4px 12px rgba(16, 24, 40, 0.06);
 }
 .program-card-head {
   display: flex;
-  justify-content: space-between;
+  flex-direction: column;
   align-items: flex-start;
   gap: 8px;
+}
+.program-card-head strong {
+  font-size: 1.05rem;
+  line-height: 1.3;
+  color: var(--text);
 }
 .program-card-badges {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 4px;
+  gap: 6px;
+}
+.program-card-badges .badge,
+.program-card .badge {
+  margin-left: 0;
+  font-weight: 500;
+}
+.program-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.program-card .badge.tag-badge {
+  padding: 2px 8px;
+  font-size: 0.72rem;
+  text-transform: none;
 }
 .program-card-desc {
   margin: 0;
-  color: var(--text-soft);
+  color: var(--muted);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
-.program-card .template-exercises li {
+.program-card-foot {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 0.8rem;
+  color: var(--muted);
 }
 .program-modal {
   width: 100%;
@@ -6573,4 +6611,113 @@ textarea {
 }
 .program-context-list li:last-child {
   border-bottom: none;
+}
+
+/* Programs v2: multi-week programs */
+.program-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.programs-v2-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.programs-v2-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.program-weeks-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+}
+.program-week-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+.program-week-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.program-week-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px;
+}
+.program-week-meta label,
+.program-week-day-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.program-week-days {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.program-week-day-row {
+  display: grid;
+  grid-template-columns: 130px minmax(160px, 1fr) minmax(120px, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+.program-week-day-row .btn.icon {
+  align-self: end;
+}
+@media (max-width: 760px) {
+  .program-week-day-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.program-card {
+  cursor: pointer;
+}
+.program-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Session-style workout preview */
+.workout-preview {
+  gap: 12px;
+}
+.workout-preview .session-header {
+  padding: 14px 16px;
+}
+.workout-preview .session-header h2 {
+  margin: 0;
+}
+.workout-preview .card.block {
+  padding: 14px 16px;
+}
+.workout-preview .block-header {
+  margin-bottom: 8px;
+}
+.preview-sets td {
+  color: var(--text-soft);
+}
+.preview-check {
+  color: var(--muted);
+  font-size: 1.05rem;
+}
+.preview-conditioning {
+  padding: 8px 0;
+  color: var(--text-soft);
+}
+.program-preview-week-tabs,
+.program-preview-day-tabs {
+  gap: 6px;
 }

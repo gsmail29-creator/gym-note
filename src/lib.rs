@@ -16519,6 +16519,598 @@ async fn save_session_template(
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Multi-week programs: Program -> Week -> Day -> Template
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ProgramDayResponse {
+    id: i64,
+    day_of_week: i64,
+    template_id: Option<i64>,
+    notes: String,
+    sort_order: i64,
+}
+
+#[derive(Serialize)]
+struct ProgramWeekResponse {
+    id: i64,
+    week_number: i64,
+    title: String,
+    phase: String,
+    notes: String,
+    days: Vec<ProgramDayResponse>,
+}
+
+#[derive(Serialize)]
+struct ProgramResponse {
+    id: i64,
+    workspace_id: Option<i64>,
+    trainer_id: i64,
+    name: String,
+    description: String,
+    goal: String,
+    level: String,
+    duration_weeks: i64,
+    tags: String,
+    created_at: String,
+    assigned_count: i64,
+    weeks: Vec<ProgramWeekResponse>,
+}
+
+#[derive(Deserialize)]
+struct ProgramDayInput {
+    day_of_week: i64,
+    template_id: Option<i64>,
+    notes: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ProgramWeekInput {
+    title: Option<String>,
+    phase: Option<String>,
+    notes: Option<String>,
+    days: Option<Vec<ProgramDayInput>>,
+}
+
+#[derive(Deserialize)]
+struct CreateProgramRequest {
+    name: String,
+    workspace_id: Option<i64>,
+    description: Option<String>,
+    goal: Option<String>,
+    level: Option<String>,
+    duration_weeks: Option<i64>,
+    tags: Option<String>,
+    weeks: Option<Vec<ProgramWeekInput>>,
+}
+
+#[derive(Deserialize)]
+struct UpdateProgramRequest {
+    name: Option<String>,
+    description: Option<String>,
+    goal: Option<String>,
+    level: Option<String>,
+    duration_weeks: Option<i64>,
+    tags: Option<String>,
+    weeks: Option<Vec<ProgramWeekInput>>,
+}
+
+#[derive(Deserialize)]
+struct AssignProgramRequest {
+    client_ids: Vec<i64>,
+    workspace_id: Option<i64>,
+    start_date: String,
+    notes: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AssignProgramResponse {
+    assignments_created: i64,
+    assignments_skipped: i64,
+}
+
+struct PlannedProgramDay {
+    day_of_week: i64,
+    template_id: Option<i64>,
+    notes: String,
+}
+
+struct PlannedProgramWeek {
+    title: String,
+    phase: String,
+    notes: String,
+    days: Vec<PlannedProgramDay>,
+}
+
+fn validate_program_weeks(
+    conn: &rusqlite::Connection,
+    weeks: Vec<ProgramWeekInput>,
+) -> Result<Vec<PlannedProgramWeek>, StatusCode> {
+    if weeks.len() > 104 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut planned = Vec::new();
+    for w in weeks {
+        let mut days = Vec::new();
+        for d in w.days.unwrap_or_default() {
+            if !(0..=6).contains(&d.day_of_week) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if let Some(tid) = d.template_id {
+                let exists: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM workout_templates WHERE id = ?1 AND archived_at IS NULL",
+                        [tid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if exists.is_none() {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+            }
+            days.push(PlannedProgramDay {
+                day_of_week: d.day_of_week,
+                template_id: d.template_id,
+                notes: d.notes.as_deref().map(str::trim).unwrap_or("").to_string(),
+            });
+        }
+        planned.push(PlannedProgramWeek {
+            title: w.title.as_deref().map(str::trim).unwrap_or("").to_string(),
+            phase: w.phase.as_deref().map(str::trim).unwrap_or("").to_string(),
+            notes: w.notes.as_deref().map(str::trim).unwrap_or("").to_string(),
+            days,
+        });
+    }
+    Ok(planned)
+}
+
+fn insert_program_weeks(
+    conn: &rusqlite::Connection,
+    program_id: i64,
+    weeks: &[PlannedProgramWeek],
+) -> Result<(), StatusCode> {
+    for (w_idx, week) in weeks.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO program_weeks (program_id, week_number, title, phase, notes)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (program_id, (w_idx + 1) as i64, &week.title, &week.phase, &week.notes),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let week_id = conn.last_insert_rowid();
+        for (d_idx, day) in week.days.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO program_days (week_id, day_of_week, template_id, notes, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                (week_id, day.day_of_week, day.template_id, &day.notes, (d_idx + 1) as i64),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+    }
+    Ok(())
+}
+
+fn load_program(
+    conn: &rusqlite::Connection,
+    program_id: i64,
+) -> rusqlite::Result<Option<ProgramResponse>> {
+    let program = conn
+        .query_row(
+            "SELECT p.id, p.workspace_id, p.trainer_id, p.name, p.description, p.goal, p.level,
+                    p.duration_weeks, p.tags, p.created_at,
+                    (SELECT COUNT(DISTINCT client_id) FROM workout_assignments
+                     WHERE program_id = p.id AND archived_at IS NULL)
+             FROM programs p WHERE p.id = ?1 AND p.archived_at IS NULL",
+            [program_id],
+            |r| {
+                Ok(ProgramResponse {
+                    id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    trainer_id: r.get(2)?,
+                    name: r.get(3)?,
+                    description: r.get(4)?,
+                    goal: r.get(5)?,
+                    level: r.get(6)?,
+                    duration_weeks: r.get(7)?,
+                    tags: r.get(8)?,
+                    created_at: r.get(9)?,
+                    assigned_count: r.get(10)?,
+                    weeks: vec![],
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut program) = program else {
+        return Ok(None);
+    };
+    let mut wstmt = conn.prepare(
+        "SELECT id, week_number, title, phase, notes FROM program_weeks
+         WHERE program_id = ?1 ORDER BY week_number, id",
+    )?;
+    let week_rows: Vec<(i64, i64, String, String, String)> = wstmt
+        .query_map([program_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut dstmt = conn.prepare(
+        "SELECT id, day_of_week, template_id, notes, sort_order FROM program_days
+         WHERE week_id = ?1 ORDER BY day_of_week, sort_order, id",
+    )?;
+    for (wid, week_number, title, phase, notes) in week_rows {
+        let days = dstmt
+            .query_map([wid], |r| {
+                Ok(ProgramDayResponse {
+                    id: r.get(0)?,
+                    day_of_week: r.get(1)?,
+                    template_id: r.get(2)?,
+                    notes: r.get(3)?,
+                    sort_order: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        program.weeks.push(ProgramWeekResponse {
+            id: wid,
+            week_number,
+            title,
+            phase,
+            notes,
+            days,
+        });
+    }
+    Ok(Some(program))
+}
+
+async fn list_programs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListTemplatesQuery>,
+) -> Result<Json<Vec<ProgramResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if let Some(workspace_id) = query.workspace_id {
+        if workspace_membership(&conn, workspace_id, authed.id)?.is_none() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    let ids: Vec<i64> = {
+        let sql = if query.workspace_id.is_some() {
+            "SELECT id FROM programs WHERE archived_at IS NULL AND workspace_id = ?1 ORDER BY id DESC"
+        } else {
+            "SELECT id FROM programs WHERE archived_at IS NULL AND workspace_id IS NULL AND trainer_id = ?1 ORDER BY id DESC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let arg = query.workspace_id.unwrap_or(authed.id);
+        let rows = stmt
+            .query_map([arg], |r| r.get(0))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(p) = load_program(&conn, id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
+            out.push(p);
+        }
+    }
+    Ok(Json(out))
+}
+
+async fn get_program(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(program_id): Path<i64>,
+) -> Result<Json<ProgramResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let program = load_program(&conn, program_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if program.trainer_id != authed.id {
+        match program.workspace_id {
+            Some(ws) if workspace_membership(&conn, ws, authed.id)?.is_some() => {}
+            _ => return Err(StatusCode::FORBIDDEN),
+        }
+    }
+    Ok(Json(program))
+}
+
+async fn create_program(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateProgramRequest>,
+) -> Result<(StatusCode, Json<ProgramResponse>), StatusCode> {
+    let name = payload.name.trim().to_string();
+    if name.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let goal = payload.goal.as_deref().map(str::trim).unwrap_or("custom").to_string();
+    if !is_valid_goal(&goal) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let level = payload.level.as_deref().map(str::trim).unwrap_or("").to_lowercase();
+    if !matches!(level.as_str(), "" | "beginner" | "intermediate" | "advanced") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let description = payload.description.as_deref().map(str::trim).unwrap_or("").to_string();
+    let tags = payload.tags.as_deref().map(str::trim).unwrap_or("").to_string();
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if let Some(ws) = payload.workspace_id {
+        if !can_manage_workspace(&conn, ws, authed.id)? {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    let weeks_input = payload.weeks.unwrap_or_default();
+    let planned_weeks = validate_program_weeks(&conn, weeks_input)?;
+    let duration_weeks = if !planned_weeks.is_empty() {
+        planned_weeks.len() as i64
+    } else {
+        payload.duration_weeks.unwrap_or(1)
+    };
+    if !(1..=104).contains(&duration_weeks) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    conn.execute(
+        "INSERT INTO programs
+            (workspace_id, trainer_id, name, description, goal, level, duration_weeks, tags)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        (
+            payload.workspace_id,
+            authed.id,
+            &name,
+            &description,
+            &goal,
+            &level,
+            duration_weeks,
+            &tags,
+        ),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let program_id = conn.last_insert_rowid();
+    insert_program_weeks(&conn, program_id, &planned_weeks)?;
+    let created = load_program(&conn, program_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_program(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(program_id): Path<i64>,
+    Json(payload): Json<UpdateProgramRequest>,
+) -> Result<Json<ProgramResponse>, StatusCode> {
+    let mut conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let existing: Option<(i64, Option<i64>)> = conn
+        .query_row(
+            "SELECT trainer_id, workspace_id FROM programs WHERE id = ?1 AND archived_at IS NULL",
+            [program_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some((trainer_id, workspace_id)) = existing else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let allowed = trainer_id == authed.id
+        || match workspace_id {
+            Some(ws) => can_manage_workspace(&conn, ws, authed.id)?,
+            None => false,
+        };
+    if !allowed {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(name) = payload.name.as_deref().map(str::trim) {
+        if name.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        conn.execute(
+            "UPDATE programs SET name = ?1 WHERE id = ?2",
+            (name, program_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(desc) = payload.description.as_deref().map(str::trim) {
+        conn.execute(
+            "UPDATE programs SET description = ?1 WHERE id = ?2",
+            (desc, program_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(goal) = payload.goal.as_deref().map(str::trim) {
+        if !is_valid_goal(goal) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        conn.execute("UPDATE programs SET goal = ?1 WHERE id = ?2", (goal, program_id))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(level) = payload.level.as_deref().map(str::trim) {
+        let l = level.to_lowercase();
+        if !matches!(l.as_str(), "" | "beginner" | "intermediate" | "advanced") {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        conn.execute("UPDATE programs SET level = ?1 WHERE id = ?2", (&l, program_id))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(tags) = payload.tags.as_deref().map(str::trim) {
+        conn.execute("UPDATE programs SET tags = ?1 WHERE id = ?2", (tags, program_id))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(dw) = payload.duration_weeks {
+        if !(1..=104).contains(&dw) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        conn.execute(
+            "UPDATE programs SET duration_weeks = ?1 WHERE id = ?2",
+            (dw, program_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(weeks) = payload.weeks {
+        let planned = validate_program_weeks(&conn, weeks)?;
+        let tx = conn.transaction().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        tx.execute("DELETE FROM program_weeks WHERE program_id = ?1", [program_id])
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        insert_program_weeks(&tx, program_id, &planned)?;
+        if !planned.is_empty() {
+            tx.execute(
+                "UPDATE programs SET duration_weeks = ?1 WHERE id = ?2",
+                (planned.len() as i64, program_id),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+        tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    let updated = load_program(&conn, program_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(updated))
+}
+
+async fn delete_program(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(program_id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let existing: Option<(i64, Option<i64>)> = conn
+        .query_row(
+            "SELECT trainer_id, workspace_id FROM programs WHERE id = ?1 AND archived_at IS NULL",
+            [program_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some((trainer_id, workspace_id)) = existing else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let allowed = trainer_id == authed.id
+        || match workspace_id {
+            Some(ws) => can_manage_workspace(&conn, ws, authed.id)?,
+            None => false,
+        };
+    if !allowed {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    conn.execute(
+        "UPDATE programs SET archived_at = datetime('now') WHERE id = ?1",
+        [program_id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn assign_program(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(program_id): Path<i64>,
+    Json(payload): Json<AssignProgramRequest>,
+) -> Result<Json<AssignProgramResponse>, StatusCode> {
+    let mut conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if payload.client_ids.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let program = load_program(&conn, program_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let workspace_id = payload
+        .workspace_id
+        .or(program.workspace_id)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if !can_manage_workspace(&conn, workspace_id, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let start = NaiveDate::parse_from_str(payload.start_date.trim(), "%Y-%m-%d")
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let monday = start - chrono::Duration::days(start.weekday().num_days_from_monday() as i64);
+    let assign_notes = payload.notes.as_deref().map(str::trim).unwrap_or("").to_string();
+
+    let mut created = 0i64;
+    let mut skipped = 0i64;
+    let tx = conn.transaction().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for client_id in &payload.client_ids {
+        if !can_coach_user(&tx, authed.id, *client_id)? {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let client_member = matches!(
+            workspace_membership(&tx, workspace_id, *client_id)?,
+            Some((_, role, status, _)) if role == "client" && status == "active"
+        );
+        if !client_member {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        for week in &program.weeks {
+            for day in &week.days {
+                let Some(template_id) = day.template_id else { continue };
+                let days_offset = (week.week_number - 1) * 7 + day.day_of_week;
+                let scheduled = monday + chrono::Duration::days(days_offset);
+                let date_str = scheduled.format("%Y-%m-%d").to_string();
+                let existing: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM workout_assignments
+                         WHERE trainer_id = ?1 AND client_id = ?2 AND template_id = ?3
+                           AND scheduled_date = ?4 AND archived_at IS NULL LIMIT 1",
+                        (authed.id, *client_id, template_id, &date_str),
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if existing.is_some() {
+                    skipped += 1;
+                    continue;
+                }
+                let notes = if !day.notes.trim().is_empty() {
+                    day.notes.trim().to_string()
+                } else if !assign_notes.is_empty() {
+                    assign_notes.clone()
+                } else {
+                    String::new()
+                };
+                let notes_opt = if notes.is_empty() { None } else { Some(notes.as_str()) };
+                let label = if !week.title.trim().is_empty() {
+                    format!("{} · W{} {}", program.name, week.week_number, week.title.trim())
+                } else if !week.phase.trim().is_empty() {
+                    format!("{} · W{} {}", program.name, week.week_number, week.phase.trim())
+                } else {
+                    format!("{} · Week {}", program.name, week.week_number)
+                };
+                let full_notes = match notes_opt {
+                    Some(n) => format!("{} · {}", label, n),
+                    None => label,
+                };
+                tx.execute(
+                    "INSERT INTO workout_assignments
+                        (trainer_id, client_id, template_id, scheduled_date, notes, workspace_id, program_id, program_day_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    (
+                        authed.id,
+                        *client_id,
+                        template_id,
+                        &date_str,
+                        &full_notes,
+                        workspace_id,
+                        program_id,
+                        day.id,
+                    ),
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                created += 1;
+            }
+        }
+    }
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(AssignProgramResponse {
+        assignments_created: created,
+        assignments_skipped: skipped,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Email + password auth (Argon2id hashes, opaque tokens stored as SHA-256)
 // ---------------------------------------------------------------------------
@@ -18754,6 +19346,12 @@ pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Re
         .route("/api/sessions/{id}/blocks", post(create_block))
         .route("/api/templates", get(list_templates).post(create_template))
         .route("/api/templates/{id}", patch(update_template).delete(delete_template))
+        .route("/api/programs", get(list_programs).post(create_program))
+        .route(
+            "/api/programs/{id}",
+            get(get_program).patch(update_program).delete(delete_program),
+        )
+        .route("/api/programs/{id}/assign", post(assign_program))
         .route("/api/template-schedule", get(get_template_schedule))
         .route("/api/template-schedule/{day}", put(set_template_schedule_day))
         .route("/api/sessions/{id}/save-template", post(save_session_template))

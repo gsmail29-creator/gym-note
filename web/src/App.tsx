@@ -34,6 +34,11 @@ import {
   createSet,
   createSlotBooking,
   createTemplate,
+  listPrograms,
+  createProgram,
+  updateProgram,
+  deleteProgram,
+  assignProgram,
   createTrainerSlot,
   deleteAssignment,
   deleteBlock,
@@ -193,6 +198,8 @@ import type {
   TemplateScheduleEntry,
   WeeklyStat,
   WorkoutTemplate,
+  Program,
+  ProgramWeekInput,
   YearlyStat,
   AppNotification,
   ClientProfile,
@@ -10173,6 +10180,7 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [tab, setTab] = useState<"programs" | "templates">("programs");
   const [designClient, setDesignClient] = useState<RosterClient | null>(null);
   const [clientSelectMode, setClientSelectMode] = useState<
     { mode: "new" } | { mode: "customize"; template: WorkoutTemplate } | null
@@ -10474,91 +10482,87 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
     <section className="screen trainer-programs-screen">
       <div className="trainer-client-head">
         <h2 className="screen-title">Programs</h2>
-        <div className="coach-link-actions">
-          <button type="button" className="btn" onClick={() => setClientSelectMode({ mode: "new" })}>
-            Design for client
-          </button>
-          <button type="button" className="btn primary" onClick={startNew}>
-            + New template
-          </button>
-        </div>
+        {tab === "templates" && (
+          <div className="coach-link-actions">
+            <button type="button" className="btn" onClick={() => setClientSelectMode({ mode: "new" })}>
+              Design for client
+            </button>
+            <button type="button" className="btn primary" onClick={startNew}>
+              + New template
+            </button>
+          </div>
+        )}
       </div>
+      <div className="program-tabs" role="tablist" aria-label="Programs sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "programs"}
+          className={"pill" + (tab === "programs" ? " active" : "")}
+          onClick={() => setTab("programs")}
+        >
+          Multi-week programs
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "templates"}
+          className={"pill" + (tab === "templates" ? " active" : "")}
+          onClick={() => setTab("templates")}
+        >
+          Workout templates
+        </button>
+      </div>
+      {tab === "templates" && (
+      <>
       {error !== null && <p className="error-text">{errorMessage(error)}</p>}
       {message && <p className="auth-ok">{message}</p>}
 
       {loading && <p className="muted">Loading templates…</p>}
       <ul className="program-grid">
         {custom.map((t) => (
-          <li key={t.id} className="card program-card">
+          <li
+            key={t.id}
+            className="card program-card"
+            role="button"
+            tabIndex={0}
+            onClick={(e) => {
+              if ((e.target as HTMLElement).closest("button, summary, details, a, input, select, textarea")) return;
+              setPreviewTemplate(t);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setPreviewTemplate(t);
+              }
+            }}
+          >
             <div className="program-card-head">
-              <div>
-                <strong>{t.name}</strong>
-                <div className="program-card-badges">
-                  <span className="badge">{GOAL_LABELS[t.goal] ?? t.goal}</span>
-                  {t.level && <span className="badge">{capitalize(t.level)}</span>}
-                  {t.duration_min != null && t.duration_min > 0 && (
-                    <span className="badge">{t.duration_min} min</span>
-                  )}
-                  {t.assigned_count > 0 && (
-                    <span className="badge reviewed-badge">Assigned to {t.assigned_count}</span>
-                  )}
-                </div>
+              <strong>{t.name}</strong>
+              <div className="program-card-badges">
+                <span className="badge goal">{GOAL_LABELS[t.goal] ?? t.goal}</span>
+                {t.level && <span className="badge">{capitalize(t.level)}</span>}
+                {t.duration_min != null && t.duration_min > 0 && (
+                  <span className="badge">{t.duration_min} min</span>
+                )}
               </div>
-              <RowMenu label="Template actions">
-                <button type="button" className="row-menu-item" onClick={() => setPreviewTemplate(t)}>
-                  Preview
-                </button>
-                <button type="button" className="row-menu-item" onClick={() => void cloneTemplate(t)}>
-                  Duplicate
-                </button>
-                <button
-                  type="button"
-                  className="row-menu-item"
-                  onClick={() => setClientSelectMode({ mode: "customize", template: t })}
-                >
-                  Customize for client
-                </button>
-                <button
-                  type="button"
-                  className="row-menu-item danger"
-                  onClick={() => void archiveTemplate(t)}
-                >
-                  Archive
-                </button>
-              </RowMenu>
             </div>
             {t.description && <p className="small program-card-desc">{t.description}</p>}
-            <p className="muted small">{blockSummary(t)}</p>
             {t.tags && (
-              <div className="exercise-detail-tags">
-                {t.tags.split(",").map((tag) => tag.trim()).filter(Boolean).map((tag) => (
-                  <span key={tag} className="badge">{tag}</span>
+              <div className="program-card-tags">
+                {t.tags.split(",").map((tag) => tag.trim()).filter(Boolean).slice(0, 4).map((tag) => (
+                  <span key={tag} className="badge tag-badge" style={tagStyle(tag)}>{tag}</span>
                 ))}
+                {t.tags.split(",").map((tag) => tag.trim()).filter(Boolean).length > 4 && (
+                  <span className="muted small">+{t.tags.split(",").map((tag) => tag.trim()).filter(Boolean).length - 4}</span>
+                )}
               </div>
             )}
-            <ul className="template-exercises">
-              {(t.blocks ?? []).map((b) => (
-                <li key={b.id}>
-                  <span>
-                    {b.exercise_name} <span className="muted small">×{b.default_sets}</span>
-                    {b.target_reps && <span className="muted small"> · {b.target_reps} reps</span>}
-                    {b.target_weight && <span className="muted small"> · {b.target_weight}</span>}
-                    {b.rest_sec != null && b.rest_sec > 0 && <span className="muted small"> · {b.rest_sec}s rest</span>}
-                  </span>
-                  {b.superset_group != null && <span className="badge">SS {b.superset_group}</span>}
-                </li>
-              ))}
-            </ul>
-            <div className="survey-actions">
-              <button type="button" className="btn small" onClick={() => startEdit(t)}>
-                Edit
-              </button>
-              <button type="button" className="btn small" onClick={() => setAssignTemplate(t)}>
-                Assign
-              </button>
-              <button type="button" className="btn small" onClick={() => setPreviewTemplate(t)}>
-                Preview
-              </button>
+            <div className="program-card-foot">
+              <span>{blockSummary(t)}</span>
+              {t.assigned_count > 0 && (
+                <span>Assigned to {t.assigned_count}</span>
+              )}
             </div>
           </li>
         ))}
@@ -10894,35 +10898,63 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
                 ✕
               </button>
             </div>
-            <div className="exercise-detail-tags">
-              <span className="badge">{GOAL_LABELS[previewTemplate.goal] ?? previewTemplate.goal}</span>
-              {previewTemplate.level && <span className="badge">{capitalize(previewTemplate.level)}</span>}
-              {previewTemplate.duration_min != null && previewTemplate.duration_min > 0 && (
-                <span className="badge">{previewTemplate.duration_min} min</span>
-              )}
-            </div>
-            {previewTemplate.description && (
-              <p className="small exercise-multiline">{previewTemplate.description}</p>
-            )}
-            <div className="program-preview-blocks">
-              {(previewTemplate.blocks ?? []).map((b) => (
-                <div key={b.id} className="card program-preview-block">
-                  <div className="program-card-head">
-                    <strong>{b.exercise_name}</strong>
-                    <span className="muted small">
-                      {b.block_type === "conditioning" ? "Conditioning" : "Strength"}
-                    </span>
-                  </div>
-                  <div className="program-preview-meta small">
-                    <span>{b.default_sets} sets</span>
-                    {b.target_reps && <span>· {b.target_reps} reps</span>}
-                    {b.target_weight && <span>· {b.target_weight}</span>}
-                    {b.rest_sec != null && b.rest_sec > 0 && <span>· {b.rest_sec}s rest</span>}
-                    {b.superset_group != null && <span>· Superset {b.superset_group}</span>}
-                  </div>
-                  {b.notes && <p className="muted small" style={{ margin: "4px 0 0" }}>{b.notes}</p>}
-                </div>
-              ))}
+            <WorkoutPreviewView template={previewTemplate} />
+            <div className="survey-actions">
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  const t = previewTemplate;
+                  setPreviewTemplate(null);
+                  startEdit(t);
+                }}
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const t = previewTemplate;
+                  setPreviewTemplate(null);
+                  setAssignTemplate(t);
+                }}
+              >
+                Assign
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const t = previewTemplate;
+                  setPreviewTemplate(null);
+                  void cloneTemplate(t);
+                }}
+              >
+                Duplicate
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const t = previewTemplate;
+                  setPreviewTemplate(null);
+                  setClientSelectMode({ mode: "customize", template: t });
+                }}
+              >
+                Customize for client
+              </button>
+              <button
+                type="button"
+                className="btn danger-outline"
+                onClick={() => {
+                  const t = previewTemplate;
+                  setPreviewTemplate(null);
+                  void archiveTemplate(t);
+                }}
+              >
+                Archive
+              </button>
             </div>
           </div>
         </div>
@@ -10940,7 +10972,862 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
           }}
         />
       )}
+      </>
+      )}
+      {tab === "programs" && (
+        <ProgramsV2Panel workspaceId={workspaceId} templates={templates} />
+      )}
     </section>
+  );
+}
+
+function WorkoutPreviewView({ template }: { template: WorkoutTemplate }) {
+  const blocks = template.blocks ?? [];
+  return (
+    <div className="session-view workout-preview">
+      <div className="card session-header">
+        <div>
+          <h2>{template.name}</h2>
+          <p className="muted small" style={{ margin: "4px 0 0" }}>
+            {GOAL_LABELS[template.goal] ?? template.goal}
+            {template.level ? ` · ${capitalize(template.level)}` : ""}
+            {template.duration_min ? ` · ~${template.duration_min} min` : ""}
+          </p>
+        </div>
+        <div className="exercise-detail-tags">
+          {template.assigned_count > 0 && (
+            <span className="badge reviewed-badge">Assigned to {template.assigned_count}</span>
+          )}
+        </div>
+      </div>
+      {template.description && (
+        <div className="card">
+          <p className="small exercise-multiline" style={{ margin: 0 }}>{template.description}</p>
+        </div>
+      )}
+      {blocks.length === 0 && (
+        <div className="card">
+          <p className="muted small" style={{ margin: 0 }}>No exercises in this workout.</p>
+        </div>
+      )}
+      {blocks.map((b, idx) => (
+        <article key={b.id} className="card block">
+          <div className="block-header">
+            <h3>
+              {b.superset_group != null && <span className="superset-badge">SS {b.superset_group}</span>}
+              {idx + 1}. {b.exercise_name}
+            </h3>
+            <div className="block-header-right">
+              <span className="block-tags">
+                {b.muscle_group && <span className="badge muscle">{capitalize(b.muscle_group)}</span>}
+                <span className={"badge " + b.block_type}>{b.block_type}</span>
+              </span>
+            </div>
+          </div>
+          {b.notes && <p className="muted small" style={{ margin: "0 0 8px" }}>{b.notes}</p>}
+          {b.block_type === "strength" ? (
+            <table className="sets-table preview-sets">
+              <thead>
+                <tr>
+                  <th>Set</th>
+                  <th>Target weight / RPE</th>
+                  <th>Target reps</th>
+                  <th>Rest</th>
+                  <th className="center">Done</th>
+                </tr>
+              </thead>
+              <tbody>
+                {Array.from({ length: Math.max(1, b.default_sets) }).map((_, i) => (
+                  <tr key={i} className="set-main-row">
+                    <td>{i + 1}</td>
+                    <td>{b.target_weight || "—"}</td>
+                    <td>{b.target_reps || "—"}</td>
+                    <td>{b.rest_sec ? `${b.rest_sec}s` : "—"}</td>
+                    <td className="center"><span className="preview-check" aria-hidden="true">☐</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <div className="preview-conditioning small">
+              <strong>{b.default_sets} round{b.default_sets === 1 ? "" : "s"} / intervals</strong>
+              {b.target_reps ? ` · ${b.target_reps}` : ""}
+              {b.target_weight ? ` · ${b.target_weight}` : ""}
+              {b.rest_sec ? ` · ${b.rest_sec}s rest` : ""}
+            </div>
+          )}
+        </article>
+      ))}
+      {template.tags && (
+        <div className="exercise-detail-tags">
+          {template.tags.split(",").map((t) => t.trim()).filter(Boolean).map((t) => (
+            <span key={t} className="badge">{t}</span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type EditableProgramDay = {
+  day_of_week: number;
+  template_id: string;
+  notes: string;
+};
+
+type EditableProgramWeek = {
+  title: string;
+  phase: string;
+  notes: string;
+  days: EditableProgramDay[];
+};
+
+function ProgramsV2Panel({
+  workspaceId,
+  templates,
+}: {
+  workspaceId: number;
+  templates: WorkoutTemplate[];
+}) {
+  const [programs, setPrograms] = useState<Program[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<number | "new" | null>(null);
+  const [name, setName] = useState("");
+  const [goal, setGoal] = useState<Goal>("custom");
+  const [level, setLevel] = useState("");
+  const [tags, setTags] = useState("");
+  const [description, setDescription] = useState("");
+  const [weeks, setWeeks] = useState<EditableProgramWeek[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [preview, setPreview] = useState<Program | null>(null);
+  const [previewSel, setPreviewSel] = useState<{ weekIdx: number; dayIdx: number | null }>({ weekIdx: 0, dayIdx: null });
+  const [assignTarget, setAssignTarget] = useState<Program | null>(null);
+
+  useEffect(() => {
+    if (!preview) return;
+    let wi = 0;
+    let di: number | null = null;
+    preview.weeks.some((w, i) => {
+      const j = w.days.findIndex((d) => d.template_id != null);
+      if (j >= 0) {
+        wi = i;
+        di = j;
+        return true;
+      }
+      return false;
+    });
+    setPreviewSel({ weekIdx: wi, dayIdx: di });
+  }, [preview]);
+
+  const load = useCallback(async () => {
+    try {
+      setPrograms(await listPrograms(workspaceId > 0 ? workspaceId : undefined));
+      setError(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [workspaceId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const templateName = (id: number | null | undefined) => {
+    if (id == null) return "Rest / no template";
+    return templates.find((t) => t.id === id)?.name ?? `Template #${id}`;
+  };
+
+  function emptyDay(usedWeekdays: number[] = []): EditableProgramDay {
+    for (let d = 0; d < 7; d++) {
+      if (!usedWeekdays.includes(d)) return { day_of_week: d, template_id: "", notes: "" };
+    }
+    return { day_of_week: 0, template_id: "", notes: "" };
+  }
+
+  function emptyWeek(): EditableProgramWeek {
+    return { title: "", phase: "", notes: "", days: [] };
+  }
+
+  function startNew() {
+    setEditingId("new");
+    setName("");
+    setGoal("custom");
+    setLevel("");
+    setTags("");
+    setDescription("");
+    setWeeks([emptyWeek()]);
+    setError(null);
+    setMessage(null);
+  }
+
+  function startEdit(p: Program) {
+    setEditingId(p.id);
+    setName(p.name);
+    setGoal(p.goal);
+    setLevel(p.level ?? "");
+    setTags(p.tags ?? "");
+    setDescription(p.description ?? "");
+    setWeeks(
+      (p.weeks ?? []).map((w) => ({
+        title: w.title ?? "",
+        phase: w.phase ?? "",
+        notes: w.notes ?? "",
+        days: (w.days ?? []).map((d) => ({
+          day_of_week: d.day_of_week,
+          template_id: d.template_id != null ? String(d.template_id) : "",
+          notes: d.notes ?? "",
+        })),
+      })),
+    );
+    setError(null);
+    setMessage(null);
+  }
+
+  function updateWeek(idx: number, patch: Partial<EditableProgramWeek>) {
+    setWeeks((cur) => cur.map((w, i) => (i === idx ? { ...w, ...patch } : w)));
+  }
+
+  function updateDay(wIdx: number, dIdx: number, patch: Partial<EditableProgramDay>) {
+    setWeeks((cur) =>
+      cur.map((w, i) =>
+        i === wIdx
+          ? { ...w, days: w.days.map((d, j) => (j === dIdx ? { ...d, ...patch } : d)) }
+          : w,
+      ),
+    );
+  }
+
+  function addDay(wIdx: number) {
+    setWeeks((cur) =>
+      cur.map((w, i) =>
+        i === wIdx ? { ...w, days: [...w.days, emptyDay(w.days.map((d) => d.day_of_week))] } : w,
+      ),
+    );
+  }
+
+  function removeDay(wIdx: number, dIdx: number) {
+    setWeeks((cur) =>
+      cur.map((w, i) => (i === wIdx ? { ...w, days: w.days.filter((_, j) => j !== dIdx) } : w)),
+    );
+  }
+
+  function duplicateWeek(wIdx: number) {
+    setWeeks((cur) => {
+      const copy = cur[wIdx];
+      if (!copy) return cur;
+      const next = [...cur];
+      next.splice(wIdx + 1, 0, {
+        ...copy,
+        days: copy.days.map((d) => ({ ...d })),
+      });
+      return next;
+    });
+  }
+
+  function moveWeek(wIdx: number, delta: -1 | 1) {
+    setWeeks((cur) => {
+      const next = [...cur];
+      const j = wIdx + delta;
+      if (j < 0 || j >= next.length) return cur;
+      [next[wIdx], next[j]] = [next[j], next[wIdx]];
+      return next;
+    });
+  }
+
+  function programPayload() {
+    const inputWeeks: ProgramWeekInput[] = weeks.map((w) => ({
+      title: w.title.trim(),
+      phase: w.phase.trim(),
+      notes: w.notes.trim(),
+      days: w.days.map((d) => ({
+        day_of_week: d.day_of_week,
+        template_id: d.template_id ? Number(d.template_id) : null,
+        notes: d.notes.trim(),
+      })),
+    }));
+    return {
+      name: name.trim(),
+      goal,
+      level,
+      tags: tags.trim(),
+      description: description.trim(),
+      weeks: inputWeeks,
+    };
+  }
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    if (!name.trim() || editingId === null) return;
+    setSaving(true);
+    setError(null);
+    setMessage(null);
+    try {
+      if (editingId === "new") {
+        await createProgram({
+          ...programPayload(),
+          workspace_id: workspaceId > 0 ? workspaceId : undefined,
+        });
+        setMessage("Program created.");
+      } else {
+        await updateProgram(editingId, programPayload());
+        setMessage("Program updated.");
+      }
+      setEditingId(null);
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function duplicateProgram(p: Program) {
+    setError(null);
+    setMessage(null);
+    try {
+      await createProgram({
+        name: `${p.name} (copy)`,
+        workspace_id: workspaceId > 0 ? workspaceId : undefined,
+        description: p.description,
+        goal: p.goal,
+        level: p.level,
+        tags: p.tags,
+        weeks: (p.weeks ?? []).map((w) => ({
+          title: w.title,
+          phase: w.phase,
+          notes: w.notes,
+          days: (w.days ?? []).map((d) => ({
+            day_of_week: d.day_of_week,
+            template_id: d.template_id,
+            notes: d.notes,
+          })),
+        })),
+      });
+      setMessage(`Duplicated "${p.name}".`);
+      await load();
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  async function archiveProgram(p: Program) {
+    if (!window.confirm(`Archive program "${p.name}"?`)) return;
+    setError(null);
+    try {
+      await deleteProgram(p.id);
+      setMessage(`Archived "${p.name}".`);
+      await load();
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  const programSessionCount = (p: Program) =>
+    (p.weeks ?? []).reduce(
+      (sum, w) => sum + (w.days ?? []).filter((d) => d.template_id != null).length,
+      0,
+    );
+
+  return (
+    <div className="programs-v2-panel">
+      <div className="programs-v2-actions">
+        <button type="button" className="btn primary" onClick={startNew}>
+          + New program
+        </button>
+      </div>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {message && <p className="auth-ok">{message}</p>}
+      {loading && <p className="muted">Loading programs…</p>}
+      {!loading && programs.length === 0 && (
+        <div className="card dashboard-card">
+          <p className="muted" style={{ margin: 0 }}>
+            No multi-week programs yet. Create one with weeks, days and templates.
+          </p>
+        </div>
+      )}
+      <ul className="program-grid">
+        {programs.map((p) => (
+          <li
+            key={p.id}
+            className="card program-card"
+            role="button"
+            tabIndex={0}
+            onClick={(e) => {
+              if ((e.target as HTMLElement).closest("button, summary, details, a, input, select, textarea")) return;
+              setPreview(p);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setPreview(p);
+              }
+            }}
+          >
+            <div className="program-card-head">
+              <strong>{p.name}</strong>
+              <div className="program-card-badges">
+                <span className="badge goal">{GOAL_LABELS[p.goal] ?? p.goal}</span>
+                {p.level && <span className="badge">{capitalize(p.level)}</span>}
+                <span className="badge">{p.duration_weeks} week{p.duration_weeks === 1 ? "" : "s"}</span>
+              </div>
+            </div>
+            {p.description && <p className="small program-card-desc">{p.description}</p>}
+            {p.tags && (
+              <div className="program-card-tags">
+                {p.tags.split(",").map((tag) => tag.trim()).filter(Boolean).slice(0, 4).map((tag) => (
+                  <span key={tag} className="badge tag-badge" style={tagStyle(tag)}>{tag}</span>
+                ))}
+                {p.tags.split(",").map((tag) => tag.trim()).filter(Boolean).length > 4 && (
+                  <span className="muted small">+{p.tags.split(",").map((tag) => tag.trim()).filter(Boolean).length - 4}</span>
+                )}
+              </div>
+            )}
+            <div className="program-card-foot">
+              <span>
+                {p.weeks.length} week{p.weeks.length === 1 ? "" : "s"} · {programSessionCount(p)} sessions
+              </span>
+              {p.assigned_count > 0 && (
+                <span>Assigned to {p.assigned_count}</span>
+              )}
+            </div>
+          </li>
+        ))}
+      </ul>
+
+      {editingId !== null && (
+        <div className="modal-backdrop" role="presentation">
+          <div
+            className="card modal program-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingId === "new" ? "New program" : "Edit program"}
+          >
+            <div className="modal-head">
+              <h3>{editingId === "new" ? "New multi-week program" : "Edit program"}</h3>
+              <button type="button" className="btn icon" onClick={() => setEditingId(null)} aria-label="Close program editor">
+                ✕
+              </button>
+            </div>
+            <form className="assignment-form" onSubmit={(e) => void save(e)}>
+              <div className="exercise-form-grid">
+                <label className="small">
+                  Name
+                  <input className="input" value={name} onChange={(e) => setName(e.target.value)} required />
+                </label>
+                <label className="small">
+                  Goal
+                  <select className="input" value={goal} onChange={(e) => setGoal(e.target.value as Goal)}>
+                    {GOALS.map((g) => (
+                      <option key={g} value={g}>{GOAL_LABELS[g]}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="small">
+                  Level
+                  <select className="input" value={level} onChange={(e) => setLevel(e.target.value)}>
+                    <option value="">Any level</option>
+                    <option value="beginner">Beginner</option>
+                    <option value="intermediate">Intermediate</option>
+                    <option value="advanced">Advanced</option>
+                  </select>
+                </label>
+                <label className="small">
+                  Tags (comma-separated)
+                  <input className="input" value={tags} onChange={(e) => setTags(e.target.value)} placeholder="e.g. strength, 4 weeks" />
+                </label>
+                <label className="small wide">
+                  Description
+                  <textarea
+                    className="input exercise-textarea"
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    placeholder="Program overview / goal"
+                  />
+                </label>
+              </div>
+
+              <div className="program-weeks-editor">
+                {weeks.map((w, wIdx) => (
+                  <div key={wIdx} className="program-week-card">
+                    <div className="program-week-head">
+                      <strong>Week {wIdx + 1}</strong>
+                      <span className="program-block-move">
+                        <button type="button" className="btn icon" onClick={() => moveWeek(wIdx, -1)} aria-label="Move week up">↑</button>
+                        <button type="button" className="btn icon" onClick={() => moveWeek(wIdx, 1)} aria-label="Move week down">↓</button>
+                        <button type="button" className="btn small" onClick={() => duplicateWeek(wIdx)}>Duplicate week</button>
+                        <button
+                          type="button"
+                          className="btn small danger-outline"
+                          disabled={weeks.length <= 1}
+                          onClick={() => setWeeks((cur) => cur.filter((_, i) => i !== wIdx))}
+                        >
+                          Remove week
+                        </button>
+                      </span>
+                    </div>
+                    <div className="program-week-meta">
+                      <label className="small">
+                        Title / focus
+                        <input
+                          className="input"
+                          value={w.title}
+                          onChange={(e) => updateWeek(wIdx, { title: e.target.value })}
+                          placeholder="e.g. Foundation"
+                        />
+                      </label>
+                      <label className="small">
+                        Phase
+                        <input
+                          className="input"
+                          value={w.phase}
+                          onChange={(e) => updateWeek(wIdx, { phase: e.target.value })}
+                          placeholder="e.g. Accumulation"
+                        />
+                      </label>
+                      <label className="small">
+                        Week notes
+                        <input
+                          className="input"
+                          value={w.notes}
+                          onChange={(e) => updateWeek(wIdx, { notes: e.target.value })}
+                          placeholder="Volume/deload notes"
+                        />
+                      </label>
+                    </div>
+                    <div className="program-week-days">
+                      {w.days.map((d, dIdx) => (
+                        <div key={dIdx} className="program-week-day-row">
+                          <label className="small">
+                            Day
+                            <select
+                              className="input"
+                              value={d.day_of_week}
+                              onChange={(e) => updateDay(wIdx, dIdx, { day_of_week: Number(e.target.value) })}
+                            >
+                              {WEEKDAY_NAMES.map((dn, i) => (
+                                <option key={dn} value={i}>{dn}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="small program-day-template">
+                            Workout template
+                            <select
+                              className="input"
+                              value={d.template_id}
+                              onChange={(e) => updateDay(wIdx, dIdx, { template_id: e.target.value })}
+                            >
+                              <option value="">Rest / no template</option>
+                              {templates.map((t) => (
+                                <option key={t.id} value={t.id}>
+                                  {t.name}{t.is_builtin ? " (built-in)" : ""}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="small">
+                            Notes
+                            <input
+                              className="input"
+                              value={d.notes}
+                              onChange={(e) => updateDay(wIdx, dIdx, { notes: e.target.value })}
+                              placeholder="Optional cue"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            className="btn icon"
+                            onClick={() => removeDay(wIdx, dIdx)}
+                            aria-label="Remove day"
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      ))}
+                      <button type="button" className="btn small" onClick={() => addDay(wIdx)}>
+                        + Add day
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="survey-actions">
+                <button type="button" className="btn small" onClick={() => setWeeks((cur) => [...cur, emptyWeek()])}>
+                  + Add week
+                </button>
+                <button type="submit" className="btn primary" disabled={saving}>
+                  {saving ? "Saving…" : "Save program"}
+                </button>
+                <button type="button" className="btn" onClick={() => setEditingId(null)}>Cancel</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {preview && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setPreview(null)}>
+          <div
+            className="card modal program-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Preview ${preview.name}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <h3>{preview.name}</h3>
+              <button type="button" className="btn icon" onClick={() => setPreview(null)} aria-label="Close preview">✕</button>
+            </div>
+            <div className="exercise-detail-tags">
+              <span className="badge">{GOAL_LABELS[preview.goal] ?? preview.goal}</span>
+              {preview.level && <span className="badge">{capitalize(preview.level)}</span>}
+              <span className="badge">{preview.duration_weeks} week{preview.duration_weeks === 1 ? "" : "s"}</span>
+              {preview.tags && preview.tags.split(",").map((t) => t.trim()).filter(Boolean).map((t) => (
+                <span key={t} className="badge">{t}</span>
+              ))}
+            </div>
+            {preview.description && <p className="small exercise-multiline" style={{ margin: 0 }}>{preview.description}</p>}
+            {(() => {
+              const week = preview.weeks[previewSel.weekIdx] ?? preview.weeks[0];
+              const day = week?.days[previewSel.dayIdx ?? -1] ?? null;
+              const dayTemplate = day?.template_id != null
+                ? templates.find((t) => t.id === day.template_id) ?? null
+                : null;
+              return (
+                <>
+                  <div className="program-preview-week-tabs filter-pills">
+                    {preview.weeks.map((w, i) => (
+                      <button
+                        key={w.id}
+                        type="button"
+                        className={"pill" + (i === previewSel.weekIdx ? " active" : "")}
+                        onClick={() => {
+                          const j = w.days.findIndex((d) => d.template_id != null);
+                          setPreviewSel({ weekIdx: i, dayIdx: j >= 0 ? j : null });
+                        }}
+                      >
+                        Week {w.week_number}{w.title ? ` · ${w.title}` : ""}{w.phase ? ` (${w.phase})` : ""}
+                      </button>
+                    ))}
+                  </div>
+                  {week && (
+                    <>
+                      <div className="program-preview-day-tabs filter-pills">
+                        {week.days.length === 0 && <span className="muted small">No days scheduled this week.</span>}
+                        {week.days.map((d, j) => (
+                          <button
+                            key={d.id}
+                            type="button"
+                            className={"pill" + (j === previewSel.dayIdx ? " active" : "")}
+                            onClick={() => setPreviewSel({ weekIdx: previewSel.weekIdx, dayIdx: j })}
+                          >
+                            {WEEKDAY_NAMES[d.day_of_week] ?? `Day ${d.day_of_week + 1}`} · {templateName(d.template_id)}
+                          </button>
+                        ))}
+                      </div>
+                      {week.notes && <p className="muted small" style={{ margin: 0 }}>{week.notes}</p>}
+                      {day?.notes && <p className="muted small" style={{ margin: 0 }}>Day note: {day.notes}</p>}
+                      {dayTemplate ? (
+                        <WorkoutPreviewView template={dayTemplate} />
+                      ) : (
+                        <div className="card">
+                          <p className="muted small" style={{ margin: 0 }}>
+                            {week.days.length === 0 || previewSel.dayIdx === null
+                              ? "Select a scheduled day to preview the session."
+                              : "No workout template assigned — rest day."}
+                          </p>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </>
+              );
+            })()}
+            <div className="survey-actions">
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  const p = preview;
+                  setPreview(null);
+                  startEdit(p);
+                }}
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const p = preview;
+                  setPreview(null);
+                  setAssignTarget(p);
+                }}
+              >
+                Assign
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  const p = preview;
+                  setPreview(null);
+                  void duplicateProgram(p);
+                }}
+              >
+                Duplicate
+              </button>
+              <button
+                type="button"
+                className="btn danger-outline"
+                onClick={() => {
+                  const p = preview;
+                  setPreview(null);
+                  void archiveProgram(p);
+                }}
+              >
+                Archive
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {assignTarget && (
+        <ProgramAssignV2Modal
+          program={assignTarget}
+          workspaceId={workspaceId}
+          onClose={() => setAssignTarget(null)}
+          onAssigned={async (msg) => {
+            setAssignTarget(null);
+            setMessage(msg);
+            await load();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function ProgramAssignV2Modal({
+  program,
+  workspaceId,
+  onClose,
+  onAssigned,
+}: {
+  program: Program;
+  workspaceId: number;
+  onClose: () => void;
+  onAssigned: (message: string) => Promise<void>;
+}) {
+  const [clients, setClients] = useState<RosterClient[]>([]);
+  const [selected, setSelected] = useState<number[]>([]);
+  const [startDate, setStartDate] = useState(todayIso());
+  const [notes, setNotes] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+
+  useEffect(() => {
+    getWorkspaceClients(workspaceId)
+      .then((rows) => setClients((Array.isArray(rows) ? rows : []).filter((c) => c.status === "active")))
+      .catch(setError);
+  }, [workspaceId]);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  function toggleClient(id: number) {
+    setSelected((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+  }
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (selected.length === 0) {
+      setError(new Error("Select at least one client."));
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await assignProgram(program.id, {
+        client_ids: selected,
+        workspace_id: workspaceId > 0 ? workspaceId : undefined,
+        start_date: startDate,
+        ...(notes.trim() ? { notes: notes.trim() } : {}),
+      });
+      await onAssigned(
+        `Assigned "${program.name}": ${res.assignments_created} session${res.assignments_created === 1 ? "" : "s"} created` +
+          (res.assignments_skipped > 0 ? `, ${res.assignments_skipped} already existed.` : "."),
+      );
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation" onClick={onClose}>
+      <div
+        className="card modal exercise-modal program-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Assign ${program.name}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-head">
+          <h3>Assign program “{program.name}”</h3>
+          <button type="button" className="btn icon" onClick={onClose} aria-label="Close assign">✕</button>
+        </div>
+        <form className="assignment-form" onSubmit={(e) => void submit(e)}>
+          <div>
+            <h4 className="invite-subhead">Clients</h4>
+            <div className="program-client-picker">
+              {clients.map((c) => (
+                <label key={c.id} className="small checkbox-field">
+                  <input
+                    type="checkbox"
+                    className="checkbox"
+                    checked={selected.includes(c.id)}
+                    onChange={() => toggleClient(c.id)}
+                  />
+                  {c.name}
+                </label>
+              ))}
+              {clients.length === 0 && <p className="muted small">No active clients.</p>}
+            </div>
+          </div>
+          <div className="exercise-form-grid">
+            <label className="small">
+              Start date (Monday of week 1's week)
+              <input className="input" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+            </label>
+            <label className="small wide">
+              Notes (optional)
+              <input className="input" value={notes} onChange={(e) => setNotes(e.target.value)} />
+            </label>
+          </div>
+          <p className="muted small">
+            Creates client workout assignments for each scheduled day: week 1 uses the week containing the start date (Mon–Sun), then each following week.
+          </p>
+          {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+          <div className="survey-actions">
+            <button type="submit" className="btn primary" disabled={saving || selected.length === 0}>
+              {saving ? "Assigning…" : `Assign to ${selected.length || 0} client${selected.length === 1 ? "" : "s"}`}
+            </button>
+            <button type="button" className="btn" onClick={onClose}>Cancel</button>
+          </div>
+        </form>
+      </div>
+    </div>
   );
 }
 

@@ -1,13 +1,14 @@
 # GymNote Handoff
 
-**Last commit:** this commit on `main` — `feat: workspaces, scheduling/timezones, billing/tax/invoices, themes, exercise context, program builder`
+**Last commit:** `0625886` on `main` — `feat: workspaces, scheduling/timezones, billing/tax/invoices, themes, exercise context, program builder`
 
-**Working tree:** clean after this commit (all previously uncommitted work + latest exercises/programs/themes/UI polish committed together).
+**Working tree:** **uncommitted changes on top of `0625886`** (Programs v2 multi-week, session-style preview, card cleanup, demo program seed, exercise image/context/alias fixes). See §7 for exact resume state.
 
 **Verification (last run):**
-- `cargo test` → **110 passed, 0 failed**
+- `cargo test` → **111 passed, 0 failed**
 - `npm --prefix web run build` → passes (`tsc --noEmit` + vite build)
 - `gymnote-backend.service` active on `:3000` serving current binary + `web/dist` (200)
+- DB: 45 tables, 297 exercises, 297 with description/cues/equipment, 614 free-exercise-db demo image links, 8 custom templates, 3 multi-week programs, 20 workout assignments.
 
 **Design docs:** `.kiro/HIGH_LEVEL_DESIGN.md` + `.kiro/designs/<area>.md` (low-level designs). See `.kiro/README.md`.
 
@@ -63,7 +64,7 @@ Benchmarked against Trainerize/TrueCoach/TrainHeroic/Everfit/PT Distinction.
 Done recently: workspaces, scheduling/timezones/recurring series/spots, Billing/Tax/invoices/standard invoice docs/partial payments/unapplied credit auto-apply, notifications/web push, client profiles/goals/notes/metrics/photos, session timeout, exercise context/favorites/detail/search ranking/media/dedupe/alias mapping, program template builder v1 (metadata/prescription/exercise picker/clone/archive/preview/assign/client-context separate copy), themes/accessibility/responsive wide layout.
 
 Still missing / next:
-1. **Programs v2:** multi-week Program → Week → Day → Template structure, periodization/phases, calendar scheduling, auto-progression/%1RM, duplicate/move weeks; currently templates are flat single workouts.
+1. **Programs v2:** core multi-week Program → Week → Day → Template structure, phases, week duplicate/reorder, session-style preview, multi-client assignment date generation done; still pending auto-progression/%1RM suggestions, editing program syncing existing assignments, program calendar view.
 2. **Messaging:** no general coach↔client chat (only session/item comments); no notification deep links; notifications in-app+push only.
 3. **Onboarding/intake:** no intake forms/PAR-Q/waivers/consent.
 4. **Check-ins/nutrition:** body metrics/photos exist; no scheduled check-in forms with coach review, habit/task tracking, nutrition/macros/meal plans.
@@ -108,3 +109,40 @@ Priority suggestion: Programs v2 → messaging/chat → exercise media/licensing
 - **Exercises:** duplicate mapping/merge (aliases/import resolution/source names); context fields + favorites + media; detail/history; ranked context search; custom CRUD/ownership; equipment backfill/grouping; free-exercise-db text + demo images; RepDB import script; dedupe follow-up (Lunge Walk/EZ Bar Skull Crusher merged, Assault Bike mapping fixed); all 297 exercises have equipment/description/cues.
 - **Programs v1 / client context:** template metadata + prescription fields + exercise picker + duplicate/archive/preview/assign multi-client; generic library clean; Design/Customize for client with client goals/notes/sessions sidebar; saves separate template copy.
 - **Scripts/tests:** `scripts/import_free_exercise_db.py`, `scripts/import_repdb.py`; tests now **110 passing**.
+
+
+---
+
+## 7. Latest Uncommitted State (resume here)
+
+**Git:** `0625886` is last commit. Uncommitted: `src/db.rs`, `src/lib.rs`, `tests/api_integration.rs`, `web/src/App.tsx`, `web/src/api.ts`, `web/src/styles.css`, untracked `scripts/seed_program_demo.py`. Commit when ready (update HANDOFF last-commit line after).
+
+**Programs v2 (multi-week) — implemented:**
+- DB migration `migrate_programs_v2`: tables `programs`, `program_weeks`, `program_days`; added `workout_assignments.program_id` / `program_day_id`.
+- Backend routes: `GET/POST /api/programs`, `GET/PATCH/DELETE /api/programs/{id}`, `POST /api/programs/{id}/assign`.
+  - Program fields: name/description/goal/level/duration_weeks/tags/workspace_id; weeks title/phase/notes; days weekday 0–6 (Mon=0), optional template_id, notes.
+  - Assign: `client_ids`, `workspace_id`, `start_date`, `notes`; computes Monday of start week, generates `workout_assignments` for each scheduled day across weeks, skips duplicates, stores `program_id`/`program_day_id`, notes `"<Program> · Week N · <day note>"`; returns created/skipped.
+- Programs page now has tabs **Multi-week programs** (default) and **Workout templates**:
+  - Program cards: click/Enter opens preview; no inline buttons/menu. Preview modal: week pills + day pills + **session-style WorkoutPreviewView**; footer actions Edit/Assign/Duplicate/Archive.
+  - Program editor: metadata; weeks add/remove/reorder/duplicate; per-week title/phase/notes; days weekday + template picker + notes; Add day/week; Save.
+  - Assign modal: multi-client checkboxes, start date (Monday week), notes.
+  - Template cards clean click-to-preview too; template preview is session-style (header, block cards, sets table with set #, target weight/RPE, target reps, rest, Done checkbox; conditioning summary); footer Edit/Assign/Duplicate/Customize for client/Archive.
+- Tests: `multi_week_program_crud_validation_and_assignment_scheduling` (111 total passing).
+
+**Exercise data latest state:**
+- 297 exercises (merged `Barbell Row → Bent Over Row`, `Lunge Walk → Walking Lunge`, `EZ Bar Skull Crusher → Skull Crusher`; earlier merges from Table 1).
+- All 297 have equipment/description/cues (fuzzy/fallback mapping fills approximate instructions for unmatched variants; context auto-reset then refilled with `--fill-fuzzy-context`); 111 aliases; 614 free-exercise-db demo image links (hotlinked GitHub raw, `demo_only=1`, license disclaimer in popup); RepDB local WebP images remain in `uploads/exercises/flat/` but RepDB media rows were removed when switching back to free-exercise-db photos.
+- Search: context-aware tokens + relevance ranking (name > alias > keywords > context). All-images pass fuzzy mappings do NOT add aliases/context except confident/curated; `scripts/import_free_exercise_db.py` supports `--fill-fuzzy-context` / `--reset-fuzzy-context`; `scripts/import_repdb.py` exists.
+- Equipment backfill rules in migration; blank group gone to 0.
+- Duplicate detection via cues found `Lunge Walk`/`Walking Lunge`, `EZ Bar Skull Crusher`/`Skull Crusher`, `Assault Bike`/`Bicycle Sit-Ups` (fixed mapping); chin-up variants share base cues but kept separate.
+
+**Demo data seeded (`scripts/seed_program_demo.py`, idempotent, already run):**
+- 8 templates in workspace 2 (Test Trainer's Coaching, trainer id 1): Strength Foundations, Upper / Lower Power, Lower Body Strength, Push Hypertrophy, Pull Hypertrophy, Leg Hypertrophy, Conditioning & Core, Mobility & Recovery — with descriptions/levels/durations/tags/targets/rest/RPE/notes/supersets.
+- 3 programs: **4-Week Strength Foundation** (4 weeks × 3 days; assigned to Test Client starting 2026-12-28 → 12 assignments), **4-Week Push Pull Legs Hypertrophy** (4 weeks × 4 days), **2-Week Beginner Kickstart** (2 weeks × 3 days).
+- DB now: 8 custom templates, 3 programs, 20 workout assignments.
+
+**Pending next steps:**
+1. Commit the uncommitted v2/fixes + `scripts/seed_program_demo.py` (and update handoff last commit).
+2. Programs extras: auto-progression/%1RM suggestions; sync existing assignments when program edited; program calendar view; client-side view of program context (generated assignments already appear in client Today/assignments).
+3. Exercise media licensing decision (free-exercise-db images demo-only/unclear; RepDB free tier attribution/local WebP was tried but disliked visually; Kinetic MIT text/YouTube links option).
+4. Broader roadmap from §3: messaging/chat, check-ins/nutrition, payments/offboarding, calendar sync, analytics, DB pooling/WAL/Postgres path.

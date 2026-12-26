@@ -611,6 +611,101 @@ export function deleteTemplate(templateId: number): Promise<void> {
 }
 
 /** POST /api/sessions/{id}/save-template -> 201 + template built from the session's blocks. */
+// ---------- Multi-week programs ----------
+
+export interface ProgramDay {
+  id: number;
+  day_of_week: number;
+  template_id: number | null;
+  notes: string;
+  sort_order: number;
+}
+
+export interface ProgramWeek {
+  id: number;
+  week_number: number;
+  title: string;
+  phase: string;
+  notes: string;
+  days: ProgramDay[];
+}
+
+export interface Program {
+  id: number;
+  workspace_id: number | null;
+  trainer_id: number;
+  name: string;
+  description: string;
+  goal: Goal;
+  level: string;
+  duration_weeks: number;
+  tags: string;
+  created_at: string;
+  assigned_count: number;
+  weeks: ProgramWeek[];
+}
+
+export interface ProgramDayInput {
+  day_of_week: number;
+  template_id?: number | null;
+  notes?: string;
+}
+
+export interface ProgramWeekInput {
+  title?: string;
+  phase?: string;
+  notes?: string;
+  days?: ProgramDayInput[];
+}
+
+export interface CreateProgramRequest {
+  name: string;
+  workspace_id?: number;
+  description?: string;
+  goal?: Goal;
+  level?: string;
+  duration_weeks?: number;
+  tags?: string;
+  weeks?: ProgramWeekInput[];
+}
+
+export interface UpdateProgramRequest {
+  name?: string;
+  description?: string;
+  goal?: Goal;
+  level?: string;
+  duration_weeks?: number;
+  tags?: string;
+  weeks?: ProgramWeekInput[];
+}
+
+export function listPrograms(workspaceId?: number): Promise<Program[]> {
+  return request<Program[]>("GET", "/api/programs" + query({ workspace_id: workspaceId }));
+}
+
+export function createProgram(body: CreateProgramRequest): Promise<Program> {
+  return request<Program>("POST", "/api/programs", body);
+}
+
+export function updateProgram(programId: number, body: UpdateProgramRequest): Promise<Program> {
+  return request<Program>("PATCH", `/api/programs/${programId}`, body);
+}
+
+export function deleteProgram(programId: number): Promise<void> {
+  return request<void>("DELETE", `/api/programs/${programId}`);
+}
+
+export function assignProgram(
+  programId: number,
+  body: { client_ids: number[]; workspace_id?: number; start_date: string; notes?: string },
+): Promise<{ assignments_created: number; assignments_skipped: number }> {
+  return request<{ assignments_created: number; assignments_skipped: number }>(
+    "POST",
+    `/api/programs/${programId}/assign`,
+    body,
+  );
+}
+
 export function saveSessionAsTemplate(
   sessionId: number,
   body: { name?: string; goal?: Goal } = {},

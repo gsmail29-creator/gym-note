@@ -246,6 +246,7 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
     migrate_template_schedule(&conn)?;
     migrate_coaching(&conn)?;
     migrate_program_builder(&conn)?;
+    migrate_programs_v2(&conn)?;
     migrate_session_review_extras(&conn)?;
     migrate_notifications(&conn)?;
     migrate_scheduling_v2(&mut conn)?;
@@ -1670,6 +1671,56 @@ fn migrate_program_builder(conn: &Connection) -> rusqlite::Result<()> {
                 "ALTER TABLE template_blocks ADD COLUMN {col} {decl};"
             ))?;
         }
+    }
+    Ok(())
+}
+
+
+/// Multi-week programs: Program -> Week -> Day -> Template.
+fn migrate_programs_v2(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS programs (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace_id   INTEGER REFERENCES workspaces(id) ON DELETE CASCADE,
+            trainer_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name           TEXT NOT NULL,
+            description    TEXT NOT NULL DEFAULT '',
+            goal           TEXT NOT NULL DEFAULT 'custom',
+            level          TEXT NOT NULL DEFAULT '',
+            duration_weeks INTEGER NOT NULL DEFAULT 1 CHECK(duration_weeks >= 1 AND duration_weeks <= 104),
+            tags           TEXT NOT NULL DEFAULT '',
+            created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+            archived_at    TEXT
+        );
+        CREATE TABLE IF NOT EXISTS program_weeks (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            program_id  INTEGER NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
+            week_number INTEGER NOT NULL,
+            title       TEXT NOT NULL DEFAULT '',
+            phase       TEXT NOT NULL DEFAULT '',
+            notes       TEXT NOT NULL DEFAULT '',
+            UNIQUE(program_id, week_number)
+        );
+        CREATE TABLE IF NOT EXISTS program_days (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            week_id     INTEGER NOT NULL REFERENCES program_weeks(id) ON DELETE CASCADE,
+            day_of_week INTEGER NOT NULL CHECK(day_of_week >= 0 AND day_of_week <= 6),
+            template_id INTEGER REFERENCES workout_templates(id) ON DELETE SET NULL,
+            notes       TEXT NOT NULL DEFAULT '',
+            sort_order  INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_program_weeks_program ON program_weeks(program_id, week_number);
+        CREATE INDEX IF NOT EXISTS idx_program_days_week ON program_days(week_id, sort_order);
+        CREATE INDEX IF NOT EXISTS idx_programs_trainer ON programs(trainer_id, archived_at);
+        CREATE INDEX IF NOT EXISTS idx_programs_workspace ON programs(workspace_id, archived_at);
+        ",
+    )?;
+    if !has_column(conn, "workout_assignments", "program_id")? {
+        conn.execute_batch("ALTER TABLE workout_assignments ADD COLUMN program_id INTEGER;")?;
+    }
+    if !has_column(conn, "workout_assignments", "program_day_id")? {
+        conn.execute_batch("ALTER TABLE workout_assignments ADD COLUMN program_day_id INTEGER;")?;
     }
     Ok(())
 }

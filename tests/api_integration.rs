@@ -4378,6 +4378,182 @@ async fn template_builder_metadata_targets_update_and_validation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_week_program_crud_validation_and_assignment_scheduling() {
+    let s = TestServer::start().await;
+    let coach = create_user(&s, "Program Coach", "pcoach@example.com", "trainer").await;
+    let client = create_user(&s, "Program Client", "pclient@example.com", "client").await;
+    let ws = s
+        .post_as(coach, "/api/workspaces", json!({ "name": "Program Studio", "kind": "coaching" }))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let member_id = s
+        .post_as(coach, &format!("/api/workspaces/{ws}/clients"), json!({ "email": "pclient@example.com" }))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    s.post_as(client, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await
+        .assert_status(200);
+
+    let t1 = s
+        .post_as(
+            coach,
+            "/api/templates",
+            json!({ "name": "Day A", "workspace_id": ws, "blocks": [{ "exercise_name": "Bench Press", "default_sets": 4 }] }),
+        )
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let t2 = s
+        .post_as(
+            coach,
+            "/api/templates",
+            json!({ "name": "Day B", "workspace_id": ws, "blocks": [{ "exercise_name": "Back Squat", "default_sets": 5 }] }),
+        )
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+
+    // Validation: bad weekday / unknown template.
+    s.post_as(
+        coach,
+        "/api/programs",
+        json!({ "name": "Bad", "workspace_id": ws, "weeks": [{ "days": [{ "day_of_week": 9, "template_id": t1 }] }] }),
+    )
+    .await
+    .assert_status(400);
+    s.post_as(
+        coach,
+        "/api/programs",
+        json!({ "name": "Bad", "workspace_id": ws, "weeks": [{ "days": [{ "day_of_week": 0, "template_id": 999999 }] }] }),
+    )
+    .await
+    .assert_status(400);
+
+    // Create a two-week program.
+    let created = s
+        .post_as(
+            coach,
+            "/api/programs",
+            json!({
+                "name": "Strength 2-Week",
+                "workspace_id": ws,
+                "description": "Two week block",
+                "goal": "full_body",
+                "level": "intermediate",
+                "tags": "strength, 2 weeks",
+                "weeks": [
+                    {
+                        "title": "Foundation",
+                        "phase": "Accumulation",
+                        "notes": "Moderate volume",
+                        "days": [
+                            { "day_of_week": 0, "template_id": t1, "notes": "Push" },
+                            { "day_of_week": 2, "template_id": t2 }
+                        ]
+                    },
+                    {
+                        "title": "Intensification",
+                        "days": [{ "day_of_week": 0, "template_id": t1 }]
+                    }
+                ]
+            }),
+        )
+        .await;
+    created.assert_status(201);
+    let prog = created.json();
+    let program_id = prog["id"].as_i64().unwrap();
+    assert_eq!(prog["duration_weeks"], 2);
+    assert_eq!(prog["weeks"].as_array().unwrap().len(), 2);
+    assert_eq!(prog["weeks"][0]["title"], "Foundation");
+    assert_eq!(prog["weeks"][0]["phase"], "Accumulation");
+    assert_eq!(prog["weeks"][0]["days"].as_array().unwrap().len(), 2);
+    assert_eq!(prog["weeks"][0]["days"][0]["template_id"], t1);
+    assert_eq!(prog["weeks"][0]["days"][1]["day_of_week"], 2);
+    assert_eq!(prog["assigned_count"], 0);
+
+    // Assign starting Monday 2027-01-04 -> assignments on Jan 4, Jan 6, Jan 11.
+    let assigned = s
+        .post_as(
+            coach,
+            &format!("/api/programs/{program_id}/assign"),
+            json!({ "client_ids": [client], "workspace_id": ws, "start_date": "2027-01-04", "notes": "Block 1" }),
+        )
+        .await;
+    assigned.assert_status(200);
+    assert_eq!(assigned.json()["assignments_created"], 3);
+    assert_eq!(assigned.json()["assignments_skipped"], 0);
+
+    let assignments = s
+        .get_as(client, &format!("/api/assignments?workspace_id={ws}"))
+        .await
+        .json();
+    let rows = assignments.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let dates: Vec<&str> = rows.iter().map(|a| a["scheduled_date"].as_str().unwrap()).collect();
+    assert!(dates.contains(&"2027-01-04"));
+    assert!(dates.contains(&"2027-01-06"));
+    assert!(dates.contains(&"2027-01-11"));
+    assert!(rows.iter().all(|a| a["notes"].as_str().unwrap().contains("Strength 2-Week")));
+    assert!(rows.iter().any(|a| a["template_id"] == t1));
+    assert!(rows.iter().any(|a| a["template_id"] == t2));
+
+    // Re-assigning same start skips existing assignments.
+    let again = s
+        .post_as(
+            coach,
+            &format!("/api/programs/{program_id}/assign"),
+            json!({ "client_ids": [client], "workspace_id": ws, "start_date": "2027-01-04" }),
+        )
+        .await;
+    again.assert_status(200);
+    assert_eq!(again.json()["assignments_created"], 0);
+    assert_eq!(again.json()["assignments_skipped"], 3);
+
+    // List + detail show assigned count; update metadata/weeks.
+    let list = s.get_as(coach, &format!("/api/programs?workspace_id={ws}")).await.json();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["assigned_count"], 1);
+    let updated = s
+        .patch_as(
+            coach,
+            &format!("/api/programs/{program_id}"),
+            json!({
+                "name": "Strength 3-Week",
+                "weeks": [
+                    { "title": "W1", "days": [{ "day_of_week": 0, "template_id": t2 }] },
+                    { "title": "W2", "days": [] },
+                    { "title": "W3", "days": [] }
+                ]
+            }),
+        )
+        .await;
+    updated.assert_status(200);
+    let up = updated.json();
+    assert_eq!(up["name"], "Strength 3-Week");
+    assert_eq!(up["duration_weeks"], 3);
+    assert_eq!(up["weeks"].as_array().unwrap().len(), 3);
+    assert_eq!(up["weeks"][0]["days"][0]["template_id"], t2);
+
+    // Archive removes from list but leaves existing assignments.
+    s.delete_as(coach, &format!("/api/programs/{program_id}"))
+        .await
+        .assert_status(204);
+    let list = s.get_as(coach, &format!("/api/programs?workspace_id={ws}")).await.json();
+    assert_eq!(list.as_array().unwrap().len(), 0);
+    let assignments_after = s
+        .get_as(client, &format!("/api/assignments?workspace_id={ws}"))
+        .await
+        .json();
+    assert_eq!(assignments_after.as_array().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_with_readiness_goal_and_template() {
     let s = TestServer::start().await;
     let templates = s.get("/api/templates").await.json();
