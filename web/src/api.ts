@@ -51,6 +51,7 @@ export interface SessionSummary {
   post_feeling: number | null; // 1..=5
   duration_seconds: number | null;
   finished_at: string | null;
+  reviewed_at: string | null;
 }
 
 export type SetType = "working" | "warmup" | "drop" | "failure";
@@ -68,10 +69,16 @@ export interface WorkoutSet {
 }
 
 /** Mirrors Rust: ExercisePrBest. */
+export interface RepMaxBest {
+  reps: number;
+  weight: number;
+}
+
 export interface ExercisePrBest {
   best_weight: number | null;
   best_e1rm: number | null;
   best_volume: number | null;
+  rep_maxes?: RepMaxBest[];
 }
 
 /** Mirrors Rust: LastTimeBlock (the most recent earlier time this exercise was done). */
@@ -149,30 +156,53 @@ export interface TemplateBlock {
   block_type: string;
   default_sets: number;
   sort_order: number;
+  target_reps: string;
+  rest_sec: number | null;
+  target_weight: string;
+  notes: string;
+  superset_group: number | null;
 }
 
 /** Mirrors Rust: TemplateResponse. */
 export interface WorkoutTemplate {
   id: number;
   user_id: number | null;
+  workspace_id?: number | null;
   name: string;
   goal: Goal;
   is_builtin: boolean;
   created_at: string;
+  description: string;
+  duration_min: number | null;
+  level: string;
+  tags: string;
+  assigned_count: number;
   blocks: TemplateBlock[];
+}
+
+export interface TemplateBlockInput {
+  exercise_id?: number;
+  exercise_name?: string;
+  muscle_group?: string;
+  block_type?: BlockType;
+  default_sets?: number;
+  target_reps?: string;
+  rest_sec?: number;
+  target_weight?: string;
+  notes?: string;
+  superset_group?: number;
 }
 
 export interface CreateTemplateRequest {
   name: string;
   goal?: Goal;
   user_id?: number;
-  blocks?: {
-    exercise_id?: number;
-    exercise_name?: string;
-    muscle_group?: string;
-    block_type?: BlockType;
-    default_sets?: number;
-  }[];
+  workspace_id?: number;
+  description?: string;
+  duration_min?: number;
+  level?: string;
+  tags?: string;
+  blocks?: TemplateBlockInput[];
 }
 
 export type BlockType = "strength" | "conditioning";
@@ -230,6 +260,45 @@ export interface Exercise {
   equipment: string | null;
   is_custom: boolean;
   created_at: string;
+  description: string;
+  cues: string;
+  keywords: string;
+  secondary_muscles: string;
+  created_by: number | null;
+  is_favorite: boolean;
+}
+
+export interface ExerciseRecentSession {
+  session_id: number;
+  session_date: string;
+  title: string;
+}
+
+export interface ExerciseHistory {
+  total_sessions: number;
+  last_performed: string | null;
+  best_weight: number | null;
+  best_weight_unit: string;
+  best_weight_reps: number | null;
+  best_weight_date: string | null;
+  recent_sessions: ExerciseRecentSession[];
+}
+
+export interface ExerciseMedia {
+  id: number;
+  kind: string;
+  url: string;
+  thumbnail_url: string | null;
+  source: string;
+  license: string;
+  attribution: string;
+  demo_only: boolean;
+  sort_order: number;
+}
+
+export interface ExerciseDetail extends Exercise {
+  history: ExerciseHistory;
+  media: ExerciseMedia[];
 }
 
 /** Mirrors Rust: CreateExerciseRequest. */
@@ -237,6 +306,20 @@ export interface CreateExerciseRequest {
   name: string;
   muscle_group: MuscleGroup;
   equipment?: string;
+  description?: string;
+  cues?: string;
+  keywords?: string;
+  secondary_muscles?: string;
+}
+
+export interface UpdateExerciseRequest {
+  name?: string;
+  muscle_group?: MuscleGroup;
+  equipment?: string;
+  description?: string;
+  cues?: string;
+  keywords?: string;
+  secondary_muscles?: string;
 }
 
 /** Mirrors Rust: RecoveryCheckResponse. */
@@ -304,7 +387,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       throw new ApiError("Please sign in again.", 401);
     }
     if (response.status === 409) {
-      throw new ApiError("That already exists (duplicate).", 409);
+      throw new ApiError("That conflicts with an existing item (duplicate, overlapping time, or full).", 409);
     }
     throw new ApiError("Request failed (" + response.status + " " + response.statusText + ").", response.status);
   }
@@ -452,13 +535,35 @@ export async function transcribeAudio(blob: Blob): Promise<{ text: string }> {
 // ---------- Exercise library & recovery ----------
 
 /** GET /api/exercises -> ordered by muscle_group, name. */
-export function listExercises(filters: { muscle_group?: string; q?: string } = {}): Promise<Exercise[]> {
-  return request<Exercise[]>("GET", "/api/exercises" + query(filters));
+export function listExercises(
+  filters: { muscle_group?: string; q?: string; equipment?: string; favorites?: boolean } = {},
+): Promise<Exercise[]> {
+  return request<Exercise[]>("GET", "/api/exercises" + query(filters as Record<string, string | number | boolean | undefined>));
 }
 
 /** POST /api/exercises -> 201 + custom exercise (409 if the name already exists). */
 export function createExercise(body: CreateExerciseRequest): Promise<Exercise> {
   return request<Exercise>("POST", "/api/exercises", body);
+}
+
+/** GET /api/exercises/{id} -> exercise context + usage history. */
+export function getExercise(exerciseId: number): Promise<ExerciseDetail> {
+  return request<ExerciseDetail>("GET", `/api/exercises/${exerciseId}`);
+}
+
+/** PATCH /api/exercises/{id} -> update an owned custom exercise. */
+export function updateExercise(exerciseId: number, body: UpdateExerciseRequest): Promise<Exercise> {
+  return request<Exercise>("PATCH", `/api/exercises/${exerciseId}`, body);
+}
+
+/** DELETE /api/exercises/{id} -> delete an owned custom exercise. */
+export function deleteExercise(exerciseId: number): Promise<void> {
+  return request<void>("DELETE", `/api/exercises/${exerciseId}`, {});
+}
+
+/** POST /api/exercises/{id}/favorite -> toggle favorite for current user. */
+export function toggleExerciseFavorite(exerciseId: number): Promise<{ favorite: boolean }> {
+  return request<{ favorite: boolean }>("POST", `/api/exercises/${exerciseId}/favorite`, {});
 }
 
 /** GET /api/recovery-check -> recent same-exercise / same-muscle dates + warning. */
@@ -474,7 +579,9 @@ export function recoveryCheck(params: {
 // ---------- Workout templates ----------
 
 /** GET /api/templates -> built-in templates first, then saved ones. */
-export function listTemplates(filters: { goal?: Goal; user_id?: number } = {}): Promise<WorkoutTemplate[]> {
+export function listTemplates(
+  filters: { goal?: Goal; user_id?: number; workspace_id?: number } = {},
+): Promise<WorkoutTemplate[]> {
   return request<WorkoutTemplate[]>("GET", "/api/templates" + query(filters));
 }
 
@@ -486,6 +593,10 @@ export function createTemplate(body: CreateTemplateRequest): Promise<WorkoutTemp
 export interface UpdateTemplateRequest {
   name?: string;
   goal?: Goal;
+  description?: string;
+  duration_min?: number;
+  level?: string;
+  tags?: string;
   blocks?: CreateTemplateRequest["blocks"];
 }
 
@@ -532,18 +643,49 @@ export function setTemplateScheduleDay(
 
 // ---------- Auth ----------
 
+/** Mirrors Rust: WorkspaceSummary. One user can belong to several workspaces. */
+export interface WorkspaceSummary {
+  id: number;
+  member_id: number;
+  name: string;
+  kind: "personal" | "coaching" | "gym";
+  owner_id: number;
+  role: "owner" | "coach" | "client";
+  status: "pending" | "active" | "ended" | "declined";
+  calendar_shared: boolean;
+  invited_by_name: string | null;
+  review_scope: ReviewScope;
+  created_at: string;
+}
+
+export type ReviewScope = "all" | "coach_only" | "self_only";
+
 /** Mirrors Rust: UserSummary. Never includes the password hash. */
 export interface User {
   id: number;
   name: string;
   email: string;
   phone: string | null;
-  role: string; // "client" | "trainer"
+  role: string; // legacy signup preference; authorization uses workspaces
   is_admin: boolean;
   default_weight_unit: WeightUnit;
   default_rest_sec: number;
   warn_minutes: number;
+  timezone: string;
+  currency: string;
+  theme: ThemeName;
+  workspaces: WorkspaceSummary[];
 }
+
+export type ThemeName =
+  | "slate"
+  | "warm"
+  | "nord"
+  | "dark"
+  | "rose"
+  | "everforest"
+  | "catppuccin"
+  | "tokyo";
 
 export interface RegisterRequest {
   name: string;
@@ -562,7 +704,9 @@ export interface UpdateMeRequest {
   default_weight_unit?: WeightUnit;
   default_rest_sec?: number;
   warn_minutes?: number;
-  role?: "client" | "trainer";
+  timezone?: string;
+  currency?: string;
+  theme?: ThemeName;
 }
 
 /** GET /api/auth/me -> the logged-in user (throws ApiError 401 when not signed in). */
@@ -745,6 +889,1020 @@ export interface RosterClient {
   total_sessions: number;
   unreviewed_sessions: number;
   sessions_this_week: number;
+  workspace_id?: number | null;
+  workspace_name?: string | null;
+  goals?: string | null;
+  tags?: string | null;
+  invited_by_name?: string | null;
+  invited_by?: number | null;
+}
+
+export interface WorkspaceMember {
+  id: number;
+  workspace_id: number;
+  user_id: number;
+  name: string;
+  email: string;
+  phone: string | null;
+  role: "owner" | "coach" | "client";
+  status: "pending" | "active" | "ended" | "declined";
+  calendar_shared: boolean;
+  created_at: string;
+}
+
+export function listWorkspaces(): Promise<WorkspaceSummary[]> {
+  return request<WorkspaceSummary[]>("GET", "/api/workspaces");
+}
+
+export function createWorkspace(body: { name: string; kind?: "coaching" | "gym" }): Promise<WorkspaceSummary> {
+  return request<WorkspaceSummary>("POST", "/api/workspaces", body);
+}
+
+export function updateWorkspace(
+  workspaceId: number,
+  body: { review_scope: ReviewScope },
+): Promise<WorkspaceSummary> {
+  return request<WorkspaceSummary>("PATCH", "/api/workspaces/" + workspaceId, body);
+}
+
+export function listWorkspaceMembers(workspaceId: number): Promise<WorkspaceMember[]> {
+  return request<WorkspaceMember[]>("GET", "/api/workspaces/" + workspaceId + "/members");
+}
+
+export interface DashboardSessionRow {
+  session_id: number;
+  client_id: number;
+  client_name: string;
+  title: string;
+  session_date: string;
+  created_at: string;
+  finished_at: string | null;
+  reviewed_at: string | null;
+}
+
+export interface DashboardBooking {
+  booking_id: number;
+  slot_id: number;
+  starts_at: string;
+  ends_at: string;
+  client_id: number;
+  client_name: string;
+  status: string;
+  reschedule_from_starts_at: string | null;
+  cancel_reason: string | null;
+  late_cancel: boolean;
+  recurring_booking_id: number | null;
+  cancel_scope: string;
+  reschedule_scope: string;
+}
+
+export interface DashboardGoalRow {
+  client_id: number;
+  client_name: string;
+  goal: ClientGoal;
+}
+
+export interface DashboardInactiveClient {
+  client_id: number;
+  client_name: string;
+  last_session_date: string | null;
+  days_inactive: number | null;
+}
+
+export interface DashboardRenewal {
+  subscription_id: number;
+  client_name: string;
+  plan_name: string;
+  final_price_cents: number;
+  billing_interval: string;
+  ends_at: string;
+}
+
+export interface WorkspaceDashboard {
+  workspace_id: number;
+  workspace_name: string;
+  clients_active: number;
+  clients_pending: number;
+  unreviewed_count: number;
+  sessions_left_this_week: number;
+  pending_approvals: number;
+  active_goals: number;
+  overdue_goals: number;
+  at_risk_goals: number;
+  missed_assignments: number;
+  inactive_clients_count: number;
+  today_bookings: DashboardBooking[];
+  upcoming_bookings: DashboardBooking[];
+  goals_spotlight: DashboardGoalRow[];
+  recent_activity: DashboardSessionRow[];
+  inactive_clients: DashboardInactiveClient[];
+  scheduling_requests: DashboardBooking[];
+  scheduling_notifications: AppNotification[];
+  business: {
+    active_subscriptions: number;
+    paused_subscriptions: number;
+    canceled_subscriptions: number;
+    active_plans: number;
+    subscribed_clients: number;
+    unsubscribed_active_clients: number;
+    mrr_cents: number;
+    arr_cents: number;
+    avg_revenue_per_subscription_cents: number;
+    paused_value_cents: number;
+    upcoming_renewals_count: number;
+    upcoming_renewals_value_cents: number;
+    upcoming_renewals: DashboardRenewal[];
+    plan_mix: {
+      plan_id: number;
+      plan_name: string;
+      active_clients: number;
+      monthly_revenue_cents: number;
+    }[];
+    quota_used_sessions: number;
+    quota_included_sessions: number;
+    quota_utilization_percent: number;
+    clients_over_quota: number;
+    clients_under_quota: number;
+  };
+}
+
+export interface WorkspaceReviews {
+  workspace_id: number;
+  pending_count: number;
+  reviewed_count: number;
+  pending: DashboardSessionRow[];
+  recently_reviewed: DashboardSessionRow[];
+}
+
+export function getWorkspaceDashboard(workspaceId: number): Promise<WorkspaceDashboard> {
+  return request<WorkspaceDashboard>("GET", "/api/workspaces/" + workspaceId + "/dashboard");
+}
+
+export function getWorkspaceReviews(workspaceId: number): Promise<WorkspaceReviews> {
+  return request<WorkspaceReviews>("GET", "/api/workspaces/" + workspaceId + "/reviews");
+}
+
+export function getWorkspaceClients(workspaceId: number): Promise<RosterClient[]> {
+  return request<RosterClient[]>("GET", "/api/workspaces/" + workspaceId + "/clients");
+}
+
+export interface ClientProfile {
+  user_id: number;
+  name: string;
+  email: string;
+  phone: string | null;
+  status: string;
+  joined_at: string;
+  calendar_shared: boolean;
+  date_of_birth: string | null;
+  address: string | null;
+  emergency_contact_name: string | null;
+  emergency_contact_phone: string | null;
+  goals: string | null;
+  tags: string | null;
+}
+
+export function getClientProfile(workspaceId: number, clientId: number): Promise<ClientProfile> {
+  return request<ClientProfile>(
+    "GET",
+    `/api/workspaces/${workspaceId}/clients/${clientId}/profile`,
+  );
+}
+
+export function updateClientProfile(
+  workspaceId: number,
+  clientId: number,
+  body: Partial<{
+    phone: string;
+    date_of_birth: string;
+    address: string;
+    emergency_contact_name: string;
+    emergency_contact_phone: string;
+    goals: string;
+    tags: string;
+  }>,
+): Promise<ClientProfile> {
+  return request<ClientProfile>(
+    "PUT",
+    `/api/workspaces/${workspaceId}/clients/${clientId}/profile`,
+    body,
+  );
+}
+
+export function getMyProfile(): Promise<ClientProfile> {
+  return request<ClientProfile>("GET", "/api/me/profile");
+}
+
+export function updateMyProfile(
+  body: Partial<{
+    date_of_birth: string;
+    address: string;
+    emergency_contact_name: string;
+    emergency_contact_phone: string;
+    tags: string;
+  }>,
+): Promise<ClientProfile> {
+  return request<ClientProfile>("PUT", "/api/me/profile", body);
+}
+
+export interface ClientNote {
+  id: number;
+  body: string;
+  author_id: number;
+  author_name: string;
+  created_at: string;
+}
+
+export function listClientNotes(workspaceId: number, clientId: number): Promise<ClientNote[]> {
+  return request<ClientNote[]>("GET", `/api/workspaces/${workspaceId}/clients/${clientId}/notes`);
+}
+
+export function createClientNote(
+  workspaceId: number,
+  clientId: number,
+  body: string,
+): Promise<ClientNote> {
+  return request<ClientNote>(
+    "POST",
+    `/api/workspaces/${workspaceId}/clients/${clientId}/notes`,
+    { body },
+  );
+}
+
+export function deleteClientNote(workspaceId: number, clientId: number, noteId: number): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/api/workspaces/${workspaceId}/clients/${clientId}/notes/${noteId}`,
+  );
+}
+
+export interface BodyMetric {
+  id: number;
+  recorded_on: string;
+  weight: number | null;
+  weight_unit: WeightUnit;
+  body_fat: number | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export function listBodyMetrics(workspaceId: number, clientId: number): Promise<BodyMetric[]> {
+  return request<BodyMetric[]>("GET", `/api/workspaces/${workspaceId}/clients/${clientId}/metrics`);
+}
+
+export function createBodyMetric(
+  workspaceId: number,
+  clientId: number,
+  body: {
+    recorded_on?: string;
+    weight?: number;
+    weight_unit?: WeightUnit;
+    body_fat?: number;
+    notes?: string;
+  },
+): Promise<BodyMetric> {
+  return request<BodyMetric>(
+    "POST",
+    `/api/workspaces/${workspaceId}/clients/${clientId}/metrics`,
+    body,
+  );
+}
+
+export function deleteBodyMetric(workspaceId: number, clientId: number, metricId: number): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/api/workspaces/${workspaceId}/clients/${clientId}/metrics/${metricId}`,
+  );
+}
+
+export interface ProgressPhoto {
+  id: number;
+  taken_on: string;
+  notes: string | null;
+  content_type: string;
+  created_at: string;
+}
+
+export function listProgressPhotos(workspaceId: number, clientId: number): Promise<ProgressPhoto[]> {
+  return request<ProgressPhoto[]>("GET", `/api/workspaces/${workspaceId}/clients/${clientId}/photos`);
+}
+
+export function progressPhotoUrl(workspaceId: number, clientId: number, photoId: number): string {
+  return `/api/workspaces/${workspaceId}/clients/${clientId}/photos/${photoId}`;
+}
+
+export async function uploadProgressPhoto(
+  workspaceId: number,
+  clientId: number,
+  file: Blob,
+  opts: { taken_on?: string; notes?: string } = {},
+): Promise<ProgressPhoto> {
+  const q = new URLSearchParams();
+  if (opts.taken_on) q.set("taken_on", opts.taken_on);
+  if (opts.notes) q.set("notes", opts.notes);
+  const suffix = q.toString() ? "?" + q.toString() : "";
+  const res = await fetch(`/api/workspaces/${workspaceId}/clients/${clientId}/photos${suffix}`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": file.type || "image/jpeg" },
+    body: file,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new ApiError(text || "Photo upload failed", res.status);
+  }
+  return (await res.json()) as ProgressPhoto;
+}
+
+export function deleteProgressPhoto(workspaceId: number, clientId: number, photoId: number): Promise<void> {
+  return request<void>(
+    "DELETE",
+    `/api/workspaces/${workspaceId}/clients/${clientId}/photos/${photoId}`,
+  );
+}
+
+export function listMyMetrics(): Promise<BodyMetric[]> {
+  return request<BodyMetric[]>("GET", "/api/me/metrics");
+}
+
+export function createMyMetric(body: {
+  recorded_on?: string;
+  weight?: number;
+  weight_unit?: WeightUnit;
+  body_fat?: number;
+  notes?: string;
+}): Promise<BodyMetric> {
+  return request<BodyMetric>("POST", "/api/me/metrics", body);
+}
+
+export function deleteMyMetric(metricId: number): Promise<void> {
+  return request<void>("DELETE", "/api/me/metrics/" + metricId);
+}
+
+export function listMyPhotos(): Promise<ProgressPhoto[]> {
+  return request<ProgressPhoto[]>("GET", "/api/me/photos");
+}
+
+export function myPhotoUrl(photoId: number): string {
+  return "/api/me/photos/" + photoId;
+}
+
+export async function uploadMyPhoto(
+  file: Blob,
+  opts: { taken_on?: string; notes?: string } = {},
+): Promise<ProgressPhoto> {
+  const q = new URLSearchParams();
+  if (opts.taken_on) q.set("taken_on", opts.taken_on);
+  if (opts.notes) q.set("notes", opts.notes);
+  const suffix = q.toString() ? "?" + q.toString() : "";
+  const res = await fetch(`/api/me/photos${suffix}`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": file.type || "image/jpeg" },
+    body: file,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new ApiError(text || "Photo upload failed", res.status);
+  }
+  return (await res.json()) as ProgressPhoto;
+}
+
+export function deleteMyPhoto(photoId: number): Promise<void> {
+  return request<void>("DELETE", "/api/me/photos/" + photoId);
+}
+
+export type GoalMetricType =
+  | "exercise_max_weight"
+  | "exercise_e1rm"
+  | "exercise_1rm"
+  | "exercise_nrm"
+  | "exercise_volume"
+  | "exercise_reps"
+  | "body_weight"
+  | "body_fat"
+  | "custom";
+
+export interface ClientGoal {
+  id: number;
+  workspace_id: number;
+  client_id: number;
+  created_by: number | null;
+  title: string;
+  category: string;
+  metric_type: GoalMetricType;
+  exercise_id: number | null;
+  exercise_name: string | null;
+  rep_target: number | null;
+  start_value: number | null;
+  target_value: number | null;
+  unit: string | null;
+  start_date: string | null;
+  target_date: string | null;
+  status: string;
+  completed_at: string | null;
+  achieved_value: number | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+  current_value: number | null;
+  progress_percent: number | null;
+  remaining: number | null;
+  milestones_reached: number[];
+  days_left: number | null;
+  overdue: boolean;
+  at_risk: boolean;
+}
+
+export function getGoalCurrent(
+  workspaceId: number,
+  clientId: number,
+  params: {
+    metric_type: GoalMetricType | string;
+    exercise_id?: number;
+    exercise_name?: string;
+    unit?: string;
+    rep_target?: number;
+  },
+): Promise<{ current_value: number | null }> {
+  return request<{ current_value: number | null }>(
+    "GET",
+    `/api/workspaces/${workspaceId}/clients/${clientId}/goal-current` + query(params),
+  );
+}
+
+export function listClientGoals(workspaceId: number, clientId: number): Promise<ClientGoal[]> {
+  return request<ClientGoal[]>("GET", `/api/workspaces/${workspaceId}/clients/${clientId}/goals`);
+}
+
+export function createClientGoal(
+  workspaceId: number,
+  clientId: number,
+  body: {
+    title: string;
+    category?: string;
+    metric_type: GoalMetricType;
+    exercise_id?: number;
+    exercise_name?: string;
+    rep_target?: number;
+    start_value?: number;
+    target_value?: number;
+    unit?: string;
+    start_date?: string;
+    target_date?: string;
+    notes?: string;
+  },
+): Promise<ClientGoal> {
+  return request<ClientGoal>("POST", `/api/workspaces/${workspaceId}/clients/${clientId}/goals`, body);
+}
+
+export function updateClientGoal(
+  workspaceId: number,
+  clientId: number,
+  goalId: number,
+  body: Partial<{
+    title: string;
+    start_value: number;
+    target_value: number;
+    unit: string;
+    target_date: string;
+    status: "active" | "completed" | "abandoned" | "archived";
+    notes: string;
+  }>,
+): Promise<ClientGoal> {
+  return request<ClientGoal>(
+    "PATCH",
+    `/api/workspaces/${workspaceId}/clients/${clientId}/goals/${goalId}`,
+    body,
+  );
+}
+
+export function deleteClientGoal(workspaceId: number, clientId: number, goalId: number): Promise<void> {
+  return request<void>("DELETE", `/api/workspaces/${workspaceId}/clients/${clientId}/goals/${goalId}`);
+}
+
+export function listMyGoals(): Promise<ClientGoal[]> {
+  return request<ClientGoal[]>("GET", "/api/me/goals");
+}
+
+export interface WorkspaceGoal {
+  client_id: number;
+  client_name: string;
+  client_email: string;
+  goal: ClientGoal;
+}
+
+export function listWorkspaceGoals(workspaceId: number): Promise<WorkspaceGoal[]> {
+  return request<WorkspaceGoal[]>("GET", `/api/workspaces/${workspaceId}/goals`);
+}
+
+export interface ClientReport {
+  client_name: string;
+  client_email: string;
+  start_date: string;
+  end_date: string;
+  goals: string | null;
+  sessions_logged: number;
+  finished_sessions: number;
+  reviewed_sessions: number;
+  completed_sets: number;
+  total_volume: number;
+  volume_unit: string;
+  grades: Record<string, number>;
+  assignments_completed: number;
+  assignments_total: number;
+  recent_metrics: BodyMetric[];
+}
+
+export function getClientReport(
+  workspaceId: number,
+  clientId: number,
+  params: { start_date?: string; end_date?: string } = {},
+): Promise<ClientReport> {
+  return request<ClientReport>(
+    "GET",
+    `/api/workspaces/${workspaceId}/clients/${clientId}/report` + query(params),
+  );
+}
+
+export interface TrainerPlan {
+  id: number;
+  trainer_id: number;
+  name: string;
+  sessions_per_week: number;
+  price_cents: number;
+  billing_interval: "weekly" | "monthly" | string;
+  active: boolean;
+  created_at: string;
+  session_type: "one_on_one" | "group" | string;
+  group_size: number;
+  currency: string;
+}
+
+export interface CreateTrainerPlanInput {
+  name: string;
+  sessions_per_week: number;
+  price_cents: number;
+  billing_interval?: "weekly" | "monthly";
+  session_type?: "one_on_one" | "group";
+  group_size?: number;
+}
+
+export function listTrainerPlans(trainerId: number): Promise<TrainerPlan[]> {
+  return request<TrainerPlan[]>("GET", `/api/trainers/${trainerId}/plans`);
+}
+
+export function createTrainerPlan(
+  trainerId: number,
+  body: CreateTrainerPlanInput,
+): Promise<TrainerPlan> {
+  return request<TrainerPlan>("POST", `/api/trainers/${trainerId}/plans`, body);
+}
+
+export function updateTrainerPlan(
+  planId: number,
+  body: Partial<CreateTrainerPlanInput> & { active?: boolean },
+): Promise<TrainerPlan> {
+  return request<TrainerPlan>("PATCH", `/api/trainer-plans/${planId}`, body);
+}
+
+export interface PaymentSettings {
+  configured: boolean;
+  publishable_key: string;
+  secret_key_last4: string;
+  webhook_configured: boolean;
+}
+
+export function getPaymentSettings(): Promise<PaymentSettings> {
+  return request<PaymentSettings>("GET", "/api/me/payment-settings");
+}
+
+export function updatePaymentSettings(body: {
+  stripe_secret_key?: string;
+  stripe_publishable_key?: string;
+  stripe_webhook_secret?: string;
+}): Promise<PaymentSettings> {
+  return request<PaymentSettings>("PUT", "/api/me/payment-settings", body);
+}
+
+export interface Subscription {
+  id: number;
+  plan_id: number;
+  trainer_id: number;
+  client_id: number;
+  sessions_per_week: number;
+  base_price_cents: number;
+  discount_percent: number;
+  discount_cents: number;
+  final_price_cents: number;
+  billing_interval: string;
+  status: string;
+  started_at: string;
+  ends_at: string | null;
+  sessions_used_this_week: number;
+  sessions_remaining_this_week: number;
+  stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
+  stripe_checkout_session_id: string | null;
+  cancel_at_period_end: boolean;
+  current_period_end: string | null;
+  billing_method: string;
+  currency: string;
+  billing_period_start: string | null;
+  billing_period_end: string | null;
+  next_invoice_date: string | null;
+}
+
+export function listSubscriptions(params: {
+  client_id?: number;
+  trainer_id?: number;
+} = {}): Promise<Subscription[]> {
+  return request<Subscription[]>("GET", "/api/subscriptions" + query(params));
+}
+
+export function createSubscription(body: {
+  plan_id: number;
+  client_id: number;
+  discount_percent?: number;
+  discount_cents?: number;
+  ends_at?: string;
+  billing_method?: "stripe" | "cash" | "etransfer" | "other";
+}): Promise<Subscription> {
+  return request<Subscription>("POST", "/api/subscriptions", body);
+}
+
+export function updateSubscription(
+  subscriptionId: number,
+  body: {
+    status?: "active" | "paused" | "canceled";
+    discount_percent?: number;
+    discount_cents?: number;
+    ends_at?: string;
+  },
+): Promise<Subscription> {
+  return request<Subscription>("PATCH", `/api/subscriptions/${subscriptionId}`, body);
+}
+
+export interface CheckoutSessionResponse {
+  url: string;
+  session_id: string;
+}
+
+export function createSubscriptionCheckout(
+  subscriptionId: number,
+  body: { success_url?: string; cancel_url?: string } = {},
+): Promise<CheckoutSessionResponse> {
+  return request<CheckoutSessionResponse>(
+    "POST",
+    `/api/subscriptions/${subscriptionId}/checkout`,
+    body,
+  );
+}
+
+export function createSubscriptionPortal(
+  subscriptionId: number,
+  body: { return_url?: string } = {},
+): Promise<CheckoutSessionResponse> {
+  return request<CheckoutSessionResponse>(
+    "POST",
+    `/api/subscriptions/${subscriptionId}/portal`,
+    body,
+  );
+}
+
+export function confirmSubscriptionCheckout(
+  subscriptionId: number,
+  body: { session_id?: string } = {},
+): Promise<Subscription> {
+  return request<Subscription>(
+    "POST",
+    `/api/subscriptions/${subscriptionId}/confirm`,
+    body,
+  );
+}
+
+export function createManualInvoice(body: {
+  client_id: number;
+  subscription_id?: number;
+  amount_cents?: number;
+  description?: string;
+  notes?: string;
+  due_date?: string;
+  tax_rate_percent?: number;
+  tax_label?: string;
+  tax_inclusive?: boolean;
+  line_items?: {
+    description: string;
+    quantity?: number;
+    unit_amount_cents?: number;
+    amount_cents?: number;
+    kind?: string;
+  }[];
+}): Promise<BillingInvoice> {
+  return request<BillingInvoice>("POST", "/api/manual-invoices", body);
+}
+
+export function recordClientManualPayment(body: {
+  client_id: number;
+  subscription_id?: number;
+  invoice_id?: number;
+  amount_cents: number;
+  method: "cash" | "etransfer" | "other";
+  note?: string;
+  paid_at?: string;
+}): Promise<{ allocated_cents: number; unallocated_cents: number }> {
+  return request<{ allocated_cents: number; unallocated_cents: number }>(
+    "POST",
+    "/api/manual-payments",
+    body,
+  );
+}
+
+export function recordManualPayment(
+  subscriptionId: number,
+  body: { method: "cash" | "etransfer" | "other"; amount_cents?: number; note?: string; invoice_id?: number; paid_at?: string },
+): Promise<Subscription> {
+  return request<Subscription>(
+    "POST",
+    `/api/subscriptions/${subscriptionId}/manual-payment`,
+    body,
+  );
+}
+
+export interface BillingPayment {
+  id: number;
+  subscription_id: number | null;
+  invoice_id: number | null;
+  amount_cents: number;
+  currency: string;
+  method: string;
+  note: string | null;
+  paid_at: string;
+  created_at: string;
+}
+
+export interface TrainerBillingPayment {
+  id: number;
+  subscription_id: number | null;
+  invoice_id: number | null;
+  client_id: number;
+  client_name: string;
+  amount_cents: number;
+  currency: string;
+  method: string;
+  note: string | null;
+  paid_at: string;
+  created_at: string;
+}
+
+export interface TrainerBillingInvoice {
+  id: number;
+  subscription_id: number | null;
+  client_id: number;
+  client_name: string;
+  plan_name: string | null;
+  stripe_invoice_id: string;
+  amount_cents: number;
+  currency: string;
+  status: string;
+  hosted_invoice_url: string | null;
+  pdf_url: string | null;
+  period_start: string | null;
+  period_end: string | null;
+  paid_at: string | null;
+  created_at: string;
+  kind: string;
+  invoice_number: string | null;
+  due_date: string | null;
+  description: string | null;
+  notes: string | null;
+  amount_paid_cents: number;
+  subtotal_cents: number;
+  discount_cents: number;
+  tax_rate_percent: number;
+  tax_label: string | null;
+  tax_number: string | null;
+  tax_inclusive: boolean;
+  tax_cents: number;
+}
+
+export interface TrainerBillingResponse {
+  subscriptions: Subscription[];
+  invoices: TrainerBillingInvoice[];
+  payments: TrainerBillingPayment[];
+}
+
+export interface InvoiceListParams {
+  status?: "open" | "history" | "all";
+  kind?: string;
+  client_id?: number;
+  from?: string;
+  to?: string;
+  q?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface InvoiceListResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  limit: number;
+}
+
+export interface InvoiceDetail {
+  id: number;
+  invoice_number: string | null;
+  kind: string;
+  status: string;
+  description: string | null;
+  notes: string | null;
+  due_date: string | null;
+  period_start: string | null;
+  period_end: string | null;
+  created_at: string;
+  paid_at: string | null;
+  amount_cents: number;
+  amount_paid_cents: number;
+  currency: string;
+  trainer_id: number;
+  trainer_name: string;
+  trainer_email: string;
+  trainer_phone: string;
+  trainer_address: string;
+  client_id: number;
+  client_name: string;
+  client_email: string;
+  client_phone: string;
+  client_address: string;
+  plan_name: string | null;
+  subscription_id: number | null;
+  subtotal_cents: number;
+  discount_cents: number;
+  tax_rate_percent: number;
+  tax_label: string | null;
+  tax_number: string | null;
+  tax_inclusive: boolean;
+  tax_cents: number;
+  line_items: InvoiceLineItem[];
+  payments: BillingPayment[];
+}
+
+export interface InvoiceLineItem {
+  id: number;
+  description: string;
+  quantity: number;
+  unit_amount_cents: number;
+  amount_cents: number;
+  kind: string;
+}
+
+export interface TaxSettings {
+  tax_label: string;
+  tax_rate_percent: number;
+  tax_inclusive: boolean;
+  tax_number: string;
+  business_name: string;
+  business_email: string;
+  business_phone: string;
+  business_address: string;
+}
+
+export function getTaxSettings(): Promise<TaxSettings> {
+  return request<TaxSettings>("GET", "/api/me/tax-settings");
+}
+
+export function updateTaxSettings(body: Partial<TaxSettings>): Promise<TaxSettings> {
+  return request<TaxSettings>("PUT", "/api/me/tax-settings", body);
+}
+
+export function applyTaxToOpenInvoices(): Promise<{ updated: number; tax_cents_added: number }> {
+  return request<{ updated: number; tax_cents_added: number }>(
+    "POST",
+    "/api/trainer/invoices/apply-tax",
+  );
+}
+
+export function applyCredit(clientId?: number): Promise<{ allocated_cents: number }> {
+  return request<{ allocated_cents: number }>(
+    "POST",
+    "/api/trainer/credit/apply",
+    clientId != null ? { client_id: clientId } : {},
+  );
+}
+
+export function getMyInvoices(
+  params: InvoiceListParams = {},
+): Promise<InvoiceListResponse<BillingInvoice>> {
+  return request<InvoiceListResponse<BillingInvoice>>(
+    "GET",
+    "/api/me/invoices" + query(params as Record<string, string | number | undefined>),
+  );
+}
+
+export function getTrainerInvoices(
+  params: InvoiceListParams = {},
+): Promise<InvoiceListResponse<TrainerBillingInvoice>> {
+  return request<InvoiceListResponse<TrainerBillingInvoice>>(
+    "GET",
+    "/api/trainer/invoices" + query(params as Record<string, string | number | undefined>),
+  );
+}
+
+export function getInvoiceDetail(invoiceId: number): Promise<InvoiceDetail> {
+  return request<InvoiceDetail>("GET", `/api/invoices/${invoiceId}`);
+}
+
+export async function fetchInvoiceHtml(invoiceId: number): Promise<string> {
+  const response = await fetch(`/api/invoices/${invoiceId}/html`, { credentials: "include" });
+  if (!response.ok) throw new ApiError("Could not load invoice document", response.status);
+  return response.text();
+}
+
+export function getMyBilling(): Promise<ClientBilling> {
+  return request<ClientBilling>("GET", "/api/me/billing");
+}
+
+export function getTrainerBilling(): Promise<TrainerBillingResponse> {
+  return request<TrainerBillingResponse>("GET", "/api/me/trainer-billing");
+}
+
+export interface BillingSubscription {
+  id: number;
+  plan_id: number;
+  plan_name: string;
+  trainer_id: number;
+  client_id: number;
+  sessions_per_week: number;
+  base_price_cents: number;
+  discount_percent: number;
+  discount_cents: number;
+  final_price_cents: number;
+  billing_interval: string;
+  status: string;
+  started_at: string;
+  ends_at: string | null;
+  sessions_used_this_week: number;
+  sessions_remaining_this_week: number;
+  stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
+  stripe_checkout_session_id: string | null;
+  cancel_at_period_end: boolean;
+  current_period_end: string | null;
+  billing_method: string;
+  currency: string;
+  billing_period_start: string | null;
+  billing_period_end: string | null;
+  next_invoice_date: string | null;
+}
+
+export interface BillingInvoice {
+  id: number;
+  subscription_id: number | null;
+  stripe_invoice_id: string;
+  amount_cents: number;
+  currency: string;
+  status: string;
+  hosted_invoice_url: string | null;
+  pdf_url: string | null;
+  period_start: string | null;
+  period_end: string | null;
+  paid_at: string | null;
+  created_at: string;
+  kind: string;
+  invoice_number: string | null;
+  due_date: string | null;
+  description: string | null;
+  notes: string | null;
+  amount_paid_cents: number;
+  subtotal_cents: number;
+  discount_cents: number;
+  tax_rate_percent: number;
+  tax_label: string | null;
+  tax_number: string | null;
+  tax_inclusive: boolean;
+  tax_cents: number;
+}
+
+export interface ClientBilling {
+  subscriptions: BillingSubscription[];
+  invoices: BillingInvoice[];
+  payments: BillingPayment[];
+}
+
+export function getClientBilling(workspaceId: number, clientId: number): Promise<ClientBilling> {
+  return request<ClientBilling>(
+    "GET",
+    `/api/workspaces/${workspaceId}/clients/${clientId}/billing`,
+  );
+}
+
+export function inviteWorkspaceClient(workspaceId: number, email: string): Promise<WorkspaceMember> {
+  return request<WorkspaceMember>("POST", "/api/workspaces/" + workspaceId + "/clients", { email });
+}
+
+export function inviteWorkspaceCoach(workspaceId: number, email: string): Promise<WorkspaceMember> {
+  return request<WorkspaceMember>("POST", "/api/workspaces/" + workspaceId + "/coaches", { email });
 }
 
 export interface CoachLink {
@@ -782,6 +1940,7 @@ export interface Assignment {
   id: number;
   trainer_id: number;
   client_id: number;
+  workspace_id: number | null;
   template_id: number;
   template_name: string;
   scheduled_date: string | null;
@@ -798,6 +1957,7 @@ export interface Assignment {
 export interface CreateAssignmentRequest {
   client_id: number;
   template_id: number;
+  workspace_id?: number;
   scheduled_date?: string;
   day_of_week?: number;
   start_date?: string;
@@ -805,8 +1965,11 @@ export interface CreateAssignmentRequest {
   notes?: string;
 }
 
-export function listAssignments(clientId?: number): Promise<Assignment[]> {
-  return request<Assignment[]>("GET", "/api/assignments" + query({ client_id: clientId }));
+export function listAssignments(clientId?: number, workspaceId?: number): Promise<Assignment[]> {
+  return request<Assignment[]>(
+    "GET",
+    "/api/assignments" + query({ client_id: clientId, workspace_id: workspaceId }),
+  );
 }
 
 export function createAssignment(body: CreateAssignmentRequest): Promise<Assignment> {
@@ -824,6 +1987,380 @@ export function deleteAssignment(assignmentId: number): Promise<void> {
   return request<void>("DELETE", "/api/assignments/" + assignmentId);
 }
 
+// ---------- Trainer scheduling: slots, bookings, recurring times ----------
+
+export interface SlotBooking {
+  id: number;
+  slot_id: number;
+  client_id: number;
+  subscription_id: number | null;
+  status:
+    | "pending_approval"
+    | "confirmed"
+    | "canceled"
+    | "declined"
+    | "cancel_requested"
+    | string;
+  reschedule_from_booking_id: number | null;
+  reschedule_scope: "this" | "future" | string;
+  recurring_booking_id: number | null;
+  cancel_reason: string | null;
+  canceled_by: number | null;
+  late_cancel: boolean;
+  cancel_scope: "this" | "future" | string;
+  reschedule_from_starts_at: string | null;
+  created_at: string;
+}
+
+export interface BookingPolicy {
+  cancel_cutoff_hours: number;
+  advance_booking_days: number;
+}
+
+export function getMyBookingPolicy(): Promise<BookingPolicy> {
+  return request<BookingPolicy>("GET", "/api/me/booking-policy");
+}
+
+export function updateMyBookingPolicy(update: {
+  cancel_cutoff_hours?: number;
+  advance_booking_days?: number;
+}): Promise<BookingPolicy> {
+  return request<BookingPolicy>("PATCH", "/api/me/booking-policy", update);
+}
+
+export function getTrainerBookingPolicy(trainerId: number): Promise<BookingPolicy> {
+  return request<BookingPolicy>("GET", `/api/trainers/${trainerId}/booking-policy`);
+}
+
+export interface ClientBookingRow {
+  booking_id: number;
+  slot_id: number;
+  status: string;
+  starts_at: string;
+  ends_at: string;
+  trainer_id: number;
+  trainer_name: string;
+  cancel_reason: string | null;
+  late_cancel: boolean;
+  recurring_booking_id: number | null;
+  reschedule_from_starts_at: string | null;
+  cancel_scope: string;
+  reschedule_scope: string;
+}
+
+export interface ClientAvailableSlot {
+  slot_id: number;
+  trainer_id: number;
+  trainer_name: string;
+  starts_at: string;
+  ends_at: string;
+  spots_remaining: number;
+  cancel_cutoff_hours: number;
+}
+
+export interface ClientTrainerSummary {
+  trainer_id: number;
+  name: string;
+  calendar_shared: boolean;
+  cancel_cutoff_hours: number;
+  advance_booking_days: number;
+}
+
+export interface ClientWeeklyScheduleRow {
+  series_id: number;
+  trainer_id: number;
+  trainer_name: string;
+  day_of_week: number;
+  start_time: string;
+  duration_min: number;
+  capacity: number;
+  participants_count: number;
+}
+
+export interface MySessionsResponse {
+  bookings: ClientBookingRow[];
+  available_slots: ClientAvailableSlot[];
+  trainers: ClientTrainerSummary[];
+  weekly_schedule: ClientWeeklyScheduleRow[];
+}
+
+export function getMySessions(range?: { from?: string; to?: string }): Promise<MySessionsResponse> {
+  const params = new URLSearchParams();
+  if (range?.from) params.set("from", range.from);
+  if (range?.to) params.set("to", range.to);
+  const qs = params.toString();
+  return request<MySessionsResponse>("GET", "/api/me/sessions" + (qs ? `?${qs}` : ""));
+}
+
+export interface TrainerSlot {
+  id: number;
+  trainer_id: number;
+  starts_at: string;
+  ends_at: string;
+  capacity: number;
+  status: string;
+  confirmed_count: number;
+  pending_count?: number;
+  spots_remaining: number;
+  available: boolean;
+  bookings?: SlotBooking[];
+  my_booking?: SlotBooking;
+}
+
+export interface RecurringBooking {
+  id: number;
+  trainer_id: number;
+  client_id: number;
+  subscription_id: number | null;
+  day_of_week: number;
+  start_time: string;
+  duration_min: number;
+  active: boolean;
+  created_at: string;
+}
+
+export interface GenerateScheduleResponse {
+  slots_created: number;
+  bookings_created: number;
+  slots: TrainerSlot[];
+}
+
+export interface AvailabilityRule {
+  id: number;
+  trainer_id: number;
+  day_of_week: number;
+  start_time: string;
+  end_time: string;
+  slot_minutes: number;
+  capacity: number;
+}
+
+export interface CreateAvailabilityInput {
+  day_of_week: number;
+  start_time: string;
+  end_time: string;
+  slot_minutes?: number;
+  capacity?: number;
+}
+
+export function listTrainerAvailability(trainerId: number): Promise<AvailabilityRule[]> {
+  return request<AvailabilityRule[]>("GET", `/api/trainers/${trainerId}/availability`);
+}
+
+export function createTrainerAvailability(
+  trainerId: number,
+  body: CreateAvailabilityInput,
+): Promise<AvailabilityRule> {
+  return request<AvailabilityRule>("POST", `/api/trainers/${trainerId}/availability`, body);
+}
+
+export function deleteTrainerAvailability(trainerId: number, ruleId: number): Promise<void> {
+  return request<void>("DELETE", `/api/trainers/${trainerId}/availability/${ruleId}`);
+}
+
+export function syncTrainerAvailability(
+  trainerId: number,
+  body: { from: string; to: string },
+): Promise<{ slots_created: number; slots_removed: number }> {
+  return request<{ slots_created: number; slots_removed: number }>(
+    "POST",
+    `/api/trainers/${trainerId}/availability/sync`,
+    body,
+  );
+}
+
+export interface RecurringSeriesParticipant {
+  client_id: number;
+  client_name: string;
+  subscription_id: number | null;
+}
+
+export interface RecurringSeries {
+  id: number;
+  trainer_id: number;
+  day_of_week: number;
+  start_time: string;
+  duration_min: number;
+  capacity: number;
+  start_date: string | null;
+  end_date: string | null;
+  active: boolean;
+  participants: RecurringSeriesParticipant[];
+}
+
+export interface RecurringSeriesInput {
+  day_of_week: number;
+  start_time: string;
+  duration_min: number;
+  capacity?: number;
+  client_ids: number[];
+  start_date?: string;
+  end_date?: string;
+}
+
+export function listRecurringSeries(trainerId: number): Promise<RecurringSeries[]> {
+  return request<RecurringSeries[]>("GET", `/api/trainers/${trainerId}/recurring-series`);
+}
+
+export function createRecurringSeries(
+  trainerId: number,
+  body: RecurringSeriesInput,
+): Promise<RecurringSeries> {
+  return request<RecurringSeries>("POST", `/api/trainers/${trainerId}/recurring-series`, body);
+}
+
+export function updateRecurringSeries(
+  trainerId: number,
+  seriesId: number,
+  body: Partial<RecurringSeriesInput>,
+): Promise<RecurringSeries> {
+  return request<RecurringSeries>(
+    "PATCH",
+    `/api/trainers/${trainerId}/recurring-series/${seriesId}`,
+    body,
+  );
+}
+
+export function deleteRecurringSeries(trainerId: number, seriesId: number): Promise<void> {
+  return request<void>("DELETE", `/api/trainers/${trainerId}/recurring-series/${seriesId}`);
+}
+
+export interface TrainerTimeOff {
+  id: number;
+  trainer_id: number;
+  starts_at: string;
+  ends_at: string;
+  reason: string | null;
+}
+
+export interface TimeOffConflict {
+  slot_id: number;
+  starts_at: string;
+  ends_at: string;
+  booking_id: number;
+  client_id: number;
+  client_name: string;
+  status: string;
+}
+
+export interface TimeOffMutationResponse {
+  time_off: TrainerTimeOff;
+  conflicts: TimeOffConflict[];
+  cancelled_conflicts: number;
+}
+
+export function listTrainerTimeOff(trainerId: number): Promise<TrainerTimeOff[]> {
+  return request<TrainerTimeOff[]>("GET", `/api/trainers/${trainerId}/time-off`);
+}
+
+export function createTrainerTimeOff(
+  trainerId: number,
+  body: { starts_at: string; ends_at: string; reason?: string; cancel_conflicts?: boolean },
+): Promise<TimeOffMutationResponse> {
+  return request<TimeOffMutationResponse>("POST", `/api/trainers/${trainerId}/time-off`, body);
+}
+
+export function deleteTrainerTimeOff(trainerId: number, timeOffId: number): Promise<void> {
+  return request<void>("DELETE", `/api/trainers/${trainerId}/time-off/${timeOffId}`);
+}
+
+export function getTrainerCalendar(
+  trainerId: number,
+  params: { from?: string; to?: string; viewer_id?: number } = {},
+): Promise<TrainerSlot[]> {
+  return request<TrainerSlot[]>("GET", "/api/trainers/" + trainerId + "/calendar" + query(params));
+}
+
+export function createTrainerSlot(
+  trainerId: number,
+  body: { starts_at: string; ends_at: string; capacity?: number },
+): Promise<TrainerSlot> {
+  return request<TrainerSlot>("POST", "/api/trainers/" + trainerId + "/slots", body);
+}
+
+export function cancelTrainerSlot(trainerId: number, slotId: number): Promise<void> {
+  return request<void>("DELETE", "/api/trainers/" + trainerId + "/slots/" + slotId);
+}
+
+export function updateTrainerSlotCapacity(
+  trainerId: number,
+  slotId: number,
+  capacity: number,
+): Promise<TrainerSlot> {
+  return request<TrainerSlot>("PATCH", "/api/trainers/" + trainerId + "/slots/" + slotId, {
+    capacity,
+  });
+}
+
+export function createSlotBooking(
+  slotId: number,
+  body: {
+    client_id: number;
+    subscription_id?: number;
+    booked_by?: number;
+    reschedule_from_booking_id?: number;
+    scope?: "this" | "future";
+  },
+): Promise<SlotBooking> {
+  return request<SlotBooking>("POST", "/api/slots/" + slotId + "/bookings", body);
+}
+
+export function updateBooking(
+  bookingId: number,
+  action: "approve" | "decline" | "cancel",
+  actorId: number,
+  opts: { reason?: string; scope?: "this" | "future" } = {},
+): Promise<SlotBooking> {
+  return request<SlotBooking>("PATCH", "/api/bookings/" + bookingId, {
+    action,
+    actor_id: actorId,
+    reason: opts.reason,
+    scope: opts.scope,
+  });
+}
+
+export function listRecurringBookings(trainerId: number): Promise<RecurringBooking[]> {
+  return request<RecurringBooking[]>(
+    "GET",
+    "/api/trainers/" + trainerId + "/recurring-bookings",
+  );
+}
+
+export function createRecurringBooking(
+  trainerId: number,
+  body: {
+    client_id: number;
+    subscription_id?: number;
+    day_of_week: number;
+    start_time: string;
+    duration_min: number;
+  },
+): Promise<RecurringBooking> {
+  return request<RecurringBooking>(
+    "POST",
+    "/api/trainers/" + trainerId + "/recurring-bookings",
+    body,
+  );
+}
+
+export function deleteRecurringBooking(trainerId: number, recurringId: number): Promise<void> {
+  return request<void>(
+    "DELETE",
+    "/api/trainers/" + trainerId + "/recurring-bookings/" + recurringId,
+  );
+}
+
+export function generateSchedule(
+  trainerId: number,
+  body: { week_start: string; default_capacity?: number },
+): Promise<GenerateScheduleResponse> {
+  return request<GenerateScheduleResponse>(
+    "POST",
+    "/api/trainers/" + trainerId + "/schedule/generate",
+    body,
+  );
+}
+
 export interface SessionComment {
   id: number;
   session_id: number;
@@ -834,10 +2371,14 @@ export interface SessionComment {
   created_at: string;
 }
 
+export type SessionGrade = "excellent" | "good" | "needs_improvement";
+
 export interface SessionFeedback {
   comments: SessionComment[];
   reviewed_at: string | null;
   reviewed_by: number | null;
+  grade: SessionGrade | null;
+  feedback_shared: boolean;
 }
 
 export function getSessionFeedback(sessionId: number): Promise<SessionFeedback> {
@@ -850,6 +2391,80 @@ export function addSessionComment(sessionId: number, body: string): Promise<Sess
 
 export function setSessionReviewed(sessionId: number, reviewed: boolean): Promise<SessionFeedback> {
   return request<SessionFeedback>("PATCH", "/api/sessions/" + sessionId + "/review", { reviewed });
+}
+
+export function updateSessionReview(
+  sessionId: number,
+  body: { reviewed?: boolean; grade?: SessionGrade | ""; feedback_shared?: boolean },
+): Promise<SessionFeedback> {
+  return request<SessionFeedback>("PATCH", "/api/sessions/" + sessionId + "/review", body);
+}
+
+export interface AppNotification {
+  id: number;
+  actor_id: number | null;
+  workspace_id: number | null;
+  session_id: number | null;
+  kind: string;
+  title: string;
+  body: string;
+  read_at: string | null;
+  created_at: string;
+}
+
+export interface NotificationList {
+  notifications: AppNotification[];
+  unread_count: number;
+}
+
+export function listNotifications(): Promise<NotificationList> {
+  return request<NotificationList>("GET", "/api/notifications");
+}
+
+export function markNotificationRead(notificationId: number): Promise<void> {
+  return request<void>("PATCH", "/api/notifications/" + notificationId + "/read");
+}
+
+export function markAllNotificationsRead(): Promise<void> {
+  return request<void>("PATCH", "/api/notifications/read-all");
+}
+
+export function getPushPublicKey(): Promise<{ public_key: string }> {
+  return request<{ public_key: string }>("GET", "/api/push/public-key");
+}
+
+export function subscribePush(body: {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+}): Promise<void> {
+  return request<void>("POST", "/api/push/subscribe", body);
+}
+
+export function unsubscribePush(endpoint: string): Promise<void> {
+  return request<void>("POST", "/api/push/unsubscribe", { endpoint });
+}
+
+export interface ItemComment {
+  id: number;
+  session_id: number;
+  set_id: number | null;
+  block_id: number | null;
+  author_id: number;
+  author_name: string;
+  author_role: string;
+  body: string;
+  created_at: string;
+}
+
+export function getSessionItemComments(sessionId: number): Promise<ItemComment[]> {
+  return request<ItemComment[]>("GET", "/api/sessions/" + sessionId + "/item-comments");
+}
+
+export function addSessionItemComment(
+  sessionId: number,
+  body: { set_id?: number; block_id?: number; body: string },
+): Promise<ItemComment> {
+  return request<ItemComment>("POST", "/api/sessions/" + sessionId + "/item-comments", body);
 }
 
 export function updateSessionComment(commentId: number, body: string): Promise<SessionFeedback> {

@@ -101,6 +101,16 @@ impl TestServer {
         let cookie = self.cookie_for(user_id);
         request_with_cookie(self.addr, "POST", path, Some(body), Some(&cookie)).await
     }
+
+    async fn patch_as(&self, user_id: i64, path: &str, body: Value) -> Response {
+        let cookie = self.cookie_for(user_id);
+        request_with_cookie(self.addr, "PATCH", path, Some(body), Some(&cookie)).await
+    }
+
+    async fn delete_as(&self, user_id: i64, path: &str) -> Response {
+        let cookie = self.cookie_for(user_id);
+        request_with_cookie(self.addr, "DELETE", path, None, Some(&cookie)).await
+    }
 }
 
 impl Drop for TestServer {
@@ -118,10 +128,6 @@ struct Response {
 }
 
 impl Response {
-    fn json_status_is_cancel_after_move(&self) -> bool {
-        self.status == 400
-    }
-
     fn json(&self) -> Value {
         serde_json::from_str(&self.body)
             .unwrap_or_else(|e| panic!("invalid JSON ({e}): {:?}", self.body))
@@ -1891,16 +1897,18 @@ async fn subscription_validation() {
     subscribe(&s, json!({ "plan_id": 9999, "client_id": c.c1 })).await.assert_status(404);
     subscribe(&s, json!({ "plan_id": plan, "client_id": 9999 })).await.assert_status(404);
 
-    // Trainer as client -> 400
-    subscribe(&s, json!({ "plan_id": plan, "client_id": c.other_trainer })).await.assert_status(400);
-
-    // Not actively linked -> 403
-    for client in [c.unlinked, pending_client, ended_client] {
+    // Not actively linked (including a trainer who is not a client of this trainer) -> 403
+    for client in [c.unlinked, ended_client, c.other_trainer] {
         subscribe(&s, json!({ "plan_id": plan, "client_id": client })).await.assert_status(403);
     }
 
     let all = s.get("/api/subscriptions").await.json();
     assert_eq!(all.as_array().unwrap().len(), 0, "failed subscriptions insert nothing");
+
+    // A pending invite can have a plan attached at signup.
+    subscribe(&s, json!({ "plan_id": plan, "client_id": pending_client }))
+        .await
+        .assert_status(201);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2280,6 +2288,12 @@ async fn sched_setup(s: &TestServer) -> Sched {
     }
     let unlinked = create_user(s, "Unlinked", "unlinked@example.com", "client").await;
     Sched { trainer, a: clients[0], b: clients[1], c: clients[2], d: clients[3], unlinked, links }
+}
+
+fn set_cancel_cutoff(s: &TestServer, trainer: i64, hours: i64) {
+    let conn = rusqlite::Connection::open(&s.db_path).unwrap();
+    conn.execute("UPDATE users SET cancel_cutoff_hours = ?1 WHERE id = ?2", (hours, trainer))
+        .unwrap();
 }
 
 async fn share_calendar(s: &TestServer, link_id: i64, shared: bool) {
@@ -2725,9 +2739,10 @@ async fn generate_respects_existing_slot_capacity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_reschedule_request_approval_moves_booking_atomically() {
+async fn client_reschedule_within_policy_moves_booking_atomically() {
     let s = TestServer::start().await;
     let sc = sched_setup(&s).await;
+    set_cancel_cutoff(&s, sc.trainer, 24);
     share_calendar(&s, sc.links[0], true).await;
     share_calendar(&s, sc.links[1], true).await;
 
@@ -2749,19 +2764,13 @@ async fn client_reschedule_request_approval_moves_booking_atomically() {
     let other_slot = make_slot(&s, other_trainer, "2027-01-08T15:00:00", "2027-01-08T16:00:00", None).await;
     book(&s, other_slot, json!({ "client_id": sc.a, "reschedule_from_booking_id": old_booking })).await.assert_status(403);
 
-    // Client reschedule request -> pending; old booking stays confirmed meanwhile
+    // Client reschedule within policy -> direct move; old canceled, spot freed atomically.
     let r = book(&s, new_slot, json!({ "client_id": sc.a, "reschedule_from_booking_id": old_booking })).await;
     r.assert_status(201);
     let req = r.json();
-    assert_eq!(req["status"], "pending_approval");
+    assert_eq!(req["status"], "confirmed");
     assert_eq!(req["reschedule_from_booking_id"], old_booking);
-    let req_id = req["id"].as_i64().unwrap();
-    assert_eq!(booking_status(old_booking, &s.db_path), "confirmed");
-
-    // Trainer approves: new confirmed, old canceled, old spot freed
-    let r = act(&s, req_id, "approve", sc.trainer).await;
-    r.assert_status(200);
-    assert_eq!(r.json()["status"], "confirmed");
+    let moved = req["id"].as_i64().unwrap();
     assert_eq!(booking_status(old_booking, &s.db_path), "canceled");
 
     let cal = trainer_calendar(&s, sc.trainer).await;
@@ -2772,19 +2781,6 @@ async fn client_reschedule_request_approval_moves_booking_atomically() {
 
     // Freed spot can be taken by another client immediately
     trainer_book(&s, old_slot, sc.trainer, sc.b).await;
-
-    // Decline keeps the original booking
-    let moved = req_id;
-    let r = book(&s, decline_slot, json!({ "client_id": sc.a, "reschedule_from_booking_id": moved })).await;
-    r.assert_status(201);
-    let req2 = r.json()["id"].as_i64().unwrap();
-    let r = act(&s, req2, "decline", sc.trainer).await;
-    r.assert_status(200);
-    assert_eq!(r.json()["status"], "declined");
-    assert_eq!(booking_status(moved, &s.db_path), "confirmed");
-    let cal = trainer_calendar(&s, sc.trainer).await;
-    assert_eq!(slot_in(&cal, decline_slot)["confirmed_count"], 0);
-    assert_eq!(slot_in(&cal, new_slot)["confirmed_count"], 1);
 
     // Rescheduling from a non-confirmed booking -> 400
     book(&s, decline_slot, json!({ "client_id": sc.a, "reschedule_from_booking_id": old_booking })).await.assert_status(400);
@@ -2800,25 +2796,26 @@ async fn client_reschedule_request_approval_moves_booking_atomically() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn approving_reschedule_into_full_slot_conflicts_and_keeps_old() {
+async fn reschedule_into_full_slot_conflicts_and_keeps_old() {
     let s = TestServer::start().await;
     let sc = sched_setup(&s).await;
+    set_cancel_cutoff(&s, sc.trainer, 24);
     share_calendar(&s, sc.links[0], true).await;
 
     let old_slot = make_slot(&s, sc.trainer, "2027-01-09T09:00:00", "2027-01-09T10:00:00", None).await;
     let new_slot = make_slot(&s, sc.trainer, "2027-01-09T11:00:00", "2027-01-09T12:00:00", None).await;
     let old_booking = trainer_book(&s, old_slot, sc.trainer, sc.a).await;
 
-    let req = book(&s, new_slot, json!({ "client_id": sc.a, "reschedule_from_booking_id": old_booking })).await;
-    req.assert_status(201);
-    let req = req.json()["id"].as_i64().unwrap();
-
     // Someone else takes the target slot first
     trainer_book(&s, new_slot, sc.trainer, sc.b).await;
 
-    act(&s, req, "approve", sc.trainer).await.assert_status(409);
-    assert_eq!(booking_status(req, &s.db_path), "pending_approval");
+    // Client reschedule into full slot -> 409, old booking untouched
+    book(&s, new_slot, json!({ "client_id": sc.a, "reschedule_from_booking_id": old_booking }))
+        .await
+        .assert_status(409);
     assert_eq!(booking_status(old_booking, &s.db_path), "confirmed", "old booking untouched");
+    let cal = trainer_calendar(&s, sc.trainer).await;
+    assert_eq!(slot_in(&cal, new_slot)["confirmed_count"], 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -2922,38 +2919,24 @@ async fn concurrent_approvals_never_overbook() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_reschedules_cancellations_and_calendar_reads() {
+async fn concurrent_booking_approvals_and_calendar_reads() {
     let s = TestServer::start().await;
     let sc = sched_setup(&s).await;
+    set_cancel_cutoff(&s, sc.trainer, 0);
     for l in &sc.links {
         share_calendar(&s, *l, true).await;
     }
 
-    // Source slot (capacity 3) with a, b, c confirmed; target slots capacity 2.
-    let src = make_slot(&s, sc.trainer, "2027-01-13T09:00:00", "2027-01-13T10:00:00", Some(3)).await;
+    // Two slots capacity 2. t1 gets 3 requests (a,b,c), t2 gets 2 (d,a).
     let t1 = make_slot(&s, sc.trainer, "2027-01-13T11:00:00", "2027-01-13T12:00:00", Some(2)).await;
     let t2 = make_slot(&s, sc.trainer, "2027-01-13T13:00:00", "2027-01-13T14:00:00", Some(2)).await;
-    let ba = trainer_book(&s, src, sc.trainer, sc.a).await;
-    let bb = trainer_book(&s, src, sc.trainer, sc.b).await;
-    let bc = trainer_book(&s, src, sc.trainer, sc.c).await;
 
     let mut tasks: Vec<JoinHandle<Response>> = Vec::new();
-
-    // Client reschedule requests: a -> t1, b -> t1, c -> t2 (all pending)
-    for (client, target, old) in [(sc.a, t1, ba), (sc.b, t1, bb), (sc.c, t2, bc)] {
+    for (client, target) in [(sc.a, t1), (sc.b, t1), (sc.c, t1), (sc.d, t2), (sc.a, t2)] {
         let addr = s.addr;
         let cookie = s.cookie.clone();
         tasks.push(tokio::spawn(async move {
-            request_with_cookie(addr, "POST", &format!("/api/slots/{target}/bookings"), Some(json!({ "client_id": client, "reschedule_from_booking_id": old })), Some(&cookie)).await
-        }));
-    }
-    // d requests t2 and t1 directly (pending)
-    for target in [t1, t2] {
-        let addr = s.addr;
-        let d = sc.d;
-        let cookie = s.cookie.clone();
-        tasks.push(tokio::spawn(async move {
-            request_with_cookie(addr, "POST", &format!("/api/slots/{target}/bookings"), Some(json!({ "client_id": d })), Some(&cookie)).await
+            request_with_cookie(addr, "POST", &format!("/api/slots/{target}/bookings"), Some(json!({ "client_id": client })), Some(&cookie)).await
         }));
     }
     // Calendar readers (trainer + clients) running throughout
@@ -3000,7 +2983,7 @@ async fn concurrent_reschedules_cancellations_and_calendar_reads() {
     }
     assert_eq!(pending.len(), 5);
 
-    // Approve all pending concurrently, while canceling c's source booking and reading calendars
+    // Approve all pending concurrently while reading calendars.
     let mut tasks: Vec<JoinHandle<Response>> = Vec::new();
     for &(b, _) in &pending {
         let addr = s.addr;
@@ -3008,14 +2991,6 @@ async fn concurrent_reschedules_cancellations_and_calendar_reads() {
         let cookie = s.cookie.clone();
         tasks.push(tokio::spawn(async move {
             request_with_cookie(addr, "PATCH", &format!("/api/bookings/{b}"), Some(json!({ "action": "approve", "actor_id": trainer })), Some(&cookie)).await
-        }));
-    }
-    {
-        let addr = s.addr;
-        let c = sc.c;
-        let cookie = s.cookie.clone();
-        tasks.push(tokio::spawn(async move {
-            request_with_cookie(addr, "PATCH", &format!("/api/bookings/{bc}"), Some(json!({ "action": "cancel", "actor_id": c })), Some(&cookie)).await
         }));
     }
     for i in 0..20 {
@@ -3033,7 +3008,6 @@ async fn concurrent_reschedules_cancellations_and_calendar_reads() {
 
     let mut approved = 0;
     let mut approve_conflict = 0;
-    let mut canceled_already = 0;
     for t in tasks {
         let r = t.await.expect("task panicked");
         if r.status == 200 && r.body.starts_with('[') {
@@ -3042,10 +3016,6 @@ async fn concurrent_reschedules_cancellations_and_calendar_reads() {
             if r.json()["status"] == "confirmed" {
                 approved += 1;
             }
-        } else if r.json_status_is_cancel_after_move() {
-            // c's own cancel raced with approval of c's reschedule, which had
-            // already canceled the source booking -> 400 (no longer active).
-            canceled_already += 1;
         } else {
             r.assert_status(409);
             approve_conflict += 1;
@@ -3054,7 +3024,6 @@ async fn concurrent_reschedules_cancellations_and_calendar_reads() {
     // t1 has 3 requests for capacity 2; t2 has 2 requests for capacity 2.
     assert_eq!(approved, 4);
     assert_eq!(approve_conflict, 1);
-    assert!(canceled_already <= 1);
 
     let cal = trainer_calendar(&s, sc.trainer).await;
     check_calendar_final(&cal);
@@ -3062,32 +3031,6 @@ async fn concurrent_reschedules_cancellations_and_calendar_reads() {
     let v2 = slot_in(&cal, t2);
     assert_eq!(v1["confirmed_count"], 2);
     assert_eq!(v2["confirmed_count"], 2);
-
-    // A source booking is canceled exactly when its reschedule request was approved
-    // (c may also have been canceled by c's own cancel).
-    let mut still_confirmed = 0;
-    for (old, client) in [(ba, sc.a), (bb, sc.b), (bc, sc.c)] {
-        let req_status: String = {
-            let conn = rusqlite::Connection::open(&s.db_path).unwrap();
-            conn.query_row(
-                "SELECT status FROM slot_bookings WHERE reschedule_from_booking_id = ?1 AND client_id = ?2 ORDER BY id DESC LIMIT 1",
-                (old, client),
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        let old_status = booking_status(old, &s.db_path);
-        if req_status == "confirmed" {
-            assert_eq!(old_status, "canceled", "approved reschedule must cancel source booking {old}");
-        } else if old != bc {
-            assert_eq!(old_status, "confirmed", "unapproved reschedule must keep source booking {old}");
-        }
-        if old_status == "confirmed" {
-            still_confirmed += 1;
-        }
-    }
-    assert_eq!(slot_in(&cal, src)["confirmed_count"], still_confirmed);
-    assert_eq!(slot_in(&cal, src)["spots_remaining"], 3 - still_confirmed);
 }
 
 fn check_calendar_final(cal: &Value) {
@@ -3213,7 +3156,7 @@ async fn exercise_library_is_seeded_and_filterable() {
     assert_eq!(keys, sorted);
 
     // Sample workout exercises are in the library and linked on the seeded blocks
-    for name in ["Back Squat", "Bench Press", "Barbell Row"] {
+    for name in ["Back Squat", "Bench Press", "Bent Over Row"] {
         assert!(all.iter().any(|e| e["name"] == name), "{name} missing");
     }
     let seeded = s.get("/api/sessions/1").await.json();
@@ -3238,7 +3181,9 @@ async fn exercise_library_is_seeded_and_filterable() {
     let names: Vec<&str> = q.as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"Bench Press"));
     assert!(names.contains(&"Incline Bench Press"));
-    assert!(names.iter().all(|n| n.to_lowercase().contains("bench")));
+    assert!(names.contains(&"Dumbbell Bench Press"));
+    // Alias search: "Incline DB Bench Press" was merged into Incline Dumbbell Press.
+    assert!(names.contains(&"Incline Dumbbell Press"));
 
     // Combined filters
     let both = s.get("/api/exercises?muscle_group=triceps&q=press").await.json();
@@ -3296,6 +3241,294 @@ async fn custom_exercises_can_be_created_with_validation() {
     let b = block_named(&s, session, "zercher squat").await;
     assert_eq!(b["exercise_id"].as_i64().unwrap(), id);
     assert_eq!(b["muscle_group"], "legs");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trainheroic_import_resolves_exercise_aliases_and_normalized_names() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+
+    let list_before = s.get_as(sc.trainer, "/api/exercises").await.json();
+    let count_before = list_before.as_array().unwrap().len();
+
+    let set = json!({
+        "weight": 100.0, "reps": 5, "duration_sec": null, "distance_m": null,
+        "calories": null, "completed": true, "notes": null
+    });
+    let block = |name: &str| {
+        json!({
+            "exercise_name": name, "block_type": "strength", "weight_unit": "lb",
+            "notes": null, "sets": [set.clone()]
+        })
+    };
+    let res = s
+        .post_as(
+            sc.trainer,
+            "/api/import/trainheroic/batch",
+            json!({
+                "sessions": [{
+                    "session_date": "2027-03-05",
+                    "title": "TH Alias Test",
+                    "notes": null,
+                    "weight_unit": "lb",
+                    "blocks": [
+                        block("DB Bench Press"),
+                        block("Barbell Bench Press"),
+                        block("RDL"),
+                        block("Push Up"),
+                        block("Incline Press"),
+                        block("Calf Raise")
+                    ]
+                }]
+            }),
+        )
+        .await;
+    res.assert_status(200);
+    assert_eq!(res.json()["imported_sessions"], 1);
+    assert_eq!(res.json()["imported_blocks"], 6);
+
+    let find_lib = |q: &str| {
+        let s = &s;
+        let trainer = sc.trainer;
+        let q = q.to_string();
+        async move {
+            s.get_as(trainer, &format!("/api/exercises?q={}", q.replace(' ', "%20")))
+                .await
+                .json()
+        }
+    };
+    let dumbbell_bench = find_lib("Dumbbell Bench Press").await[0]["id"].as_i64().unwrap();
+    let bench = find_lib("Bench Press").await[0]["id"].as_i64().unwrap();
+    let rdl = find_lib("Romanian Deadlift").await[0]["id"].as_i64().unwrap();
+    let pushup = find_lib("Push-Up").await[0]["id"].as_i64().unwrap();
+    let incline = find_lib("Incline Bench Press").await[0]["id"].as_i64().unwrap();
+
+    let sessions = s
+        .get_as(sc.trainer, &format!("/api/sessions?user_id={}", sc.trainer))
+        .await
+        .json();
+    let sess_id = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["title"] == "TH Alias Test")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let detail = s
+        .get_as(sc.trainer, &format!("/api/sessions/{sess_id}"))
+        .await
+        .json();
+    let blocks = detail["blocks"].as_array().unwrap();
+    let names: Vec<&str> = blocks.iter().map(|b| b["exercise_name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "Dumbbell Bench Press",
+            "Bench Press",
+            "Romanian Deadlift",
+            "Push-Up",
+            "Incline Bench Press",
+            "Calf Raise"
+        ]
+    );
+    let ids: Vec<i64> = blocks.iter().map(|b| b["exercise_id"].as_i64().unwrap()).collect();
+    assert_eq!(ids[0], dumbbell_bench);
+    assert_eq!(ids[1], bench);
+    assert_eq!(ids[2], rdl);
+    assert_eq!(ids[3], pushup);
+    assert_eq!(ids[4], incline);
+    // Unmapped names still become a custom exercise.
+    let calf_id = ids[5];
+    let list_after = s.get_as(sc.trainer, "/api/exercises").await.json();
+    assert_eq!(list_after.as_array().unwrap().len(), count_before + 1);
+    let custom = list_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == calf_id)
+        .unwrap();
+    assert_eq!(custom["name"], "Calf Raise");
+    assert_eq!(custom["is_custom"], true);
+
+    // Existing legacy duplicates are merged in fresh DBs/migrations too.
+    let all = s.get_as(sc.trainer, "/api/exercises").await.json();
+    let names_all: Vec<String> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!names_all.iter().any(|n| n == "DB Bench Press"));
+    assert!(!names_all.iter().any(|n| n == "RDL"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exercise_search_matches_aliases_equipment_and_context() {
+    let s = TestServer::start().await;
+    let _ = session_on(&s, "Search Seed", "2027-03-10").await;
+
+    let names_for = |q: &str| {
+        let s = &s;
+        let q = q.to_string();
+        async move {
+            let res = s
+                .get(&format!("/api/exercises?q={}", q.replace(' ', "%20")))
+                .await
+                .json();
+            res.as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let kettle_bell = names_for("kettle bell").await;
+    assert!(kettle_bell.contains(&"Kettlebell Swing".to_string()), "{kettle_bell:?}");
+    let kettle = names_for("kettle").await;
+    assert!(kettle.contains(&"Kettlebell Swing".to_string()));
+    let bell = names_for("bell").await;
+    assert!(bell.contains(&"Kettlebell Swing".to_string()));
+    let kb = names_for("kb").await;
+    assert!(kb.contains(&"Kettlebell Swing".to_string()));
+    let db = names_for("db").await;
+    assert!(db.contains(&"Dumbbell Bench Press".to_string()));
+    let dumbbell = names_for("dumbbell").await;
+    assert!(dumbbell.contains(&"Dumbbell Bench Press".to_string()));
+    // Context/cues search.
+    let elbows = names_for("elbows").await;
+    assert!(elbows.contains(&"Plank".to_string()));
+    let hip_hinge = names_for("hip hinge").await;
+    assert!(hip_hinge.contains(&"Kettlebell Swing".to_string()));
+    // Relevance ranking: name matches should beat context/alias matches.
+    let bench_ranked = names_for("bench press").await;
+    assert_eq!(bench_ranked.first().map(String::as_str), Some("Bench Press"), "{bench_ranked:?}");
+
+    // Equipment filter.
+    let kb_equipment = s.get("/api/exercises?equipment=kettlebell").await.json();
+    assert!(kb_equipment
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["equipment"] == "kettlebell"));
+    assert!(kb_equipment
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["name"] == "Kettlebell Swing"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_exercise_management_favorites_detail_and_duplicate_guard() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+
+    // Create with context fields.
+    let created = s
+        .post_as(
+            sc.trainer,
+            "/api/exercises",
+            json!({
+                "name": "Landmine Squat Press",
+                "muscle_group": "legs",
+                "equipment": "Barbell",
+                "description": "Full-body landmine squat to press.",
+                "cues": "Squat tall, then press up and out.",
+                "keywords": "landmine, squat press",
+                "secondary_muscles": "shoulders, core"
+            }),
+        )
+        .await;
+    created.assert_status(201);
+    let ex = created.json();
+    let ex_id = ex["id"].as_i64().unwrap();
+    assert_eq!(ex["equipment"], "barbell");
+    assert_eq!(ex["description"], "Full-body landmine squat to press.");
+    assert_eq!(ex["cues"], "Squat tall, then press up and out.");
+    assert_eq!(ex["secondary_muscles"], "shoulders, core");
+    assert_eq!(ex["is_custom"], true);
+    assert_eq!(ex["created_by"], sc.trainer);
+    assert_eq!(ex["is_favorite"], false);
+
+    // Alias/normalized duplicate guard.
+    s.post_as(
+        sc.trainer,
+        "/api/exercises",
+        json!({ "name": "Kettle Bell Swing", "muscle_group": "conditioning" }),
+    )
+    .await
+    .assert_status(409);
+    s.post_as(
+        sc.trainer,
+        "/api/exercises",
+        json!({ "name": "Barbell Bench Press", "muscle_group": "chest" }),
+    )
+    .await
+    .assert_status(409);
+
+    // Search by context finds the custom exercise.
+    let found = s
+        .get_as(sc.trainer, "/api/exercises?q=squat%20tall")
+        .await
+        .json();
+    assert!(found.as_array().unwrap().iter().any(|e| e["id"] == ex_id));
+
+    // Favorite toggle + favorites filter.
+    let fav = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/exercises/{ex_id}/favorite"),
+            json!({}),
+        )
+        .await;
+    fav.assert_status(200);
+    assert_eq!(fav.json()["favorite"], true);
+    let favs = s
+        .get_as(sc.trainer, "/api/exercises?favorites=true")
+        .await
+        .json();
+    assert_eq!(favs.as_array().unwrap().len(), 1);
+    assert_eq!(favs[0]["id"], ex_id);
+    assert_eq!(favs[0]["is_favorite"], true);
+
+    // Detail endpoint includes context + history summary (empty so far).
+    let detail = s.get_as(sc.trainer, &format!("/api/exercises/{ex_id}")).await;
+    detail.assert_status(200);
+    let detail = detail.json();
+    assert_eq!(detail["name"], "Landmine Squat Press");
+    assert_eq!(detail["history"]["total_sessions"], 0);
+    assert!(detail["history"]["recent_sessions"].as_array().unwrap().is_empty());
+
+    // Another user cannot edit/delete someone else's custom exercise.
+    s.patch_as(sc.a, &format!("/api/exercises/{ex_id}"), json!({ "name": "Hacked" }))
+        .await
+        .assert_status(403);
+    s.delete_as(sc.a, &format!("/api/exercises/{ex_id}"))
+        .await
+        .assert_status(403);
+
+    // Owner can edit.
+    let updated = s
+        .patch_as(
+            sc.trainer,
+            &format!("/api/exercises/{ex_id}"),
+            json!({ "description": "Updated description", "equipment": "" }),
+        )
+        .await;
+    updated.assert_status(200);
+    assert_eq!(updated.json()["description"], "Updated description");
+    assert_eq!(updated.json()["equipment"], Value::Null);
+
+    // Owner can delete; favorite row/list cleaned up.
+    s.delete_as(sc.trainer, &format!("/api/exercises/{ex_id}"))
+        .await
+        .assert_status(204);
+    let favs = s
+        .get_as(sc.trainer, "/api/exercises?favorites=true")
+        .await
+        .json();
+    assert_eq!(favs.as_array().unwrap().len(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4048,6 +4281,103 @@ async fn builtin_templates_are_seeded_and_filterable_by_goal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_builder_metadata_targets_update_and_validation() {
+    let s = TestServer::start().await;
+    let created = s
+        .post(
+            "/api/templates",
+            json!({
+                "name": "Upper Strength Block",
+                "goal": "full_body",
+                "description": "4-week upper body strength template",
+                "duration_min": 60,
+                "level": "intermediate",
+                "tags": "upper, strength, 4 weeks",
+                "blocks": [
+                    {
+                        "exercise_name": "Bench Press",
+                        "default_sets": 4,
+                        "block_type": "strength",
+                        "target_reps": "4-6",
+                        "rest_sec": 150,
+                        "target_weight": "RPE 8",
+                        "notes": "Pause on chest",
+                        "superset_group": 1
+                    },
+                    {
+                        "exercise_name": "Bent Over Row",
+                        "default_sets": 4,
+                        "target_reps": "6-8",
+                        "rest_sec": 120,
+                        "superset_group": 1
+                    }
+                ]
+            }),
+        )
+        .await;
+    created.assert_status(201);
+    let tpl = created.json();
+    let id = tpl["id"].as_i64().unwrap();
+    assert_eq!(tpl["description"], "4-week upper body strength template");
+    assert_eq!(tpl["duration_min"], 60);
+    assert_eq!(tpl["level"], "intermediate");
+    assert_eq!(tpl["tags"], "upper, strength, 4 weeks");
+    assert_eq!(tpl["assigned_count"], 0);
+    assert_eq!(tpl["blocks"][0]["target_reps"], "4-6");
+    assert_eq!(tpl["blocks"][0]["rest_sec"], 150);
+    assert_eq!(tpl["blocks"][0]["target_weight"], "RPE 8");
+    assert_eq!(tpl["blocks"][0]["notes"], "Pause on chest");
+    assert_eq!(tpl["blocks"][0]["superset_group"], 1);
+    assert_eq!(tpl["blocks"][1]["superset_group"], 1);
+
+    // Update metadata + blocks.
+    let updated = s
+        .patch(
+            &format!("/api/templates/{id}"),
+            json!({
+                "description": "Updated description",
+                "duration_min": 75,
+                "level": "advanced",
+                "tags": "upper, advanced",
+                "blocks": [
+                    {
+                        "exercise_name": "Overhead Press",
+                        "default_sets": 5,
+                        "target_reps": "3-5",
+                        "rest_sec": 180,
+                        "target_weight": "85% 1RM",
+                        "notes": "Brace hard"
+                    }
+                ]
+            }),
+        )
+        .await;
+    updated.assert_status(200);
+    let up = updated.json();
+    assert_eq!(up["description"], "Updated description");
+    assert_eq!(up["duration_min"], 75);
+    assert_eq!(up["level"], "advanced");
+    assert_eq!(up["blocks"].as_array().unwrap().len(), 1);
+    assert_eq!(up["blocks"][0]["exercise_name"], "Overhead Press");
+    assert_eq!(up["blocks"][0]["target_weight"], "85% 1RM");
+    assert_eq!(up["blocks"][0]["rest_sec"], 180);
+
+    // Validation.
+    s.post("/api/templates", json!({ "name": "Bad level", "level": "godlike" }))
+        .await
+        .assert_status(400);
+    s.post("/api/templates", json!({ "name": "Bad duration", "duration_min": 9999 }))
+        .await
+        .assert_status(400);
+    s.post(
+        "/api/templates",
+        json!({ "name": "Bad rest", "blocks": [{ "exercise_name": "Bench Press", "rest_sec": 99999 }] }),
+    )
+    .await
+    .assert_status(400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_with_readiness_goal_and_template() {
     let s = TestServer::start().await;
     let templates = s.get("/api/templates").await.json();
@@ -4419,6 +4749,28 @@ fn assert_session_cookie(r: &AuthResponse) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_session_expires_after_30_minutes() {
+    let s = TestServer::start().await;
+    s.get("/api/sessions").await.assert_status(200);
+
+    let conn = rusqlite::Connection::open(&s.db_path).expect("open test db");
+    conn.execute(
+        "UPDATE auth_sessions SET last_seen_at = datetime('now', '-31 minutes') WHERE user_id = 1",
+        [],
+    )
+    .expect("age session");
+    s.get("/api/sessions").await.assert_status(401);
+
+    // A fresh login/activity works again.
+    conn.execute(
+        "UPDATE auth_sessions SET last_seen_at = datetime('now') WHERE user_id = 1",
+        [],
+    )
+    .expect("refresh session");
+    s.get("/api/sessions").await.assert_status(200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_register_sets_cookie_and_me_returns_user() {
     let s = TestServer::start().await;
     let bad = register(&s, "Short", "short@example.com", "1234567").await;
@@ -4543,6 +4895,72 @@ async fn auth_update_profile_and_password() {
     let upd = auth_request(&s, "PATCH", "/api/auth/me", Some(json!({ "phone": "" })), Some(&cookie), None).await;
     assert_eq!(upd.status, 200, "{}", upd.body);
     assert!(upd.json()["phone"].is_null());
+
+    let tz = auth_request(
+        &s,
+        "PATCH",
+        "/api/auth/me",
+        Some(json!({ "timezone": "Asia/Kolkata" })),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    let cur = auth_request(
+        &s,
+        "PATCH",
+        "/api/auth/me",
+        Some(json!({ "currency": "CAD" })),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(cur.status, 200, "{}", cur.body);
+    assert_eq!(cur.json()["currency"], "CAD");
+    let bad_cur = auth_request(
+        &s,
+        "PATCH",
+        "/api/auth/me",
+        Some(json!({ "currency": "CADD" })),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(bad_cur.status, 400);
+
+    assert_eq!(tz.status, 200, "{}", tz.body);
+    assert_eq!(tz.json()["timezone"], "Asia/Kolkata");
+    let bad_tz = auth_request(
+        &s,
+        "PATCH",
+        "/api/auth/me",
+        Some(json!({ "timezone": "not a timezone!" })),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(bad_tz.status, 400);
+
+    let theme = auth_request(
+        &s,
+        "PATCH",
+        "/api/auth/me",
+        Some(json!({ "theme": "dark" })),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(theme.status, 200, "{}", theme.body);
+    assert_eq!(theme.json()["theme"], "dark");
+    let bad_theme = auth_request(
+        &s,
+        "PATCH",
+        "/api/auth/me",
+        Some(json!({ "theme": "neon" })),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(bad_theme.status, 400);
 
     let empty_name = auth_request(&s, "PATCH", "/api/auth/me", Some(json!({ "name": "  " })), Some(&cookie), None).await;
     assert_eq!(empty_name.status, 400);
@@ -5128,4 +5546,2844 @@ async fn template_schedule_assign_clear_and_isolate() {
     let bob_set = auth_request(&s, "PUT", "/api/template-schedule/0", Some(json!({ "template_id": bob_tpl })), Some(&b), None).await;
     assert_eq!(bob_set.status, 200);
     assert_eq!(bob_set.json()[0]["template_name"], "Bob Split");
+}
+
+// ---------------------------------------------------------------------------
+// Workspace / membership model (coach + client, multi-coach gyms)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_lifecycle_and_scoped_coaching() {
+    let s = TestServer::start().await;
+    let coach = create_user(&s, "Coach", "coach@example.com", "client").await;
+    let client = create_user(&s, "Client", "client2@example.com", "client").await;
+    let stranger = create_user(&s, "Stranger", "stranger@example.com", "client").await;
+
+    // Every user gets a personal workspace automatically.
+    let me = s.get_as(coach, "/api/auth/me").await;
+    me.assert_status(200);
+    let workspaces = me.json()["workspaces"].as_array().unwrap().clone();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0]["kind"], "personal");
+    assert_eq!(workspaces[0]["role"], "owner");
+    assert_eq!(workspaces[0]["status"], "active");
+
+    // Any user can create a coaching workspace; identity role is untouched.
+    let created = s
+        .post_as(coach, "/api/workspaces", json!({ "name": "Coach Studio", "kind": "coaching" }))
+        .await;
+    created.assert_status(201);
+    let ws_id = created.json()["id"].as_i64().unwrap();
+    assert_eq!(created.json()["role"], "owner");
+    assert_eq!(created.json()["kind"], "coaching");
+
+    // Duplicate workspace names for the same owner are rejected.
+    s.post_as(coach, "/api/workspaces", json!({ "name": "coach studio", "kind": "gym" }))
+        .await
+        .assert_status(409);
+
+    // invite a client -> pending membership
+    let invited = s
+        .post_as(coach, &format!("/api/workspaces/{ws_id}/clients"), json!({ "email": "client2@example.com" }))
+        .await;
+    invited.assert_status(201);
+    let member_id = invited.json()["id"].as_i64().unwrap();
+    assert_eq!(invited.json()["status"], "pending");
+
+    // duplicate invite conflicts; missing email 404; stranger cannot see workspace clients
+    s.post_as(coach, &format!("/api/workspaces/{ws_id}/clients"), json!({ "email": "client2@example.com" }))
+        .await
+        .assert_status(409);
+    s.post_as(coach, &format!("/api/workspaces/{ws_id}/clients"), json!({ "email": "nobody@example.com" }))
+        .await
+        .assert_status(404);
+    s.get_as(stranger, &format!("/api/workspaces/{ws_id}/clients")).await.assert_status(403);
+
+    // Client sees the pending invite via coach links and accepts it.
+    let links = s.get_as(client, "/api/coach-links").await.json();
+    assert_eq!(links.as_array().unwrap().len(), 1);
+    assert_eq!(links[0]["relationship_id"], member_id);
+    assert_eq!(links[0]["status"], "pending");
+    s.post_as(client, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await
+        .assert_status(200);
+
+    // Client-side coaching is surfaced via coach links, not as a switchable workspace.
+    let cws = s.get_as(client, "/api/workspaces").await.json();
+    assert!(!cws.as_array().unwrap().iter().any(|w| w["id"] == ws_id));
+    let active_links = s.get_as(client, "/api/coach-links").await.json();
+    let active_link = active_links.as_array().unwrap().iter().find(|l| l["relationship_id"] == member_id).unwrap();
+    assert_eq!(active_link["status"], "active");
+
+    // Roster shows the active client.
+    let roster = s.get_as(coach, &format!("/api/workspaces/{ws_id}/clients")).await.json();
+    assert_eq!(roster.as_array().unwrap().len(), 1);
+    assert_eq!(roster[0]["id"], client);
+    assert_eq!(roster[0]["status"], "active");
+
+    // A workspace template + assignment are visible to the client.
+    let tpl = s
+        .post_as(
+            coach,
+            "/api/templates",
+            json!({
+                "name": "Studio Push",
+                "goal": "full_body",
+                "workspace_id": ws_id,
+                "blocks": [{ "exercise_name": "Bench Press", "default_sets": 3, "block_type": "strength" }]
+            }),
+        )
+        .await;
+    tpl.assert_status(201);
+    assert_eq!(tpl.json()["workspace_id"], ws_id);
+    let tpl_id = tpl.json()["id"].as_i64().unwrap();
+
+    // A coach in no shared workspace cannot use this template for a stranger.
+    s.post_as(
+        stranger,
+        "/api/templates",
+        json!({ "name": "Stolen", "workspace_id": ws_id, "blocks": [] }),
+    )
+    .await
+    .assert_status(403);
+
+    let assign = s
+        .post_as(
+            coach,
+            "/api/assignments",
+            json!({
+                "client_id": client,
+                "template_id": tpl_id,
+                "workspace_id": ws_id,
+                "scheduled_date": "2027-05-01"
+            }),
+        )
+        .await;
+    assign.assert_status(201);
+    assert_eq!(assign.json()["workspace_id"], ws_id);
+
+    let client_assignments = s
+        .get_as(client, &format!("/api/assignments?workspace_id={ws_id}"))
+        .await
+        .json();
+    assert_eq!(client_assignments.as_array().unwrap().len(), 1);
+
+    // Client can start a session from the assignment; the coach can review it.
+    let session = s
+        .post_as(
+            client,
+            "/api/sessions",
+            json!({ "title": "Studio Push", "assignment_id": assign.json()["id"] }),
+        )
+        .await;
+    session.assert_status(201);
+    let sid = session.json()["id"].as_i64().unwrap();
+
+    // Coach dashboard aggregates workspace clients and unreviewed sessions.
+    let dash = s.get_as(coach, &format!("/api/workspaces/{ws_id}/dashboard")).await;
+    dash.assert_status(200);
+    let dash = dash.json();
+    assert_eq!(dash["clients_active"], 1);
+    assert_eq!(dash["clients_pending"], 0);
+    // Unfinished sessions are not reviewable yet.
+    assert_eq!(dash["unreviewed_count"], 0);
+    assert_eq!(dash["sessions_left_this_week"], 0);
+    assert!(dash.get("unreviewed_sessions").is_none());
+    assert!(dash.get("recent_sessions").is_none());
+    assert!(dash.get("sessions_this_week").is_none());
+    assert!(dash.get("open_assignments").is_none());
+    s.get_as(stranger, &format!("/api/workspaces/{ws_id}/dashboard")).await.assert_status(403);
+    s.get_as(coach, "/api/workspaces/1/dashboard").await.assert_status(403);
+
+    // Coach cannot review an unfinished session, and it is not in the review queue.
+    s.patch_as(coach, &format!("/api/sessions/{sid}/review"), json!({ "reviewed": true }))
+        .await
+        .assert_status(400);
+    let reviews = s.get_as(coach, &format!("/api/workspaces/{ws_id}/reviews")).await;
+    reviews.assert_status(200);
+    let reviews = reviews.json();
+    assert_eq!(reviews["pending_count"], 0);
+    assert_eq!(reviews["reviewed_count"], 0);
+
+    // Finishing the session puts it in the review queue.
+    s.patch_as(client, &format!("/api/sessions/{sid}"), json!({ "finished_at": "2026-01-01 00:00:00" }))
+        .await
+        .assert_status(200);
+    let reviews = s.get_as(coach, &format!("/api/workspaces/{ws_id}/reviews")).await.json();
+    assert_eq!(reviews["pending_count"], 1);
+    assert_eq!(reviews["pending"][0]["session_id"], sid);
+    let dash = s.get_as(coach, &format!("/api/workspaces/{ws_id}/dashboard")).await.json();
+    assert_eq!(dash["unreviewed_count"], 1);
+    assert_eq!(reviews["pending"][0]["client_id"], client);
+    assert_eq!(reviews["pending"][0]["client_name"], "Client");
+    s.get_as(stranger, &format!("/api/workspaces/{ws_id}/reviews")).await.assert_status(403);
+    s.get_as(coach, "/api/workspaces/1/reviews").await.assert_status(403);
+
+    // Future sessions are never reviewable.
+    let future = s
+        .post_as(client, "/api/sessions", json!({ "title": "Future", "session_date": "2099-01-01" }))
+        .await;
+    future.assert_status(201);
+    let future_id = future.json()["id"].as_i64().unwrap();
+    s.patch_as(client, &format!("/api/sessions/{future_id}"), json!({ "finished_at": "2026-01-01 00:00:00" }))
+        .await
+        .assert_status(200);
+    s.patch_as(coach, &format!("/api/sessions/{future_id}/review"), json!({ "reviewed": true }))
+        .await
+        .assert_status(400);
+    let reviews = s.get_as(coach, &format!("/api/workspaces/{ws_id}/reviews")).await.json();
+    assert_eq!(reviews["pending_count"], 1);
+    assert!(reviews["pending"].as_array().unwrap().iter().all(|r| r["session_id"] != future_id));
+
+    let filtered = s
+        .get_as(coach, &format!("/api/sessions?user_id={client}"))
+        .await
+        .json();
+    assert!(filtered.as_array().unwrap().iter().any(|x| x["id"] == sid));
+
+    // Stranger cannot read the client's session or coach them.
+    s.get_as(stranger, &format!("/api/sessions/{sid}")).await.assert_status(404);
+    s.post_as(stranger, "/api/assignments", json!({ "client_id": client, "template_id": tpl_id, "scheduled_date": "2027-05-02" }))
+        .await
+        .assert_status(403);
+
+    // Client comment is labelled client; coach comment is labelled trainer and marks reviewed.
+    let c1 = s
+        .post_as(client, &format!("/api/sessions/{sid}/comments"), json!({ "body": "Felt strong" }))
+        .await;
+    c1.assert_status(201);
+    let coach_comment = s
+        .post_as(coach, &format!("/api/sessions/{sid}/comments"), json!({ "body": "Add 5 lb" }))
+        .await;
+    coach_comment.assert_status(201);
+    let feedback = coach_comment.json();
+    let comments = feedback["comments"].as_array().unwrap();
+    assert_eq!(comments[0]["author_role"], "client");
+    assert_eq!(comments[1]["author_role"], "trainer");
+    assert!(feedback["reviewed_at"].is_string());
+
+    // Coach comment marks the session reviewed, clearing the dashboard/review queue.
+    let dash = s.get_as(coach, &format!("/api/workspaces/{ws_id}/dashboard")).await.json();
+    assert_eq!(dash["unreviewed_count"], 0);
+    let reviews = s.get_as(coach, &format!("/api/workspaces/{ws_id}/reviews")).await.json();
+    assert_eq!(reviews["pending_count"], 0);
+    assert_eq!(reviews["reviewed_count"], 1);
+    assert!(reviews["recently_reviewed"].as_array().unwrap().iter().any(|r| r["session_id"] == sid));
+
+    // --- Item comments, grade, and overall feedback sharing ---
+    let block = s
+        .post_as(client, &format!("/api/sessions/{sid}/blocks"), json!({ "exercise_name": "Bench Press", "block_type": "strength" }))
+        .await;
+    block.assert_status(201);
+    let block_id = block.json()["id"].as_i64().unwrap();
+    let set = s
+        .post_as(client, &format!("/api/blocks/{block_id}/sets"), json!({ "weight": 135, "reps": 8 }))
+        .await;
+    set.assert_status(201);
+    let set_id = set.json()["id"].as_i64().unwrap();
+
+    // Overall feedback/grade hidden from client until explicitly shared.
+    let cfb = s.get_as(client, &format!("/api/sessions/{sid}/comments")).await.json();
+    assert_eq!(cfb["feedback_shared"], false);
+    assert!(cfb["grade"].is_null());
+    assert!(cfb["comments"].as_array().unwrap().iter().all(|c| c["author_role"] == "client"));
+
+    let grade = s
+        .patch_as(coach, &format!("/api/sessions/{sid}/review"), json!({ "grade": "good" }))
+        .await;
+    grade.assert_status(200);
+    assert_eq!(grade.json()["grade"], "good");
+    assert_eq!(grade.json()["feedback_shared"], false);
+    let cfb = s.get_as(client, &format!("/api/sessions/{sid}/comments")).await.json();
+    assert!(cfb["grade"].is_null());
+    s.patch_as(coach, &format!("/api/sessions/{sid}/review"), json!({ "grade": "invalid" }))
+        .await
+        .assert_status(400);
+
+    let shared = s
+        .patch_as(coach, &format!("/api/sessions/{sid}/review"), json!({ "feedback_shared": true }))
+        .await;
+    shared.assert_status(200);
+    assert_eq!(shared.json()["feedback_shared"], true);
+    let cfb = s.get_as(client, &format!("/api/sessions/{sid}/comments")).await.json();
+    assert_eq!(cfb["feedback_shared"], true);
+    assert_eq!(cfb["grade"], "good");
+    assert!(cfb["comments"].as_array().unwrap().iter().any(|c| c["author_role"] == "trainer"));
+
+    // Per-set / per-exercise comments are visible to both coach and client.
+    let sc = s
+        .post_as(
+            coach,
+            &format!("/api/sessions/{sid}/item-comments"),
+            json!({ "set_id": set_id, "body": "Keep elbows tucked" }),
+        )
+        .await;
+    sc.assert_status(201);
+    assert_eq!(sc.json()["author_role"], "trainer");
+    assert_eq!(sc.json()["set_id"], set_id);
+    let bc = s
+        .post_as(
+            client,
+            &format!("/api/sessions/{sid}/item-comments"),
+            json!({ "block_id": block_id, "body": "Felt good today" }),
+        )
+        .await;
+    bc.assert_status(201);
+    assert_eq!(bc.json()["author_role"], "client");
+    assert_eq!(bc.json()["block_id"], block_id);
+    let item_comments = s.get_as(client, &format!("/api/sessions/{sid}/item-comments")).await.json();
+    assert_eq!(item_comments.as_array().unwrap().len(), 2);
+    s.post_as(stranger, &format!("/api/sessions/{sid}/item-comments"), json!({ "set_id": set_id, "body": "Hack" }))
+        .await
+        .assert_status(404);
+    s.post_as(coach, &format!("/api/sessions/{sid}/item-comments"), json!({ "body": "No target" }))
+        .await
+        .assert_status(400);
+
+    // Role mutation endpoint no longer switches capabilities.
+    let bug = s
+        .patch_as(coach, "/api/auth/me", json!({ "role": "client" }))
+        .await;
+    bug.assert_status(200);
+    let ws_after = s.get_as(coach, "/api/workspaces").await.json();
+    assert!(ws_after.as_array().unwrap().iter().any(|w| w["id"] == ws_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_review_scope_filters_queues_and_counts() {
+    let s = TestServer::start().await;
+    let coach = create_user(&s, "Coach", "coach@example.com", "client").await;
+    let client = create_user(&s, "Client", "client@example.com", "client").await;
+    let stranger = create_user(&s, "Stranger", "stranger@example.com", "client").await;
+
+    let created = s
+        .post_as(coach, "/api/workspaces", json!({ "name": "Scope Studio", "kind": "coaching" }))
+        .await;
+    created.assert_status(201);
+    let ws_id = created.json()["id"].as_i64().unwrap();
+    assert_eq!(created.json()["review_scope"], "all");
+    let invited = s
+        .post_as(coach, &format!("/api/workspaces/{ws_id}/clients"), json!({ "email": "client@example.com" }))
+        .await;
+    let member_id = invited.json()["id"].as_i64().unwrap();
+    s.post_as(client, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await
+        .assert_status(200);
+
+    // Self-logged session.
+    let self_session = s
+        .post_as(client, "/api/sessions", json!({ "title": "Self Log" }))
+        .await;
+    self_session.assert_status(201);
+    let self_id = self_session.json()["id"].as_i64().unwrap();
+    s.patch_as(client, &format!("/api/sessions/{self_id}"), json!({ "finished_at": "2026-01-01 00:00:00" }))
+        .await
+        .assert_status(200);
+
+    // Coach-led session (created by coach for client).
+    let coach_session = s
+        .post_as(
+            coach,
+            "/api/sessions",
+            json!({ "title": "Coach Session", "user_id": client, "created_by": coach }),
+        )
+        .await;
+    coach_session.assert_status(201);
+    let coach_id = coach_session.json()["id"].as_i64().unwrap();
+    s.patch_as(client, &format!("/api/sessions/{coach_id}"), json!({ "finished_at": "2026-01-01 00:00:00" }))
+        .await
+        .assert_status(200);
+
+    // Default 'all' includes both.
+    let dash = s.get_as(coach, &format!("/api/workspaces/{ws_id}/dashboard")).await.json();
+    assert_eq!(dash["unreviewed_count"], 2);
+    let reviews = s.get_as(coach, &format!("/api/workspaces/{ws_id}/reviews")).await.json();
+    assert_eq!(reviews["pending_count"], 2);
+
+    // self_only -> only client-created session.
+    let patched = s
+        .patch_as(coach, &format!("/api/workspaces/{ws_id}"), json!({ "review_scope": "self_only" }))
+        .await;
+    patched.assert_status(200);
+    assert_eq!(patched.json()["review_scope"], "self_only");
+    let reviews = s.get_as(coach, &format!("/api/workspaces/{ws_id}/reviews")).await.json();
+    assert_eq!(reviews["pending_count"], 1);
+    assert_eq!(reviews["pending"][0]["session_id"], self_id);
+    let dash = s.get_as(coach, &format!("/api/workspaces/{ws_id}/dashboard")).await.json();
+    assert_eq!(dash["unreviewed_count"], 1);
+    let roster = s.get_as(coach, &format!("/api/workspaces/{ws_id}/clients")).await.json();
+    assert_eq!(roster[0]["unreviewed_sessions"], 1);
+
+    // coach_only -> only coach-created session.
+    s.patch_as(coach, &format!("/api/workspaces/{ws_id}"), json!({ "review_scope": "coach_only" }))
+        .await
+        .assert_status(200);
+    let reviews = s.get_as(coach, &format!("/api/workspaces/{ws_id}/reviews")).await.json();
+    assert_eq!(reviews["pending_count"], 1);
+    assert_eq!(reviews["pending"][0]["session_id"], coach_id);
+    let roster = s.get_as(coach, &format!("/api/workspaces/{ws_id}/clients")).await.json();
+    assert_eq!(roster[0]["unreviewed_sessions"], 1);
+
+    // Validation and authorization.
+    s.patch_as(coach, &format!("/api/workspaces/{ws_id}"), json!({ "review_scope": "nope" }))
+        .await
+        .assert_status(400);
+    s.patch_as(stranger, &format!("/api/workspaces/{ws_id}"), json!({ "review_scope": "all" }))
+        .await
+        .assert_status(403);
+    let me = s.get_as(coach, "/api/auth/me").await.json();
+    let personal = me["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["kind"] == "personal")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    s.patch_as(coach, &format!("/api/workspaces/{personal}"), json!({ "review_scope": "all" }))
+        .await
+        .assert_status(400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declined_invite_history_and_accept_again() {
+    let s = TestServer::start().await;
+    let coach = create_user(&s, "Coach", "coach@example.com", "client").await;
+    let client = create_user(&s, "Client", "client@example.com", "client").await;
+    let client2 = create_user(&s, "Client Two", "client2@example.com", "client").await;
+    let coach2 = create_user(&s, "Coach Two", "coach2@example.com", "client").await;
+
+    let ws = s
+        .post_as(coach, "/api/workspaces", json!({ "name": "Decline Studio", "kind": "coaching" }))
+        .await;
+    ws.assert_status(201);
+    let ws_id = ws.json()["id"].as_i64().unwrap();
+
+    // Client declines -> distinct 'declined' status, visible in roster + coach links.
+    let inv = s
+        .post_as(coach, &format!("/api/workspaces/{ws_id}/clients"), json!({ "email": "client@example.com" }))
+        .await;
+    inv.assert_status(201);
+    let member_id = inv.json()["id"].as_i64().unwrap();
+    let declined = s
+        .post_as(client, &format!("/api/trainer-clients/{member_id}/decline"), json!({}))
+        .await;
+    declined.assert_status(200);
+    assert_eq!(declined.json()["status"], "declined");
+
+    let roster = s.get_as(coach, &format!("/api/workspaces/{ws_id}/clients")).await.json();
+    assert_eq!(roster[0]["status"], "declined");
+    let links = s.get_as(client, "/api/coach-links").await.json();
+    assert!(links.as_array().unwrap().iter().any(|l| l["relationship_id"] == member_id && l["status"] == "declined"));
+
+    // Declining side can accept again; coach cannot accept on their behalf.
+    s.post_as(coach, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await
+        .assert_status(403);
+    let accepted = s
+        .post_as(client, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await;
+    accepted.assert_status(200);
+    assert_eq!(accepted.json()["status"], "active");
+
+    // Previously ended links (by coach/leave) cannot be self-accepted again.
+    s.post_as(client, &format!("/api/trainer-clients/{member_id}/end"), json!({}))
+        .await
+        .assert_status(200);
+    s.post_as(client, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await
+        .assert_status(403);
+
+    // Coach can re-invite a declined invite (resets to pending).
+    let inv2 = s
+        .post_as(coach, &format!("/api/workspaces/{ws_id}/clients"), json!({ "email": "client2@example.com" }))
+        .await;
+    let m2 = inv2.json()["id"].as_i64().unwrap();
+    s.post_as(client2, &format!("/api/trainer-clients/{m2}/decline"), json!({}))
+        .await
+        .assert_status(200);
+    let reinv = s
+        .post_as(coach, &format!("/api/workspaces/{ws_id}/clients"), json!({ "email": "client2@example.com" }))
+        .await;
+    reinv.assert_status(200);
+    assert_eq!(reinv.json()["status"], "pending");
+    s.post_as(client2, &format!("/api/trainer-clients/{m2}/accept"), json!({}))
+        .await
+        .assert_status(200);
+
+    // Invited coach declines; their workspace list retains the declined invite so UI can accept again.
+    let cinv = s
+        .post_as(coach, &format!("/api/workspaces/{ws_id}/coaches"), json!({ "email": "coach2@example.com" }))
+        .await;
+    cinv.assert_status(201);
+    let cm = cinv.json()["id"].as_i64().unwrap();
+    s.post_as(coach2, &format!("/api/trainer-clients/{cm}/decline"), json!({}))
+        .await
+        .assert_status(200);
+    let cws = s.get_as(coach2, "/api/workspaces").await.json();
+    assert!(cws.as_array().unwrap().iter().any(|w| w["id"] == ws_id && w["status"] == "declined"));
+    let re = s
+        .post_as(coach2, &format!("/api/trainer-clients/{cm}/accept"), json!({}))
+        .await;
+    re.assert_status(200);
+    assert_eq!(re.json()["status"], "active");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_coach_gym_membership_and_visibility() {
+    let s = TestServer::start().await;
+    let owner = create_user(&s, "Gym Owner", "owner@example.com", "client").await;
+    let coach2 = create_user(&s, "Second Coach", "coach2@example.com", "client").await;
+    create_user(&s, "Third Coach", "coach3@example.com", "client").await;
+    let client = create_user(&s, "Gym Client", "gymclient@example.com", "client").await;
+    let outsider = create_user(&s, "Outsider", "outsider@example.com", "client").await;
+
+    let gym = s
+        .post_as(owner, "/api/workspaces", json!({ "name": "Iron Gym", "kind": "gym" }))
+        .await;
+    gym.assert_status(201);
+    let gym_id = gym.json()["id"].as_i64().unwrap();
+
+    // Owner invites coach2.
+    let invite = s
+        .post_as(owner, &format!("/api/workspaces/{gym_id}/coaches"), json!({ "email": "coach2@example.com" }))
+        .await;
+    invite.assert_status(201);
+    let coach_member = invite.json()["id"].as_i64().unwrap();
+    assert_eq!(invite.json()["role"], "coach");
+    assert_eq!(invite.json()["status"], "pending");
+
+    // Coach2 sees a pending workspace invite and accepts.
+    let pending = s.get_as(coach2, "/api/workspaces").await.json();
+    assert!(pending.as_array().unwrap().iter().any(|w| w["id"] == gym_id && w["status"] == "pending"));
+    s.post_as(coach2, &format!("/api/trainer-clients/{coach_member}/accept"), json!({}))
+        .await
+        .assert_status(200);
+
+    // Coach2 (not owner) cannot invite another coach, but can invite clients.
+    s.post_as(coach2, &format!("/api/workspaces/{gym_id}/coaches"), json!({ "email": "coach3@example.com" }))
+        .await
+        .assert_status(403);
+    let client_invite = s
+        .post_as(coach2, &format!("/api/workspaces/{gym_id}/clients"), json!({ "email": "gymclient@example.com" }))
+        .await;
+    client_invite.assert_status(201);
+    let client_member = client_invite.json()["id"].as_i64().unwrap();
+
+    // Owner can also invite coach3; client accepts gym invitation.
+    s.post_as(owner, &format!("/api/workspaces/{gym_id}/coaches"), json!({ "email": "coach3@example.com" }))
+        .await
+        .assert_status(201);
+    s.post_as(client, &format!("/api/trainer-clients/{client_member}/accept"), json!({}))
+        .await
+        .assert_status(200);
+
+    // Workspace-wide visibility: owner and coach2 both see the client and their sessions.
+    for coach in [owner, coach2] {
+        let roster = s.get_as(coach, &format!("/api/workspaces/{gym_id}/clients")).await.json();
+        assert!(roster.as_array().unwrap().iter().any(|c| c["id"] == client));
+    }
+    let session = s
+        .post_as(client, "/api/sessions", json!({ "title": "Gym Leg Day" }))
+        .await;
+    session.assert_status(201);
+    let sid = session.json()["id"].as_i64().unwrap();
+    s.get_as(coach2, &format!("/api/sessions/{sid}")).await.assert_status(200);
+
+    // Any active coach in the workspace can assign/comment/review.
+    let tpl = s
+        .post_as(
+            coach2,
+            "/api/templates",
+            json!({ "name": "Gym Legs", "workspace_id": gym_id, "blocks": [{ "exercise_name": "Back Squat", "default_sets": 5, "block_type": "strength" }] }),
+        )
+        .await;
+    tpl.assert_status(201);
+    let tpl_id = tpl.json()["id"].as_i64().unwrap();
+    let assign = s
+        .post_as(
+            coach2,
+            "/api/assignments",
+            json!({ "client_id": client, "template_id": tpl_id, "workspace_id": gym_id, "scheduled_date": "2027-06-01" }),
+        )
+        .await;
+    assign.assert_status(201);
+    // Owner can also list the workspace template (shared across coaches).
+    let shared_templates = s
+        .get_as(owner, &format!("/api/templates?workspace_id={gym_id}"))
+        .await
+        .json();
+    assert!(shared_templates.as_array().unwrap().iter().any(|t| t["id"] == tpl_id));
+    s.post_as(owner, &format!("/api/sessions/{sid}/comments"), json!({ "body": "Nice depth" }))
+        .await
+        .assert_status(201);
+
+    // Outsider cannot access the gym workspace or its client data.
+    s.get_as(outsider, &format!("/api/workspaces/{gym_id}/clients")).await.assert_status(403);
+    s.get_as(outsider, &format!("/api/sessions/{sid}")).await.assert_status(404);
+    s.post_as(outsider, &format!("/api/workspaces/{gym_id}/clients"), json!({ "email": "gymclient@example.com" }))
+        .await
+        .assert_status(403);
+
+    // Members list shows owner, coaches and clients.
+    let members = s.get_as(coach2, &format!("/api/workspaces/{gym_id}/members")).await.json();
+    let roles: Vec<&str> = members.as_array().unwrap().iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles.iter().filter(|r| **r == "owner").count(), 1);
+    assert_eq!(roles.iter().filter(|r| **r == "coach").count(), 2);
+    assert_eq!(roles.iter().filter(|r| **r == "client").count(), 1);
+
+    // A client can belong to multiple coaching workspaces at once.
+    let solo = create_user(&s, "Solo Coach", "solo@example.com", "client").await;
+    let solo_ws = s
+        .post_as(solo, "/api/workspaces", json!({ "name": "Solo Coaching", "kind": "coaching" }))
+        .await;
+    solo_ws.assert_status(201);
+    let solo_ws_id = solo_ws.json()["id"].as_i64().unwrap();
+    let solo_invite = s
+        .post_as(solo, &format!("/api/workspaces/{solo_ws_id}/clients"), json!({ "email": "gymclient@example.com" }))
+        .await;
+    solo_invite.assert_status(201);
+    let solo_member = solo_invite.json()["id"].as_i64().unwrap();
+    s.post_as(client, &format!("/api/trainer-clients/{solo_member}/accept"), json!({}))
+        .await
+        .assert_status(200);
+    let cws = s.get_as(client, "/api/workspaces").await.json();
+    let active_coaching: Vec<i64> = cws
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["status"] == "active" && w["kind"] != "personal")
+        .map(|w| w["id"].as_i64().unwrap())
+        .collect();
+    assert!(active_coaching.is_empty());
+    // Both coaching relationships still appear on the client's coach list.
+    let client_links = s.get_as(client, "/api/coach-links").await.json();
+    let linked_coaches: Vec<i64> = client_links
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["status"] == "active")
+        .map(|l| l["relationship_id"].as_i64().unwrap())
+        .collect();
+    assert!(linked_coaches.contains(&client_member));
+    assert!(linked_coaches.contains(&solo_member));
+    // Both coaches can see the client.
+    s.get_as(solo, &format!("/api/workspaces/{solo_ws_id}/clients")).await.assert_status(200);
+    s.get_as(solo, &format!("/api/sessions/{sid}")).await.assert_status(200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_profile_notes_metrics_photos_report_and_billing() {
+    let s = TestServer::start().await;
+    let coach = create_user(&s, "Coach", "coach@example.com", "client").await;
+    let client = create_user(&s, "Client", "client@example.com", "client").await;
+    let stranger = create_user(&s, "Stranger", "stranger@example.com", "client").await;
+
+    let ws = s
+        .post_as(coach, "/api/workspaces", json!({ "name": "Profile Studio", "kind": "coaching" }))
+        .await;
+    let ws_id = ws.json()["id"].as_i64().unwrap();
+    let inv = s
+        .post_as(coach, &format!("/api/workspaces/{ws_id}/clients"), json!({ "email": "client@example.com" }))
+        .await;
+    let member_id = inv.json()["id"].as_i64().unwrap();
+    s.post_as(client, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await
+        .assert_status(200);
+
+    // Profile read/update/validation/authz.
+    let profile = s.get_as(coach, &format!("/api/workspaces/{ws_id}/clients/{client}/profile")).await;
+    profile.assert_status(200);
+    assert!(profile.json()["goals"].is_null());
+    let coach_cookie = s.cookie_for(coach);
+    let updated = request_with_cookie(
+        s.addr,
+        "PUT",
+        &format!("/api/workspaces/{ws_id}/clients/{client}/profile"),
+        Some(json!({
+            "phone": "555-0199",
+            "date_of_birth": "1990-05-12",
+            "address": "123 Main St",
+            "emergency_contact_name": "Jane",
+            "emergency_contact_phone": "555-0100",
+            "goals": "Build strength\nImprove mobility",
+            "tags": "strength, morning"
+        })),
+        Some(&coach_cookie),
+    )
+    .await;
+    updated.assert_status(200);
+    assert_eq!(updated.json()["goals"], "Build strength\nImprove mobility");
+    assert_eq!(updated.json()["date_of_birth"], "1990-05-12");
+    assert_eq!(updated.json()["phone"], "555-0199");
+    request_with_cookie(
+        s.addr,
+        "PUT",
+        &format!("/api/workspaces/{ws_id}/clients/{client}/profile"),
+        Some(json!({ "date_of_birth": "not-a-date" })),
+        Some(&coach_cookie),
+    )
+    .await
+    .assert_status(400);
+    s.get_as(stranger, &format!("/api/workspaces/{ws_id}/clients/{client}/profile"))
+        .await
+        .assert_status(403);
+
+    // Client can update their own personal details; visible on trainer profile.
+    let self_profile = request_with_cookie(
+        s.addr,
+        "PUT",
+        "/api/me/profile",
+        Some(json!({
+            "date_of_birth": "1988-02-03",
+            "address": "456 Client Rd",
+            "emergency_contact_name": "Mom",
+            "emergency_contact_phone": "555-0111",
+            "tags": "self-tag, evening"
+        })),
+        Some(&s.cookie_for(client)),
+    )
+    .await;
+    self_profile.assert_status(200);
+    assert_eq!(self_profile.json()["address"], "456 Client Rd");
+    let coach_view = s.get_as(coach, &format!("/api/workspaces/{ws_id}/clients/{client}/profile")).await.json();
+    assert_eq!(coach_view["address"], "456 Client Rd");
+    assert_eq!(coach_view["tags"], "self-tag, evening");
+    request_with_cookie(
+        s.addr,
+        "PUT",
+        "/api/me/profile",
+        Some(json!({ "date_of_birth": "bad-date" })),
+        Some(&s.cookie_for(client)),
+    )
+    .await
+    .assert_status(400);
+
+    // Private trainer notes CRUD.
+    let note = s
+        .post_as(coach, &format!("/api/workspaces/{ws_id}/clients/{client}/notes"), json!({ "body": "Prefers morning sessions" }))
+        .await;
+    note.assert_status(201);
+    let note_id = note.json()["id"].as_i64().unwrap();
+    let notes = s.get_as(coach, &format!("/api/workspaces/{ws_id}/clients/{client}/notes")).await.json();
+    assert_eq!(notes.as_array().unwrap().len(), 1);
+    s.get_as(stranger, &format!("/api/workspaces/{ws_id}/clients/{client}/notes"))
+        .await
+        .assert_status(403);
+    request_with_cookie(
+        s.addr,
+        "DELETE",
+        &format!("/api/workspaces/{ws_id}/clients/{client}/notes/{note_id}"),
+        None,
+        Some(&coach_cookie),
+    )
+    .await
+    .assert_status(204);
+
+    // Body metrics.
+    let metric = s
+        .post_as(
+            coach,
+            &format!("/api/workspaces/{ws_id}/clients/{client}/metrics"),
+            json!({ "recorded_on": "2026-12-20", "weight": 180.5, "weight_unit": "lb", "body_fat": 18.2, "notes": "Morning weigh-in" }),
+        )
+        .await;
+    metric.assert_status(201);
+    let metric_id = metric.json()["id"].as_i64().unwrap();
+    s.post_as(
+        coach,
+        &format!("/api/workspaces/{ws_id}/clients/{client}/metrics"),
+        json!({ "body_fat": 120 }),
+    )
+    .await
+    .assert_status(400);
+    let metrics = s.get_as(coach, &format!("/api/workspaces/{ws_id}/clients/{client}/metrics")).await.json();
+    assert_eq!(metrics.as_array().unwrap().len(), 1);
+    assert_eq!(metrics[0]["weight"], 180.5);
+    request_with_cookie(
+        s.addr,
+        "DELETE",
+        &format!("/api/workspaces/{ws_id}/clients/{client}/metrics/{metric_id}"),
+        None,
+        Some(&coach_cookie),
+    )
+    .await
+    .assert_status(204);
+
+    // Client self-entry body metrics (separate from trainer-managed endpoints).
+    let self_metric = s
+        .post_as(
+            client,
+            "/api/me/metrics",
+            json!({ "recorded_on": "2026-12-21", "weight": 179.0, "weight_unit": "lb", "body_fat": 17.5 }),
+        )
+        .await;
+    self_metric.assert_status(201);
+    let self_metric_id = self_metric.json()["id"].as_i64().unwrap();
+    let client_metrics = s.get_as(client, "/api/me/metrics").await.json();
+    assert_eq!(client_metrics.as_array().unwrap().len(), 1);
+    let coach_metrics = s.get_as(coach, "/api/me/metrics").await.json();
+    assert_eq!(coach_metrics.as_array().unwrap().len(), 0);
+    let client_cookie = s.cookie_for(client);
+    request_with_cookie(
+        s.addr,
+        "DELETE",
+        &format!("/api/me/metrics/{self_metric_id}"),
+        None,
+        Some(&client_cookie),
+    )
+    .await
+    .assert_status(204);
+
+    // Progress photo upload (raw bytes) + list + delete.
+    let photo_res = {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+        let enc_cookie = coach_cookie.replace("gym_note_session=", "");
+        let _ = enc_cookie;
+        let raw_body = b"\x89PNG\r\n\x1a\nfakeimage";
+        let req = format!(
+            "POST /api/workspaces/{ws_id}/clients/{client}/photos?taken_on=2026-12-20&notes=front HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: image/png\r\nCookie: {coach_cookie}\r\nContent-Length: {}\r\n\r\n",
+            s.addr,
+            raw_body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.write_all(raw_body).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status: u16 = text.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, text)
+    };
+    assert_eq!(photo_res.0, 201, "{}", photo_res.1);
+    let photos = s.get_as(coach, &format!("/api/workspaces/{ws_id}/clients/{client}/photos")).await.json();
+    assert_eq!(photos.as_array().unwrap().len(), 1);
+    assert_eq!(photos[0]["notes"], "front");
+    let photo_id = photos[0]["id"].as_i64().unwrap();
+    let image_status = {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+        let req = format!(
+            "GET /api/workspaces/{ws_id}/clients/{client}/photos/{photo_id} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nCookie: {coach_cookie}\r\n\r\n",
+            s.addr
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let head = String::from_utf8_lossy(&raw[..raw.len().min(256)]).to_string();
+        head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap()
+    };
+    assert_eq!(image_status, 200);
+    request_with_cookie(
+        s.addr,
+        "DELETE",
+        &format!("/api/workspaces/{ws_id}/clients/{client}/photos/{photo_id}"),
+        None,
+        Some(&coach_cookie),
+    )
+    .await
+    .assert_status(204);
+
+    // Session data for the report.
+    let session = s.post_as(client, "/api/sessions", json!({ "title": "Report Day" })).await;
+    let sid = session.json()["id"].as_i64().unwrap();
+    s.patch_as(client, &format!("/api/sessions/{sid}"), json!({ "finished_at": "2026-12-20 12:00:00" }))
+        .await
+        .assert_status(200);
+    let block = s
+        .post_as(client, &format!("/api/sessions/{sid}/blocks"), json!({ "exercise_name": "Squat", "block_type": "strength" }))
+        .await;
+    let block_id = block.json()["id"].as_i64().unwrap();
+    s.post_as(client, &format!("/api/blocks/{block_id}/sets"), json!({ "weight": 100, "reps": 5, "completed": true }))
+        .await
+        .assert_status(201);
+
+    let report = s
+        .get_as(coach, &format!("/api/workspaces/{ws_id}/clients/{client}/report?start_date=2026-12-01&end_date=2026-12-31"))
+        .await;
+    report.assert_status(200);
+    let report = report.json();
+    assert_eq!(report["client_name"], "Client");
+    assert_eq!(report["sessions_logged"], 1);
+    assert_eq!(report["completed_sets"], 1);
+    assert_eq!(report["total_volume"], 500.0);
+    s.get_as(stranger, &format!("/api/workspaces/{ws_id}/clients/{client}/report"))
+        .await
+        .assert_status(403);
+
+    // Billing: plan + subscription visible in client billing; strangers blocked.
+    let plan = s
+        .post_as(
+            coach,
+            &format!("/api/trainers/{coach}/plans"),
+            json!({ "name": "Coaching Monthly", "sessions_per_week": 3, "price_cents": 19900, "billing_interval": "monthly" }),
+        )
+        .await;
+    plan.assert_status(201);
+    let plan_id = plan.json()["id"].as_i64().unwrap();
+    s.post_as(
+        coach,
+        "/api/subscriptions",
+        json!({ "plan_id": plan_id, "client_id": client, "discount_percent": 10.0 }),
+    )
+    .await
+    .assert_status(201);
+    let billing = s.get_as(coach, &format!("/api/workspaces/{ws_id}/clients/{client}/billing")).await;
+    billing.assert_status(200);
+    let billing = billing.json();
+    assert_eq!(billing["subscriptions"][0]["plan_name"], "Coaching Monthly");
+    assert_eq!(billing["subscriptions"][0]["final_price_cents"], 17910);
+    let invoices = billing["invoices"].as_array().unwrap();
+    assert_eq!(invoices.len(), 1);
+    assert_eq!(invoices[0]["kind"], "subscription");
+    assert_eq!(invoices[0]["status"], "unpaid");
+    assert_eq!(invoices[0]["amount_cents"], 17910);
+    assert!(invoices[0]["invoice_number"].as_str().unwrap().starts_with("INV-"));
+    s.get_as(stranger, &format!("/api/workspaces/{ws_id}/clients/{client}/billing"))
+        .await
+        .assert_status(403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_goals_crud_progress_milestones_and_self_visibility() {
+    let s = TestServer::start().await;
+    let coach = create_user(&s, "Coach", "coach@example.com", "client").await;
+    let client = create_user(&s, "Client", "client@example.com", "client").await;
+    let stranger = create_user(&s, "Stranger", "stranger@example.com", "client").await;
+
+    let ws = s
+        .post_as(coach, "/api/workspaces", json!({ "name": "Goals Studio", "kind": "coaching" }))
+        .await;
+    let ws_id = ws.json()["id"].as_i64().unwrap();
+    let inv = s
+        .post_as(coach, &format!("/api/workspaces/{ws_id}/clients"), json!({ "email": "client@example.com" }))
+        .await;
+    let member_id = inv.json()["id"].as_i64().unwrap();
+    s.post_as(client, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await
+        .assert_status(200);
+
+    let exercises = s.get_as(coach, "/api/exercises?q=Bench%20Press").await.json();
+    let bench_id = exercises[0]["id"].as_i64().unwrap();
+
+    // Completed sets feeding exercise goal progress.
+    let session = s.post_as(client, "/api/sessions", json!({ "title": "Goal Day" })).await;
+    let sid = session.json()["id"].as_i64().unwrap();
+    let block = s
+        .post_as(
+            client,
+            &format!("/api/sessions/{sid}/blocks"),
+            json!({ "exercise_id": bench_id, "exercise_name": "Bench Press", "block_type": "strength" }),
+        )
+        .await;
+    let block_id = block.json()["id"].as_i64().unwrap();
+    s.post_as(client, &format!("/api/blocks/{block_id}/sets"), json!({ "weight": 135, "reps": 5, "completed": true }))
+        .await
+        .assert_status(201);
+    s.post_as(client, &format!("/api/blocks/{block_id}/sets"), json!({ "weight": 155, "reps": 3, "completed": true }))
+        .await
+        .assert_status(201);
+
+    // Validation.
+    s.post_as(
+        coach,
+        &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+        json!({ "title": "Bad metric", "metric_type": "bogus", "target_value": 10 }),
+    )
+    .await
+    .assert_status(400);
+    s.post_as(
+        coach,
+        &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+        json!({ "title": "No exercise", "metric_type": "exercise_max_weight", "target_value": 10 }),
+    )
+    .await
+    .assert_status(400);
+
+    // Strength goal with auto-progress + milestone 50.
+    let goal = s
+        .post_as(
+            coach,
+            &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+            json!({
+                "title": "Bench 200",
+                "metric_type": "exercise_max_weight",
+                "exercise_id": bench_id,
+                "start_value": 100,
+                "target_value": 200,
+                "unit": "lb",
+                "target_date": "2027-06-01"
+            }),
+        )
+        .await;
+    goal.assert_status(201);
+    let goal = goal.json();
+    let goal_id = goal["id"].as_i64().unwrap();
+    assert_eq!(goal["current_value"], 155.0);
+    assert_eq!(goal["progress_percent"], 55.0);
+    assert_eq!(goal["remaining"], 45.0);
+    assert_eq!(goal["milestones_reached"], json!([50]));
+
+    // Standard metrics: goal-current endpoint, nRM with rep target, auto baseline, baseline required.
+    let current = s
+        .get_as(
+            coach,
+            &format!("/api/workspaces/{ws_id}/clients/{client}/goal-current?metric_type=exercise_e1rm&exercise_id={bench_id}&unit=lb"),
+        )
+        .await;
+    current.assert_status(200);
+    assert!(current.json()["current_value"].as_f64().unwrap() > 150.0);
+    let nrm = s
+        .post_as(
+            coach,
+            &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+            json!({
+                "title": "Bench 5RM 150",
+                "metric_type": "exercise_nrm",
+                "exercise_id": bench_id,
+                "rep_target": 5,
+                "start_value": 100,
+                "target_value": 150,
+                "unit": "lb"
+            }),
+        )
+        .await;
+    nrm.assert_status(201);
+    assert_eq!(nrm.json()["current_value"], 135.0);
+    assert_eq!(nrm.json()["progress_percent"], 70.0);
+    assert_eq!(nrm.json()["rep_target"], 5);
+    s.post_as(
+        coach,
+        &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+        json!({ "title": "Bad nRM", "metric_type": "exercise_nrm", "exercise_id": bench_id, "target_value": 150 }),
+    )
+    .await
+    .assert_status(400);
+    // Auto baseline snapshots current value when start_value is omitted.
+    let auto = s
+        .post_as(
+            coach,
+            &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+            json!({ "title": "Auto baseline e1RM", "metric_type": "exercise_e1rm", "exercise_id": bench_id, "target_value": 250, "unit": "lb" }),
+        )
+        .await;
+    auto.assert_status(201);
+    assert_eq!(auto.json()["start_value"], auto.json()["current_value"]);
+    assert_eq!(auto.json()["progress_percent"], 0.0);
+    // No 1-rep history and no baseline supplied -> 400 (baseline required).
+    s.post_as(
+        coach,
+        &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+        json!({ "title": "Tested 1RM", "metric_type": "exercise_1rm", "exercise_id": bench_id, "target_value": 200, "unit": "lb" }),
+    )
+    .await
+    .assert_status(400);
+
+    // Complete goal snapshots achieved value.
+    let completed = s
+        .patch_as(coach, &format!("/api/workspaces/{ws_id}/clients/{client}/goals/{goal_id}"), json!({ "status": "completed" }))
+        .await;
+    completed.assert_status(200);
+    assert_eq!(completed.json()["achieved_value"], 155.0);
+    assert!(completed.json()["completed_at"].is_string());
+
+    // Body weight goal computes from latest body metric (decreasing target).
+    s.post_as(
+        coach,
+        &format!("/api/workspaces/{ws_id}/clients/{client}/metrics"),
+        json!({ "recorded_on": "2026-12-20", "weight": 180.0, "weight_unit": "lb" }),
+    )
+    .await
+    .assert_status(201);
+    let body_goal = s
+        .post_as(
+            coach,
+            &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+            json!({
+                "title": "Reach 170 lb",
+                "metric_type": "body_weight",
+                "start_value": 190,
+                "target_value": 170,
+                "unit": "lb"
+            }),
+        )
+        .await;
+    body_goal.assert_status(201);
+    let body_goal = body_goal.json();
+    assert_eq!(body_goal["current_value"], 180.0);
+    assert_eq!(body_goal["progress_percent"], 50.0);
+    assert_eq!(body_goal["milestones_reached"], json!([50]));
+
+    // Client sees own goals via /api/me/goals; strangers are blocked.
+    let my_goals = s.get_as(client, "/api/me/goals").await.json();
+    assert_eq!(my_goals.as_array().unwrap().len(), 4);
+    s.get_as(stranger, &format!("/api/workspaces/{ws_id}/clients/{client}/goals"))
+        .await
+        .assert_status(403);
+    // Workspace-level active goals (for trainer planning) include client name.
+    let ws_goals = s.get_as(coach, &format!("/api/workspaces/{ws_id}/goals")).await.json();
+    assert_eq!(ws_goals.as_array().unwrap().len(), 3);
+    assert!(ws_goals.as_array().unwrap().iter().any(|g| g["goal"]["title"] == "Reach 170 lb" && g["client_name"] == "Client"));
+    s.get_as(client, &format!("/api/workspaces/{ws_id}/goals")).await.assert_status(403);
+
+    // Delete goal; list shrinks.
+    request_with_cookie(
+        s.addr,
+        "DELETE",
+        &format!("/api/workspaces/{ws_id}/clients/{client}/goals/{goal_id}"),
+        None,
+        Some(&s.cookie_for(coach)),
+    )
+    .await
+    .assert_status(204);
+    let goals = s.get_as(coach, &format!("/api/workspaces/{ws_id}/clients/{client}/goals")).await.json();
+    assert_eq!(goals.as_array().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goal_milestones_complete_on_set_and_overdue_flags() {
+    let s = TestServer::start().await;
+    let coach = create_user(&s, "Coach", "coach@example.com", "client").await;
+    let client = create_user(&s, "Client", "client@example.com", "client").await;
+    let ws = s
+        .post_as(coach, "/api/workspaces", json!({ "name": "Milestone Studio", "kind": "coaching" }))
+        .await;
+    let ws_id = ws.json()["id"].as_i64().unwrap();
+    let inv = s
+        .post_as(coach, &format!("/api/workspaces/{ws_id}/clients"), json!({ "email": "client@example.com" }))
+        .await;
+    let member_id = inv.json()["id"].as_i64().unwrap();
+    s.post_as(client, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await
+        .assert_status(200);
+    let exercises = s.get_as(coach, "/api/exercises?q=Bench%20Press").await.json();
+    let bench_id = exercises[0]["id"].as_i64().unwrap();
+
+    let session = s.post_as(client, "/api/sessions", json!({ "title": "Milestone Day" })).await;
+    let sid = session.json()["id"].as_i64().unwrap();
+    let block = s
+        .post_as(
+            client,
+            &format!("/api/sessions/{sid}/blocks"),
+            json!({ "exercise_id": bench_id, "exercise_name": "Bench Press", "block_type": "strength" }),
+        )
+        .await;
+    let block_id = block.json()["id"].as_i64().unwrap();
+
+    let goal = s
+        .post_as(
+            coach,
+            &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+            json!({ "title": "Bench 180", "metric_type": "exercise_max_weight", "exercise_id": bench_id, "start_value": 100, "target_value": 180, "unit": "lb" }),
+        )
+        .await;
+    goal.assert_status(201);
+    let goal_id = goal.json()["id"].as_i64().unwrap();
+
+    // Completing a set past the target reaches milestones + auto-completes + notifies.
+    let set = s
+        .post_as(client, &format!("/api/blocks/{block_id}/sets"), json!({ "weight": 190, "reps": 5, "completed": true }))
+        .await;
+    set.assert_status(201);
+    let goals = s.get_as(coach, &format!("/api/workspaces/{ws_id}/clients/{client}/goals")).await.json();
+    let g = goals.as_array().unwrap().iter().find(|g| g["id"] == goal_id).unwrap();
+    assert_eq!(g["status"], "completed");
+    assert_eq!(g["achieved_value"], 190.0);
+    assert_eq!(g["progress_percent"], 100.0);
+    let notifs = s.get_as(client, "/api/notifications").await.json();
+    let kinds: Vec<&str> = notifs["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"goal_milestone"));
+    assert!(kinds.contains(&"goal_completed"));
+    let titles: Vec<String> = notifs["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["title"].as_str().unwrap().to_string())
+        .collect();
+    assert!(titles.iter().any(|t| t.starts_with("You achieved your goal")));
+    let coach_notifs = s.get_as(coach, "/api/notifications").await.json();
+    let coach_titles: Vec<String> = coach_notifs["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["title"].as_str().unwrap().to_string())
+        .collect();
+    assert!(coach_titles.iter().any(|t| t.starts_with("Client achieved goal")));
+
+    // Overdue / at-risk flags.
+    let overdue = s
+        .post_as(
+            coach,
+            &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+            json!({ "title": "Overdue", "metric_type": "exercise_max_weight", "exercise_id": bench_id, "start_value": 100, "target_value": 500, "unit": "lb", "target_date": "2020-01-01" }),
+        )
+        .await;
+    overdue.assert_status(201);
+    assert_eq!(overdue.json()["overdue"], true);
+    assert_eq!(overdue.json()["at_risk"], false);
+    let soon: String = {
+        let conn = rusqlite::Connection::open(&s.db_path).unwrap();
+        conn.query_row("SELECT date('now', '+2 days')", [], |r| r.get(0)).unwrap()
+    };
+    let at_risk = s
+        .post_as(
+            coach,
+            &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+            json!({ "title": "Soon", "metric_type": "exercise_max_weight", "exercise_id": bench_id, "start_value": 100, "target_value": 500, "unit": "lb", "target_date": soon }),
+        )
+        .await;
+    at_risk.assert_status(201);
+    assert_eq!(at_risk.json()["at_risk"], true);
+    assert_eq!(at_risk.json()["days_left"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notifications_cover_invites_assignments_reviews_comments_bookings_and_push() {
+    let s = TestServer::start().await;
+    let coach = create_user(&s, "Coach", "coach@example.com", "client").await;
+    let client = create_user(&s, "Client", "client@example.com", "client").await;
+    let stranger = create_user(&s, "Stranger", "stranger@example.com", "client").await;
+
+    let notifications = |uid: i64| {
+        let s = &s;
+        async move { s.get_as(uid, "/api/notifications").await.json() }
+    };
+
+    // Invite -> client notified; accept -> coach notified.
+    let ws = s
+        .post_as(coach, "/api/workspaces", json!({ "name": "Notify Studio", "kind": "coaching" }))
+        .await;
+    ws.assert_status(201);
+    let ws_id = ws.json()["id"].as_i64().unwrap();
+    let inv = s
+        .post_as(coach, &format!("/api/workspaces/{ws_id}/clients"), json!({ "email": "client@example.com" }))
+        .await;
+    let member_id = inv.json()["id"].as_i64().unwrap();
+    let n = notifications(client).await;
+    assert!(n["notifications"].as_array().unwrap().iter().any(|x| x["kind"] == "invite"));
+    assert!(n["unread_count"].as_i64().unwrap() >= 1);
+    s.post_as(client, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await
+        .assert_status(200);
+    let cn = notifications(coach).await;
+    assert!(cn["notifications"].as_array().unwrap().iter().any(|x| x["kind"] == "invite_response"));
+
+    // Assignment -> client notified.
+    let templates = s.get_as(coach, "/api/templates").await.json();
+    let template_id = templates[0]["id"].as_i64().unwrap();
+    s.post_as(
+        coach,
+        "/api/assignments",
+        json!({ "client_id": client, "template_id": template_id, "workspace_id": ws_id, "scheduled_date": "2027-05-01" }),
+    )
+    .await
+    .assert_status(201);
+    let n = notifications(client).await;
+    assert!(n["notifications"].as_array().unwrap().iter().any(|x| x["kind"] == "assignment"));
+
+    // Finished session with a set for per-set comments.
+    let session = s.post_as(client, "/api/sessions", json!({ "title": "Notify Day" })).await;
+    let sid = session.json()["id"].as_i64().unwrap();
+    s.patch_as(client, &format!("/api/sessions/{sid}"), json!({ "finished_at": "2026-01-01 00:00:00" }))
+        .await
+        .assert_status(200);
+    let block = s
+        .post_as(client, &format!("/api/sessions/{sid}/blocks"), json!({ "exercise_name": "Squat", "block_type": "strength" }))
+        .await;
+    let block_id = block.json()["id"].as_i64().unwrap();
+    let set = s
+        .post_as(client, &format!("/api/blocks/{block_id}/sets"), json!({ "weight": 135, "reps": 5 }))
+        .await;
+    let set_id = set.json()["id"].as_i64().unwrap();
+
+    // Per-set comment notifies client; overall coach comment stays silent until shared.
+    s.post_as(
+        coach,
+        &format!("/api/sessions/{sid}/item-comments"),
+        json!({ "set_id": set_id, "body": "Nice depth" }),
+    )
+    .await
+    .assert_status(201);
+    s.post_as(coach, &format!("/api/sessions/{sid}/comments"), json!({ "body": "Overall note" }))
+        .await
+        .assert_status(201);
+    let n = notifications(client).await;
+    assert!(n["notifications"].as_array().unwrap().iter().any(|x| x["kind"] == "item_comment"));
+    assert!(!n["notifications"].as_array().unwrap().iter().any(|x| x["kind"] == "session_comment"));
+
+    // Sharing overall feedback/grade notifies client; un-review + re-review notifies review_completed.
+    s.patch_as(coach, &format!("/api/sessions/{sid}/review"), json!({ "reviewed": false }))
+        .await
+        .assert_status(200);
+    s.patch_as(
+        coach,
+        &format!("/api/sessions/{sid}/review"),
+        json!({ "reviewed": true, "feedback_shared": true, "grade": "excellent" }),
+    )
+    .await
+    .assert_status(200);
+    let n = notifications(client).await;
+    assert!(n["notifications"].as_array().unwrap().iter().any(|x| x["kind"] == "review_completed"));
+    assert!(n["notifications"].as_array().unwrap().iter().any(|x| {
+        x["kind"] == "feedback_shared" && x["body"].as_str().unwrap_or("").contains("Excellent")
+    }));
+    // Now that overall feedback is shared, new coach session comments notify client.
+    s.post_as(coach, &format!("/api/sessions/{sid}/comments"), json!({ "body": "Shared update" }))
+        .await
+        .assert_status(201);
+    let n = notifications(client).await;
+    assert!(n["notifications"].as_array().unwrap().iter().any(|x| x["kind"] == "session_comment"));
+
+    // Booking request notifies coach; approval notifies client.
+    {
+        let conn = rusqlite::Connection::open(&s.db_path).unwrap();
+        conn.execute("UPDATE workspace_members SET calendar_shared = 1 WHERE id = ?1", [member_id])
+            .unwrap();
+    }
+    let slot = s
+        .post_as(
+            coach,
+            &format!("/api/trainers/{coach}/slots"),
+            json!({ "starts_at": "2027-01-08T09:00:00", "ends_at": "2027-01-08T10:00:00" }),
+        )
+        .await;
+    slot.assert_status(201);
+    let slot_id = slot.json()["id"].as_i64().unwrap();
+    let booking = s
+        .post_as(client, &format!("/api/slots/{slot_id}/bookings"), json!({ "client_id": client }))
+        .await;
+    booking.assert_status(201);
+    let booking_id = booking.json()["id"].as_i64().unwrap();
+    let cn = notifications(coach).await;
+    assert!(cn["notifications"].as_array().unwrap().iter().any(|x| x["kind"] == "booking_request"));
+    s.patch_as(
+        coach,
+        &format!("/api/bookings/{booking_id}"),
+        json!({ "action": "approve", "actor_id": coach }),
+    )
+    .await
+    .assert_status(200);
+    let n = notifications(client).await;
+    assert!(n["notifications"].as_array().unwrap().iter().any(|x| x["kind"] == "booking_approved"));
+
+    // Mark read / read-all / isolation.
+    let n = notifications(client).await;
+    let first_id = n["notifications"][0]["id"].as_i64().unwrap();
+    let unread = n["unread_count"].as_i64().unwrap();
+    s.patch_as(client, &format!("/api/notifications/{first_id}/read"), json!({}))
+        .await
+        .assert_status(204);
+    let n = notifications(client).await;
+    assert_eq!(n["unread_count"], unread - 1);
+    s.patch_as(stranger, &format!("/api/notifications/{first_id}/read"), json!({}))
+        .await
+        .assert_status(404);
+    s.patch_as(client, "/api/notifications/read-all", json!({}))
+        .await
+        .assert_status(204);
+    let n = notifications(client).await;
+    assert_eq!(n["unread_count"], 0);
+    let sn = notifications(stranger).await;
+    assert_eq!(sn["notifications"].as_array().unwrap().len(), 0);
+
+    // Push public key + subscribe/unsubscribe.
+    let key = s.get_as(coach, "/api/push/public-key").await;
+    key.assert_status(200);
+    assert!(!key.json()["public_key"].as_str().unwrap().is_empty());
+    s.post_as(
+        coach,
+        "/api/push/subscribe",
+        json!({ "endpoint": "https://example.invalid/push/abc", "keys": { "p256dh": "abc", "auth": "def" } }),
+    )
+    .await
+    .assert_status(204);
+    s.post_as(coach, "/api/push/unsubscribe", json!({ "endpoint": "https://example.invalid/push/abc" }))
+        .await
+        .assert_status(204);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduling_policy_self_service_cancel_reschedule_and_series() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+    share_calendar(&s, sc.links[0], true).await;
+
+    // Per-trainer policy endpoint.
+    let p = s
+        .patch_as(sc.trainer, "/api/me/booking-policy", json!({ "cancel_cutoff_hours": 24 }))
+        .await;
+    p.assert_status(200);
+    assert_eq!(p.json()["cancel_cutoff_hours"], 24);
+    s.patch_as(sc.a, "/api/me/booking-policy", json!({ "cancel_cutoff_hours": 24 }))
+        .await
+        .assert_status(403);
+    let pol = s.get_as(sc.a, &format!("/api/trainers/{}/booking-policy", sc.trainer)).await;
+    pol.assert_status(200);
+    assert_eq!(pol.json()["cancel_cutoff_hours"], 24);
+
+    // Client sessions endpoint: upcoming bookings + available slots + trainer cutoff.
+    let slot1 = make_slot(&s, sc.trainer, "2027-02-01T09:00:00", "2027-02-01T10:00:00", None).await;
+    let ms = s.get_as(sc.a, "/api/me/sessions").await;
+    ms.assert_status(200);
+    let ms = ms.json();
+    assert_eq!(ms["trainers"][0]["cancel_cutoff_hours"], 24);
+    assert!(ms["available_slots"].as_array().unwrap().iter().any(|x| x["slot_id"] == slot1));
+
+    // Calendar month range filter on available slots.
+    let ranged = s
+        .get_as(sc.a, "/api/me/sessions?from=2027-02-01&to=2027-02-01")
+        .await;
+    ranged.assert_status(200);
+    assert!(ranged.json()["available_slots"].as_array().unwrap().iter().any(|x| x["slot_id"] == slot1));
+    let other_day = s
+        .get_as(sc.a, "/api/me/sessions?from=2027-02-02&to=2027-02-02")
+        .await;
+    other_day.assert_status(200);
+    assert!(!other_day.json()["available_slots"].as_array().unwrap().iter().any(|x| x["slot_id"] == slot1));
+    s.get_as(sc.a, "/api/me/sessions?from=2027-02-02&to=2027-02-01")
+        .await
+        .assert_status(400);
+    s.get_as(sc.a, "/api/me/sessions?from=bad").await.assert_status(400);
+
+    // Client booking request still requires trainer approval.
+    let req = book(&s, slot1, json!({ "client_id": sc.a })).await;
+    req.assert_status(201);
+    assert_eq!(req.json()["status"], "pending_approval");
+    let b1 = req.json()["id"].as_i64().unwrap();
+
+    // Overlapping time for the same client is rejected; adjacent time is allowed.
+    let overlap_slot = make_slot(&s, sc.trainer, "2027-02-01T09:30:00", "2027-02-01T10:30:00", None).await;
+    book(&s, overlap_slot, json!({ "client_id": sc.a })).await.assert_status(409);
+    let adjacent_slot = make_slot(&s, sc.trainer, "2027-02-01T10:00:00", "2027-02-01T11:00:00", None).await;
+    let adjacent = book(&s, adjacent_slot, json!({ "client_id": sc.a })).await;
+    adjacent.assert_status(201);
+    let adjacent_id = adjacent.json()["id"].as_i64().unwrap();
+    s.patch_as(sc.a, &format!("/api/bookings/{adjacent_id}"), json!({ "action": "cancel", "actor_id": sc.a }))
+        .await
+        .assert_status(200);
+    act(&s, b1, "approve", sc.trainer).await.assert_status(200);
+
+    // Cancel with enough notice -> immediate canceled with reason.
+    let cancel = s
+        .patch_as(sc.a, &format!("/api/bookings/{b1}"), json!({ "action": "cancel", "actor_id": sc.a, "reason": "Sick" }))
+        .await;
+    cancel.assert_status(200);
+    assert_eq!(cancel.json()["status"], "canceled");
+    assert_eq!(cancel.json()["late_cancel"], false);
+    assert_eq!(cancel.json()["cancel_reason"], "Sick");
+
+    // Late cancellation is rejected; booking remains confirmed.
+    set_cancel_cutoff(&s, sc.trainer, 100000);
+    let slot2 = make_slot(&s, sc.trainer, "2027-02-02T09:00:00", "2027-02-02T10:00:00", None).await;
+    let b2 = trainer_book(&s, slot2, sc.trainer, sc.a).await;
+    let late = s
+        .patch_as(sc.a, &format!("/api/bookings/{b2}"), json!({ "action": "cancel", "actor_id": sc.a, "reason": "Travel" }))
+        .await;
+    late.assert_status(400);
+    assert_eq!(booking_status(b2, &s.db_path), "confirmed");
+
+    // Immediate reschedule within policy.
+    set_cancel_cutoff(&s, sc.trainer, 24);
+    let old_slot = make_slot(&s, sc.trainer, "2027-02-03T09:00:00", "2027-02-03T10:00:00", None).await;
+    let new_slot = make_slot(&s, sc.trainer, "2027-02-03T11:00:00", "2027-02-03T12:00:00", None).await;
+    let old_b = trainer_book(&s, old_slot, sc.trainer, sc.a).await;
+    let moved = book(&s, new_slot, json!({ "client_id": sc.a, "reschedule_from_booking_id": old_b })).await;
+    moved.assert_status(201);
+    assert_eq!(moved.json()["status"], "confirmed");
+    assert_eq!(booking_status(old_b, &s.db_path), "canceled");
+
+    // Late reschedule is rejected; original booking stays confirmed.
+    set_cancel_cutoff(&s, sc.trainer, 100000);
+    let old_slot2 = make_slot(&s, sc.trainer, "2027-02-04T09:00:00", "2027-02-04T10:00:00", None).await;
+    let new_slot2 = make_slot(&s, sc.trainer, "2027-02-04T11:00:00", "2027-02-04T12:00:00", None).await;
+    let old_b2 = trainer_book(&s, old_slot2, sc.trainer, sc.a).await;
+    let pending = book(&s, new_slot2, json!({ "client_id": sc.a, "reschedule_from_booking_id": old_b2 })).await;
+    pending.assert_status(400);
+    assert_eq!(booking_status(old_b2, &s.db_path), "confirmed");
+
+    // Recurring series: cancel all future occurrences.
+    set_cancel_cutoff(&s, sc.trainer, 0);
+    let rec = s
+        .post(&format!("/api/trainers/{}/recurring-bookings", sc.trainer), json!({ "client_id": sc.d, "day_of_week": 2, "start_time": "07:00", "duration_min": 60 }))
+        .await;
+    rec.assert_status(201);
+    let rec_id = rec.json()["id"].as_i64().unwrap();
+    let gen = s
+        .post(&format!("/api/trainers/{}/schedule/generate", sc.trainer), json!({ "week_start": "2027-03-01", "default_capacity": 1 }))
+        .await;
+    gen.assert_status(200);
+    let cal = trainer_calendar(&s, sc.trainer).await;
+    let series_booking: i64 = cal
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|sl| sl["bookings"].as_array().unwrap().clone())
+        .find(|b| b["client_id"] == sc.d)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let c = s
+        .patch_as(
+            sc.d,
+            &format!("/api/bookings/{series_booking}"),
+            json!({ "action": "cancel", "actor_id": sc.d, "reason": "Schedule change", "scope": "future" }),
+        )
+        .await;
+    c.assert_status(200);
+    assert_eq!(c.json()["status"], "canceled");
+    let active: i64 = {
+        let conn = rusqlite::Connection::open(&s.db_path).unwrap();
+        conn.query_row("SELECT active FROM recurring_bookings WHERE id = ?1", [rec_id], |r| r.get(0)).unwrap()
+    };
+    assert_eq!(active, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn booking_policy_advance_window_filters_and_rejects() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+    share_calendar(&s, sc.links[0], true).await;
+
+    let slot = make_slot(&s, sc.trainer, "2027-02-10T09:00:00", "2027-02-10T10:00:00", None).await;
+    let ms = s.get_as(sc.a, "/api/me/sessions").await;
+    assert!(ms.json()["available_slots"].as_array().unwrap().iter().any(|x| x["slot_id"] == slot));
+
+    // Default advance window is 365 days; trainer can tighten it.
+    let p = s
+        .patch_as(sc.trainer, "/api/me/booking-policy", json!({ "advance_booking_days": 0 }))
+        .await;
+    p.assert_status(200);
+    assert_eq!(p.json()["advance_booking_days"], 0);
+    assert_eq!(p.json()["cancel_cutoff_hours"], 24);
+    let ms = s.get_as(sc.a, "/api/me/sessions").await;
+    assert!(!ms.json()["available_slots"].as_array().unwrap().iter().any(|x| x["slot_id"] == slot));
+    book(&s, slot, json!({ "client_id": sc.a })).await.assert_status(400);
+    s.patch_as(sc.trainer, "/api/me/booking-policy", json!({ "advance_booking_days": 400 }))
+        .await
+        .assert_status(400);
+
+    // Trainer direct booking bypasses the client advance window.
+    trainer_book(&s, slot, sc.trainer, sc.a).await;
+
+    // Widening the window exposes and allows booking another far slot.
+    let slot2 = make_slot(&s, sc.trainer, "2027-02-11T09:00:00", "2027-02-11T10:00:00", None).await;
+    s.patch_as(sc.trainer, "/api/me/booking-policy", json!({ "advance_booking_days": 365 }))
+        .await
+        .assert_status(200);
+    let ms = s.get_as(sc.a, "/api/me/sessions").await;
+    assert!(ms.json()["available_slots"].as_array().unwrap().iter().any(|x| x["slot_id"] == slot2));
+    book(&s, slot2, json!({ "client_id": sc.a })).await.assert_status(201);
+}
+
+async fn open_calendar_slots_on(s: &TestServer, trainer: i64, date: &str) -> Vec<Value> {
+    let cal = s
+        .get_as(trainer, &format!("/api/trainers/{trainer}/calendar"))
+        .await
+        .json();
+    cal.as_array()
+        .unwrap()
+        .iter()
+        .filter(|slot| {
+            slot["starts_at"].as_str().unwrap().starts_with(date) && slot["status"] == "open"
+        })
+        .cloned()
+        .collect::<Vec<_>>()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_specific_discount_and_cash_etransfer_payments() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+    let plan = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/plans", sc.trainer),
+            json!({ "name": "Monthly", "sessions_per_week": 4, "price_cents": 20000 }),
+        )
+        .await;
+    plan.assert_status(201);
+    let plan_id = plan.json()["id"].as_i64().unwrap();
+    // Client-specific discount (10% then $25 off) + offline billing method.
+    let sub = s
+        .post_as(
+            sc.trainer,
+            "/api/subscriptions",
+            json!({
+                "plan_id": plan_id,
+                "client_id": sc.a,
+                "discount_percent": 10.0,
+                "discount_cents": 2500,
+                "billing_method": "etransfer"
+            }),
+        )
+        .await;
+    sub.assert_status(201);
+    assert_eq!(sub.json()["final_price_cents"], 15500);
+    assert_eq!(sub.json()["billing_method"], "etransfer");
+    let sub_id = sub.json()["id"].as_i64().unwrap();
+
+    // Trainer records a manual e-transfer payment; subscription becomes active.
+    let paid = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/subscriptions/{sub_id}/manual-payment"),
+            json!({ "method": "etransfer", "amount_cents": 15500, "note": "Sent Dec 1" }),
+        )
+        .await;
+    paid.assert_status(200);
+    assert_eq!(paid.json()["status"], "active");
+    // Client cannot record payments for themselves.
+    s.post_as(
+        sc.a,
+        &format!("/api/subscriptions/{sub_id}/manual-payment"),
+        json!({ "method": "cash" }),
+    )
+    .await
+    .assert_status(403);
+    s.post_as(
+        sc.trainer,
+        &format!("/api/subscriptions/{sub_id}/manual-payment"),
+        json!({ "method": "bitcoin" }),
+    )
+    .await
+    .assert_status(400);
+
+    let my_billing = s.get_as(sc.a, "/api/me/billing").await.json();
+    let payments = my_billing["payments"].as_array().unwrap();
+    assert_eq!(payments.len(), 1);
+    assert_eq!(payments[0]["method"], "etransfer");
+    assert_eq!(payments[0]["amount_cents"], 15500);
+    assert_eq!(payments[0]["note"], "Sent Dec 1");
+    let trainer_billing = s.get_as(sc.trainer, "/api/me/trainer-billing").await.json();
+    assert_eq!(trainer_billing["payments"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_cycle_generates_invoices_across_cycles() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+    let plan = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/plans", sc.trainer),
+            json!({ "name": "Weekly", "sessions_per_week": 2, "price_cents": 5000, "billing_interval": "weekly" }),
+        )
+        .await;
+    plan.assert_status(201);
+    let plan_id = plan.json()["id"].as_i64().unwrap();
+    let sub = s
+        .post_as(
+            sc.trainer,
+            "/api/subscriptions",
+            json!({ "plan_id": plan_id, "client_id": sc.a, "billing_method": "cash" }),
+        )
+        .await;
+    sub.assert_status(201);
+    let sub_id = sub.json()["id"].as_i64().unwrap();
+    assert!(sub.json()["billing_period_start"].is_string());
+    assert!(sub.json()["billing_period_end"].is_string());
+    let billing = s.get_as(sc.a, "/api/me/billing").await.json();
+    let invoices = billing["invoices"].as_array().unwrap();
+    assert_eq!(invoices.len(), 1);
+    assert_eq!(invoices[0]["kind"], "subscription");
+    assert_eq!(invoices[0]["amount_cents"], 5000);
+    assert_eq!(invoices[0]["status"], "unpaid");
+
+    // Simulate the cycle rolling over: push the period into the past.
+    {
+        let conn = rusqlite::Connection::open(&s.db_path).unwrap();
+        conn.execute(
+            "UPDATE subscriptions SET billing_period_start = '2026-01-01', billing_period_end = '2026-01-08',
+                    next_invoice_date = '2026-01-08' WHERE id = ?1",
+            [sub_id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM billing_invoices WHERE subscription_id = ?1", [sub_id])
+            .unwrap();
+    }
+    let billing = s.get_as(sc.a, "/api/me/billing").await.json();
+    let invoices = billing["invoices"].as_array().unwrap();
+    assert!(!invoices.is_empty());
+    let latest = invoices.iter().max_by_key(|i| i["id"].as_i64().unwrap()).unwrap();
+    assert_eq!(latest["kind"], "subscription");
+    assert_eq!(latest["amount_cents"], 5000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invoice_lists_open_history_detail_and_html_download() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+    let plan = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/plans", sc.trainer),
+            json!({ "name": "Monthly", "sessions_per_week": 2, "price_cents": 10000 }),
+        )
+        .await;
+    plan.assert_status(201);
+    let plan_id = plan.json()["id"].as_i64().unwrap();
+    let sub = s
+        .post_as(
+            sc.trainer,
+            "/api/subscriptions",
+            json!({ "plan_id": plan_id, "client_id": sc.a, "billing_method": "cash" }),
+        )
+        .await;
+    sub.assert_status(201);
+    let sub_id = sub.json()["id"].as_i64().unwrap();
+    let client_open = s.get_as(sc.a, "/api/me/invoices?status=open&page=1&limit=10").await;
+    client_open.assert_status(200);
+    let body = client_open.json();
+    assert_eq!(body["total"], 1);
+    let invoice_id = body["items"][0]["id"].as_i64().unwrap();
+    assert_eq!(body["items"][0]["kind"], "subscription");
+    assert_eq!(body["items"][0]["status"], "unpaid");
+    // History is empty while unpaid.
+    let history = s.get_as(sc.a, "/api/me/invoices?status=history").await.json();
+    assert_eq!(history["total"], 0);
+    // Trainer filtered list + detail + html document.
+    let trainer_list = s
+        .get_as(sc.trainer, &format!("/api/trainer/invoices?client_id={}&status=open", sc.a))
+        .await
+        .json();
+    assert_eq!(trainer_list["total"], 1);
+    let detail = s.get_as(sc.a, &format!("/api/invoices/{invoice_id}")).await;
+    detail.assert_status(200);
+    assert_eq!(detail.json()["trainer_name"], "Coach");
+    assert_eq!(detail.json()["client_name"], "Client a");
+    assert_eq!(detail.json()["amount_cents"], 10000);
+    let html = s.get_as(sc.a, &format!("/api/invoices/{invoice_id}/html")).await;
+    html.assert_status(200);
+    assert!(html.body.contains("Amount due"));
+    assert!(html.body.contains("INV-"));
+    // Other users cannot view the invoice.
+    s.get_as(sc.b, &format!("/api/invoices/{invoice_id}")).await.assert_status(403);
+    // Paying it moves it to history with paid_at.
+    let paid = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/subscriptions/{sub_id}/manual-payment"),
+            json!({ "method": "cash", "paid_at": "2026-12-01T09:30" }),
+        )
+        .await;
+    paid.assert_status(200);
+    let open_after = s.get_as(sc.a, "/api/me/invoices?status=open").await.json();
+    assert_eq!(open_after["total"], 0);
+    let history_after = s.get_as(sc.a, "/api/me/invoices?status=history").await.json();
+    assert_eq!(history_after["total"], 1);
+    assert_eq!(history_after["items"][0]["status"], "paid");
+    assert_eq!(history_after["items"][0]["paid_at"], "2026-12-01 09:30:00");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invoice_line_items_tax_settings_inclusive_and_exclusive() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+    let cookie = s.cookie_for(sc.trainer);
+    let tax = request_with_cookie(
+        s.addr,
+        "PUT",
+        "/api/me/tax-settings",
+        Some(json!({ "tax_label": "GST", "tax_rate_percent": 5.0, "tax_inclusive": false, "tax_number": "GST-123" })),
+        Some(&cookie),
+    )
+    .await;
+    tax.assert_status(200);
+    assert_eq!(tax.json()["tax_label"], "GST");
+    s.get_as(sc.a, "/api/me/tax-settings").await.assert_status(403);
+    let bad_tax = request_with_cookie(
+        s.addr,
+        "PUT",
+        "/api/me/tax-settings",
+        Some(json!({ "tax_rate_percent": 150.0 })),
+        Some(&cookie),
+    )
+    .await;
+    bad_tax.assert_status(400);
+
+    // Subscription invoice: base 10000, 10% discount -> 9000, 5% tax -> 9450.
+    let plan = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/plans", sc.trainer),
+            json!({ "name": "Monthly", "sessions_per_week": 2, "price_cents": 10000 }),
+        )
+        .await;
+    plan.assert_status(201);
+    let plan_id = plan.json()["id"].as_i64().unwrap();
+    let sub = s
+        .post_as(
+            sc.trainer,
+            "/api/subscriptions",
+            json!({ "plan_id": plan_id, "client_id": sc.a, "discount_percent": 10.0 }),
+        )
+        .await;
+    sub.assert_status(201);
+    let inv_list = s.get_as(sc.a, "/api/me/invoices?status=open").await.json();
+    let inv_id = inv_list["items"][0]["id"].as_i64().unwrap();
+    assert_eq!(inv_list["items"][0]["subtotal_cents"], 10000);
+    assert_eq!(inv_list["items"][0]["discount_cents"], 1000);
+    assert_eq!(inv_list["items"][0]["tax_rate_percent"], 5.0);
+    assert_eq!(inv_list["items"][0]["tax_cents"], 450);
+    assert_eq!(inv_list["items"][0]["tax_label"], "GST");
+    assert_eq!(inv_list["items"][0]["amount_cents"], 9450);
+    let detail = s.get_as(sc.a, &format!("/api/invoices/{inv_id}")).await.json();
+    let lines = detail["line_items"].as_array().unwrap();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["kind"], "plan");
+    assert_eq!(lines[0]["amount_cents"], 10000);
+    assert_eq!(lines[1]["kind"], "discount");
+    assert_eq!(lines[1]["amount_cents"], -1000);
+    assert_eq!(detail["tax_number"], "GST-123");
+    let html = s.get_as(sc.a, &format!("/api/invoices/{inv_id}/html")).await;
+    assert!(html.body.contains("GST"));
+    assert!(html.body.contains("Discount"));
+
+    // Ad-hoc invoice with custom line items: 2 x 1000 = 2000 + 5% tax = 2100.
+    let adhoc = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-invoices",
+            json!({
+                "client_id": sc.a,
+                "line_items": [{ "description": "Extra session", "quantity": 2, "unit_amount_cents": 1000 }],
+                "due_date": "2027-02-01"
+            }),
+        )
+        .await;
+    adhoc.assert_status(200);
+    assert_eq!(adhoc.json()["subtotal_cents"], 2000);
+    assert_eq!(adhoc.json()["tax_cents"], 100);
+    assert_eq!(adhoc.json()["amount_cents"], 2100);
+    let adhoc_detail = s
+        .get_as(sc.trainer, &format!("/api/invoices/{}", adhoc.json()["id"]))
+        .await
+        .json();
+    assert_eq!(adhoc_detail["line_items"][0]["description"], "Extra session");
+    assert_eq!(adhoc_detail["line_items"][0]["quantity"], 2.0);
+
+    // Tax-inclusive: switch to 13% inclusive, 11300 invoice -> tax 1300, total 11300.
+    request_with_cookie(
+        s.addr,
+        "PUT",
+        "/api/me/tax-settings",
+        Some(json!({ "tax_label": "HST", "tax_rate_percent": 13.0, "tax_inclusive": true })),
+        Some(&cookie),
+    )
+    .await
+    .assert_status(200);
+    let inclusive = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-invoices",
+            json!({ "client_id": sc.a, "amount_cents": 11300 }),
+        )
+        .await;
+    inclusive.assert_status(200);
+    assert_eq!(inclusive.json()["tax_cents"], 1300);
+    assert_eq!(inclusive.json()["amount_cents"], 11300);
+    assert_eq!(inclusive.json()["tax_inclusive"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invoice_business_details_tax_override_and_apply_to_open() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+    let cookie = s.cookie_for(sc.trainer);
+
+    // Business + tax settings persist and fall back correctly.
+    let tax = request_with_cookie(
+        s.addr,
+        "PUT",
+        "/api/me/tax-settings",
+        Some(json!({
+            "tax_label": "GST",
+            "tax_rate_percent": 5.0,
+            "tax_inclusive": false,
+            "tax_number": "GST-999",
+            "business_name": "Iron Coach Fitness",
+            "business_email": "billing@ironcoach.test",
+            "business_phone": "555-0100",
+            "business_address": "123 Gym St\nToronto, ON"
+        })),
+        Some(&cookie),
+    )
+    .await;
+    tax.assert_status(200);
+    let saved = s.get_as(sc.trainer, "/api/me/tax-settings").await.json();
+    assert_eq!(saved["business_name"], "Iron Coach Fitness");
+    assert_eq!(saved["business_address"], "123 Gym St\nToronto, ON");
+
+    // Standard invoice: 100 x 100.00 + 5% tax = 10500, seller snapshot + full HTML layout.
+    let inv1 = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-invoices",
+            json!({ "client_id": sc.a, "amount_cents": 10000, "description": "January coaching" }),
+        )
+        .await;
+    inv1.assert_status(200);
+    let inv1_id = inv1.json()["id"].as_i64().unwrap();
+    assert_eq!(inv1.json()["tax_cents"], 500);
+    assert_eq!(inv1.json()["amount_cents"], 10500);
+    let detail = s.get_as(sc.a, &format!("/api/invoices/{inv1_id}")).await.json();
+    assert_eq!(detail["trainer_name"], "Iron Coach Fitness");
+    assert_eq!(detail["trainer_email"], "billing@ironcoach.test");
+    assert_eq!(detail["trainer_phone"], "555-0100");
+    assert_eq!(detail["trainer_address"], "123 Gym St\nToronto, ON");
+    assert!(detail["client_email"].as_str().unwrap().contains('@'));
+    let html = s.get_as(sc.a, &format!("/api/invoices/{inv1_id}/html")).await;
+    assert!(html.body.contains("Iron Coach Fitness"));
+    assert!(html.body.contains("123 Gym St"));
+    assert!(html.body.contains("Bill to"));
+    assert!(html.body.contains("Invoice number"));
+    assert!(html.body.contains("GST (5%, added)"));
+    assert!(html.body.contains("Amount due"));
+    assert!(html.body.contains("Thank you for your business"));
+
+    // Per-invoice tax override: 13% HST exclusive on 10000 -> 1300 tax, 11300 total.
+    let inv2 = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-invoices",
+            json!({
+                "client_id": sc.a,
+                "amount_cents": 10000,
+                "tax_rate_percent": 13.0,
+                "tax_label": "HST",
+                "tax_inclusive": false
+            }),
+        )
+        .await;
+    inv2.assert_status(200);
+    let inv2_id = inv2.json()["id"].as_i64().unwrap();
+    assert_eq!(inv2.json()["tax_rate_percent"], 13.0);
+    assert_eq!(inv2.json()["tax_label"], "HST");
+    assert_eq!(inv2.json()["tax_cents"], 1300);
+    assert_eq!(inv2.json()["amount_cents"], 11300);
+
+    // Explicit 0% override creates a tax-free invoice.
+    let inv3 = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-invoices",
+            json!({ "client_id": sc.a, "amount_cents": 5000, "tax_rate_percent": 0.0 }),
+        )
+        .await;
+    inv3.assert_status(200);
+    let inv3_id = inv3.json()["id"].as_i64().unwrap();
+    assert_eq!(inv3.json()["tax_cents"], 0);
+    assert_eq!(inv3.json()["amount_cents"], 5000);
+
+    // Paid invoice must not be touched by apply-tax.
+    let paid_inv = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-invoices",
+            json!({ "client_id": sc.a, "amount_cents": 2000, "tax_rate_percent": 0.0 }),
+        )
+        .await;
+    let paid_id = paid_inv.json()["id"].as_i64().unwrap();
+    s.post_as(
+        sc.trainer,
+        "/api/manual-payments",
+        json!({ "client_id": sc.a, "invoice_id": paid_id, "amount_cents": 2000, "method": "cash" }),
+    )
+    .await
+    .assert_status(200);
+
+    // Apply current tax settings (GST 5% exclusive) to open invoices.
+    s.post_as(sc.a, "/api/trainer/invoices/apply-tax", json!({}))
+        .await
+        .assert_status(403);
+    let applied = s
+        .post_as(sc.trainer, "/api/trainer/invoices/apply-tax", json!({}))
+        .await;
+    applied.assert_status(200);
+    assert_eq!(applied.json()["updated"], 3);
+    assert_eq!(applied.json()["tax_cents_added"], 500 + 500 + 250);
+
+    let inv3_detail = s.get_as(sc.trainer, &format!("/api/invoices/{inv3_id}")).await.json();
+    assert_eq!(inv3_detail["tax_rate_percent"], 5.0);
+    assert_eq!(inv3_detail["tax_label"], "GST");
+    assert_eq!(inv3_detail["tax_cents"], 250);
+    assert_eq!(inv3_detail["amount_cents"], 5250);
+    let inv2_detail = s.get_as(sc.trainer, &format!("/api/invoices/{inv2_id}")).await.json();
+    assert_eq!(inv2_detail["tax_rate_percent"], 5.0);
+    assert_eq!(inv2_detail["tax_cents"], 500);
+    assert_eq!(inv2_detail["amount_cents"], 10500);
+    let paid_detail = s.get_as(sc.trainer, &format!("/api/invoices/{paid_id}")).await.json();
+    assert_eq!(paid_detail["tax_cents"], 0);
+    assert_eq!(paid_detail["amount_cents"], 2000);
+    assert_eq!(paid_detail["status"], "paid");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unapplied_credit_auto_applies_to_open_invoices() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+
+    // Record a payment with no invoices -> fully unapplied credit.
+    let credit = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-payments",
+            json!({ "client_id": sc.a, "amount_cents": 30000, "method": "cash", "note": "prepaid" }),
+        )
+        .await;
+    credit.assert_status(200);
+    assert_eq!(credit.json()["allocated_cents"], 0);
+    assert_eq!(credit.json()["unallocated_cents"], 30000);
+    let billing = s.get_as(sc.a, "/api/me/billing").await.json();
+    assert_eq!(
+        billing["payments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["invoice_id"].is_null())
+            .count(),
+        1
+    );
+
+    // New invoices consume credit oldest-first: paid, paid, partial, unpaid.
+    let inv1 = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-invoices",
+            json!({ "client_id": sc.a, "amount_cents": 10000, "due_date": "2027-03-01" }),
+        )
+        .await;
+    inv1.assert_status(200);
+    let inv1_id = inv1.json()["id"].as_i64().unwrap();
+    assert_eq!(inv1.json()["status"], "paid");
+    assert_eq!(inv1.json()["amount_paid_cents"], 10000);
+    assert!(inv1.json()["paid_at"].is_string());
+
+    let inv2 = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-invoices",
+            json!({ "client_id": sc.a, "amount_cents": 15000, "due_date": "2027-03-02" }),
+        )
+        .await;
+    inv2.assert_status(200);
+    let inv2_id = inv2.json()["id"].as_i64().unwrap();
+    assert_eq!(inv2.json()["status"], "paid");
+    assert_eq!(inv2.json()["amount_paid_cents"], 15000);
+
+    let inv3 = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-invoices",
+            json!({ "client_id": sc.a, "amount_cents": 8000, "due_date": "2027-03-03" }),
+        )
+        .await;
+    inv3.assert_status(200);
+    let inv3_id = inv3.json()["id"].as_i64().unwrap();
+    assert_eq!(inv3.json()["status"], "partial");
+    assert_eq!(inv3.json()["amount_paid_cents"], 5000);
+    assert!(inv3.json()["paid_at"].is_null());
+
+    let inv4 = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-invoices",
+            json!({ "client_id": sc.a, "amount_cents": 4000, "due_date": "2027-03-04" }),
+        )
+        .await;
+    inv4.assert_status(200);
+    let inv4_id = inv4.json()["id"].as_i64().unwrap();
+    assert_eq!(inv4.json()["status"], "unpaid");
+    assert_eq!(inv4.json()["amount_paid_cents"], 0);
+
+    // All credit is now linked to invoices; no unapplied rows remain.
+    let billing = s.get_as(sc.a, "/api/me/billing").await.json();
+    let payments = billing["payments"].as_array().unwrap();
+    assert_eq!(payments.len(), 3);
+    assert!(payments.iter().all(|p| !p["invoice_id"].is_null()));
+    let linked_total: i64 = payments.iter().map(|p| p["amount_cents"].as_i64().unwrap()).sum();
+    assert_eq!(linked_total, 30000);
+
+    // Detail endpoints reflect allocation.
+    let d3 = s.get_as(sc.a, &format!("/api/invoices/{inv3_id}")).await.json();
+    assert_eq!(d3["amount_paid_cents"], 5000);
+    assert_eq!(d3["status"], "partial");
+    let d1 = s.get_as(sc.a, &format!("/api/invoices/{inv1_id}")).await.json();
+    assert_eq!(d1["status"], "paid");
+    let _ = inv2_id;
+
+    // New payment auto-applies to oldest open invoice (inv3 has 3000 remaining).
+    let p2 = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-payments",
+            json!({ "client_id": sc.a, "amount_cents": 1000, "method": "etransfer" }),
+        )
+        .await;
+    p2.assert_status(200);
+    assert_eq!(p2.json()["allocated_cents"], 1000);
+    let d3 = s.get_as(sc.a, &format!("/api/invoices/{inv3_id}")).await.json();
+    assert_eq!(d3["amount_paid_cents"], 6000);
+    assert_eq!(d3["status"], "partial");
+    let d4 = s.get_as(sc.a, &format!("/api/invoices/{inv4_id}")).await.json();
+    assert_eq!(d4["amount_paid_cents"], 0);
+
+    // Manual apply-credit endpoint: trainers only, per-client/all, no-op when nothing unapplied.
+    s.post_as(sc.a, "/api/trainer/credit/apply", json!({}))
+        .await
+        .assert_status(403);
+    s.post_as(sc.b, "/api/trainer/credit/apply", json!({}))
+        .await
+        .assert_status(403);
+    let apply_none = s
+        .post_as(sc.trainer, "/api/trainer/credit/apply", json!({ "client_id": sc.a }))
+        .await;
+    apply_none.assert_status(200);
+    assert_eq!(apply_none.json()["allocated_cents"], 0);
+    let apply_all = s
+        .post_as(sc.trainer, "/api/trainer/credit/apply", json!({}))
+        .await;
+    apply_all.assert_status(200);
+    assert_eq!(apply_all.json()["allocated_cents"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_invoices_partial_payments_and_receipts_state() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+    let inv = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-invoices",
+            json!({
+                "client_id": sc.a,
+                "amount_cents": 200000,
+                "description": "December coaching",
+                "due_date": "2027-01-15"
+            }),
+        )
+        .await;
+    inv.assert_status(200);
+    let inv_json = inv.json();
+    let inv_id = inv_json["id"].as_i64().unwrap();
+    assert_eq!(inv_json["kind"], "manual");
+    assert_eq!(inv_json["status"], "unpaid");
+    assert_eq!(inv_json["amount_paid_cents"], 0);
+    assert!(inv_json["invoice_number"].as_str().unwrap().starts_with("INV-"));
+
+    // Partial e-transfer payment updates invoice to partial.
+    let p1 = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-payments",
+            json!({ "client_id": sc.a, "amount_cents": 50000, "method": "etransfer", "note": "first transfer" }),
+        )
+        .await;
+    p1.assert_status(200);
+    assert_eq!(p1.json()["allocated_cents"], 50000);
+    let inv_row = s.get_as(sc.a, "/api/me/billing").await.json();
+    let invoice = inv_row["invoices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == inv_id)
+        .unwrap();
+    assert_eq!(invoice["status"], "partial");
+    assert_eq!(invoice["amount_paid_cents"], 50000);
+
+    // Remaining payment against invoice marks paid and clears balance.
+    let p2 = s
+        .post_as(
+            sc.trainer,
+            "/api/manual-payments",
+            json!({ "client_id": sc.a, "invoice_id": inv_id, "amount_cents": 150000, "method": "cash", "paid_at": "2026-12-01T09:30" }),
+        )
+        .await;
+    p2.assert_status(200);
+    assert_eq!(p2.json()["allocated_cents"], 150000);
+    assert_eq!(p2.json()["unallocated_cents"], 0);
+    let inv_row = s.get_as(sc.a, "/api/me/billing").await.json();
+    let invoice = inv_row["invoices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == inv_id)
+        .unwrap();
+    assert_eq!(invoice["status"], "paid");
+    assert_eq!(invoice["amount_paid_cents"], 200000);
+    assert_eq!(invoice["paid_at"], "2026-12-01 09:30:00");
+
+    // Payments linked to invoice show up in client and trainer billing.
+    assert_eq!(inv_row["payments"].as_array().unwrap().len(), 2);
+    assert_eq!(inv_row["payments"][0]["invoice_id"], inv_id);
+    assert_eq!(inv_row["payments"][0]["paid_at"], "2026-12-01 09:30:00");
+    // Client cannot create invoices or record manual payments.
+    s.post_as(sc.a, "/api/manual-invoices", json!({ "client_id": sc.a, "amount_cents": 100 }))
+        .await
+        .assert_status(403);
+    s.post_as(sc.a, "/api/manual-payments", json!({ "client_id": sc.a, "amount_cents": 100, "method": "cash" }))
+        .await
+        .assert_status(403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_self_booking_requires_active_plan_and_weekly_quota() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+    share_calendar(&s, sc.links[0], true).await;
+    share_calendar(&s, sc.links[1], true).await;
+    let plan = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/plans", sc.trainer),
+            json!({ "name": "1x/week", "sessions_per_week": 1, "price_cents": 8000 }),
+        )
+        .await;
+    plan.assert_status(201);
+    let plan_id = plan.json()["id"].as_i64().unwrap();
+    let slot1 = make_slot(&s, sc.trainer, "2027-02-22T09:00:00", "2027-02-22T10:00:00", Some(2)).await;
+    let slot2 = make_slot(&s, sc.trainer, "2027-02-23T09:00:00", "2027-02-23T10:00:00", Some(2)).await;
+
+    // Trainer has active plans -> client without subscription cannot self-book.
+    s.post_as(sc.a, &format!("/api/slots/{slot1}/bookings"), json!({ "client_id": sc.a }))
+        .await
+        .assert_status(400);
+
+    let sub = s
+        .post_as(sc.trainer, "/api/subscriptions", json!({ "plan_id": plan_id, "client_id": sc.a }))
+        .await;
+    sub.assert_status(201);
+    let first = s
+        .post_as(sc.a, &format!("/api/slots/{slot1}/bookings"), json!({ "client_id": sc.a }))
+        .await;
+    first.assert_status(201);
+    // Weekly quota (1/week) reached -> second self-booking rejected.
+    s.post_as(sc.a, &format!("/api/slots/{slot2}/bookings"), json!({ "client_id": sc.a }))
+        .await
+        .assert_status(400);
+    // Trainer can still book manually.
+    let manual = book(&s, slot2, json!({ "client_id": sc.a, "booked_by": sc.trainer })).await;
+    manual.assert_status(201);
+    // Unsubscribed client b is rejected.
+    s.post_as(sc.b, &format!("/api/slots/{slot2}/bookings"), json!({ "client_id": sc.b }))
+        .await
+        .assert_status(400);
+
+    let my_billing = s.get_as(sc.a, "/api/me/billing").await;
+    my_billing.assert_status(200);
+    assert_eq!(my_billing.json()["subscriptions"].as_array().unwrap().len(), 1);
+    let trainer_billing = s.get_as(sc.trainer, "/api/me/trainer-billing").await;
+    trainer_billing.assert_status(200);
+    assert_eq!(trainer_billing.json()["subscriptions"].as_array().unwrap().len(), 1);
+    s.get_as(sc.a, "/api/me/trainer-billing").await.assert_status(403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trainer_plans_and_connected_stripe_settings() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+
+    // Plan supports 1:1/group + group size.
+    let plan = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/plans", sc.trainer),
+            json!({
+                "name": "Small Group 4x",
+                "sessions_per_week": 4,
+                "price_cents": 12000,
+                "billing_interval": "monthly",
+                "session_type": "group",
+                "group_size": 4
+            }),
+        )
+        .await;
+    plan.assert_status(201);
+    assert_eq!(plan.json()["session_type"], "group");
+    assert_eq!(plan.json()["group_size"], 4);
+    let plan_id = plan.json()["id"].as_i64().unwrap();
+    s.post_as(
+        sc.trainer,
+        &format!("/api/trainers/{}/plans", sc.trainer),
+        json!({ "name": "Bad", "sessions_per_week": 1, "price_cents": 100, "session_type": "group", "group_size": 0 }),
+    )
+    .await
+    .assert_status(400);
+    // Stripe settings: masked response, trainer-only, checkout blocked until connected.
+    let initial = s.get_as(sc.trainer, "/api/me/payment-settings").await;
+    initial.assert_status(200);
+    assert_eq!(initial.json()["configured"], false);
+    let sub = s
+        .post_as(
+            sc.trainer,
+            "/api/subscriptions",
+            json!({ "plan_id": plan_id, "client_id": sc.a }),
+        )
+        .await;
+    sub.assert_status(201);
+    let sub_id = sub.json()["id"].as_i64().unwrap();
+    let updated = s
+        .patch_as(sc.trainer, &format!("/api/trainer-plans/{plan_id}"), json!({ "active": false }))
+        .await;
+    updated.assert_status(200);
+    assert_eq!(updated.json()["active"], false);
+    s.post_as(
+        sc.trainer,
+        &format!("/api/subscriptions/{sub_id}/checkout"),
+        json!({ "success_url": "http://localhost:3000/", "cancel_url": "http://localhost:3000/" }),
+    )
+    .await
+    .assert_status(400);
+    s.get_as(sc.a, "/api/me/payment-settings").await.assert_status(403);
+    let saved = s
+        .patch_as(
+            sc.trainer,
+            "/api/me/payment-settings",
+            json!({
+                "stripe_secret_key": "sk_test_123456789",
+                "stripe_publishable_key": "pk_test_abc",
+                "stripe_webhook_secret": "whsec_test"
+            }),
+        )
+        .await;
+    // PUT is the route; PATCH should not be allowed.
+    assert_eq!(saved.status, 405);
+    let saved = request_with_cookie(
+        s.addr,
+        "PUT",
+        "/api/me/payment-settings",
+        Some(json!({
+            "stripe_secret_key": "sk_test_123456789",
+            "stripe_publishable_key": "pk_test_abc",
+            "stripe_webhook_secret": "whsec_test"
+        })),
+        Some(&s.cookie_for(sc.trainer)),
+    )
+    .await;
+    saved.assert_status(200);
+    assert_eq!(saved.json()["configured"], true);
+    assert_eq!(saved.json()["publishable_key"], "pk_test_abc");
+    assert_eq!(saved.json()["secret_key_last4"], "6789");
+    assert!(saved.json().get("stripe_secret_key").is_none());
+    let settings = s.get_as(sc.trainer, "/api/me/payment-settings").await;
+    settings.assert_status(200);
+    assert_eq!(settings.json()["configured"], true);
+    assert_eq!(settings.json()["webhook_configured"], true);
+
+    // Webhook requires a valid signature.
+    s.post(&format!("/api/payments/stripe/webhook/{}", sc.trainer), json!({ "type": "noop" }))
+        .await
+        .assert_status(400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduling_times_stored_utc_and_localized_per_user_timezone() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+    s.patch_as(sc.trainer, "/api/auth/me", json!({ "timezone": "America/New_York" }))
+        .await
+        .assert_status(200);
+    s.patch_as(sc.a, "/api/auth/me", json!({ "timezone": "Asia/Kolkata" }))
+        .await
+        .assert_status(200);
+    share_calendar(&s, sc.links[0], true).await;
+
+    // Trainer creates 09:00–10:00 New York time on Feb 1 2027 (EST = UTC-5).
+    let created = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/slots", sc.trainer),
+            json!({ "starts_at": "2027-02-01T09:00:00", "ends_at": "2027-02-01T10:00:00" }),
+        )
+        .await;
+    created.assert_status(201);
+    let slot_id = created.json()["id"].as_i64().unwrap();
+    assert_eq!(created.json()["starts_at"], "2027-02-01T09:00:00");
+
+    let stored: (String, String) = {
+        let conn = rusqlite::Connection::open(&s.db_path).unwrap();
+        conn.query_row(
+            "SELECT starts_at, ends_at FROM trainer_slots WHERE id = ?1",
+            [slot_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(stored.0, "2027-02-01T14:00:00");
+    assert_eq!(stored.1, "2027-02-01T15:00:00");
+
+    // Client in Kolkata (UTC+5:30) sees 19:30–20:30 on the same date.
+    let ms = s.get_as(sc.a, "/api/me/sessions").await.json();
+    let avail = ms["available_slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["slot_id"] == slot_id)
+        .unwrap();
+    assert_eq!(avail["starts_at"], "2027-02-01T19:30:00");
+    assert_eq!(avail["ends_at"], "2027-02-01T20:30:00");
+
+    // Client requests booking; trainer approves; each sees it in their own timezone.
+    let req = s
+        .post_as(sc.a, &format!("/api/slots/{slot_id}/bookings"), json!({ "client_id": sc.a }))
+        .await;
+    req.assert_status(201);
+    let booking_id = req.json()["id"].as_i64().unwrap();
+    act(&s, booking_id, "approve", sc.trainer).await.assert_status(200);
+
+    let cal = s
+        .get_as(sc.trainer, &format!("/api/trainers/{}/calendar", sc.trainer))
+        .await
+        .json();
+    let trainer_slot = cal
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == slot_id)
+        .unwrap();
+    assert_eq!(trainer_slot["starts_at"], "2027-02-01T09:00:00");
+
+    let client_ms = s.get_as(sc.a, "/api/me/sessions").await.json();
+    let booking = client_ms["bookings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["booking_id"] == booking_id)
+        .unwrap();
+    assert_eq!(booking["starts_at"], "2027-02-01T19:30:00");
+    assert_eq!(booking["ends_at"], "2027-02-01T20:30:00");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn past_slots_allowed_for_trainer_records_but_not_client_self_booking() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+    share_calendar(&s, sc.links[0], true).await;
+
+    // Trainer can create a past slot (e.g. recording a forgotten ad-hoc session).
+    s.post_as(
+        sc.trainer,
+        &format!("/api/trainers/{}/slots", sc.trainer),
+        json!({ "starts_at": "2020-01-01T09:00:00", "ends_at": "2020-01-01T10:00:00" }),
+    )
+    .await
+    .assert_status(201);
+
+    let slot = make_slot(&s, sc.trainer, "2027-02-20T09:00:00", "2027-02-20T10:00:00", Some(2)).await;
+    {
+        let conn = rusqlite::Connection::open(&s.db_path).unwrap();
+        conn.execute(
+            "UPDATE trainer_slots SET starts_at = '2020-01-01T09:00:00', ends_at = '2020-01-01T10:00:00' WHERE id = ?1",
+            [slot],
+        )
+        .unwrap();
+    }
+    // Trainer can add a client to a past slot for record/billing consistency.
+    book(&s, slot, json!({ "client_id": sc.a, "booked_by": sc.trainer }))
+        .await
+        .assert_status(201);
+    // Client self-booking a past slot is rejected.
+    book(&s, slot, json!({ "client_id": sc.a })).await.assert_status(400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recurring_series_multi_slot_shared_participants() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+
+    // Existing client a has 4 weekly sessions from Jan 4, 2027: Tue/Wed/Thu 15:00, Fri 15:30.
+    let specs = [(1, "15:00"), (2, "15:00"), (3, "15:00"), (4, "15:30")];
+    let mut ids = Vec::new();
+    for (dow, start) in specs {
+        let r = s
+            .post_as(
+                sc.trainer,
+                &format!("/api/trainers/{}/recurring-series", sc.trainer),
+                json!({
+                    "day_of_week": dow,
+                    "start_time": start,
+                    "duration_min": 60,
+                    "capacity": 1,
+                    "client_ids": [sc.a],
+                    "start_date": "2027-01-04",
+                    "end_date": "2027-01-31"
+                }),
+            )
+            .await;
+        r.assert_status(201);
+        ids.push(r.json()["id"].as_i64().unwrap());
+    }
+    let series = s
+        .get_as(sc.trainer, &format!("/api/trainers/{}/recurring-series", sc.trainer))
+        .await;
+    series.assert_status(200);
+    assert_eq!(series.json().as_array().unwrap().len(), 4);
+
+    let ms_a = s.get_as(sc.a, "/api/me/sessions").await.json();
+    assert_eq!(ms_a["weekly_schedule"].as_array().unwrap().len(), 4);
+    let ms_b = s.get_as(sc.b, "/api/me/sessions").await.json();
+    assert_eq!(ms_b["weekly_schedule"].as_array().unwrap().len(), 0);
+
+    let slots_for = |series_id: i64, month: &str| -> Vec<(i64, i64, i64)> {
+        let conn = rusqlite::Connection::open(&s.db_path).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, s.capacity,
+                        (SELECT COUNT(*) FROM slot_bookings b WHERE b.slot_id = s.id AND b.status = 'confirmed')
+                 FROM trainer_slots s
+                 WHERE s.recurring_series_id = ?1 AND s.status = 'open' AND s.starts_at LIKE ?2
+                 ORDER BY s.starts_at",
+            )
+            .unwrap();
+        stmt.query_map((series_id, month), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    for id in &ids {
+        let rows = slots_for(*id, "2027-01-%");
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|(_, cap, confirmed)| *cap == 1 && *confirmed == 1));
+    }
+
+    // Friend b joins Wednesday and Friday series: spots 2, both participants booked.
+    for id in [ids[1], ids[3]] {
+        let r = s
+            .patch_as(
+                sc.trainer,
+                &format!("/api/trainers/{}/recurring-series/{id}", sc.trainer),
+                json!({
+                    "capacity": 2,
+                    "client_ids": [sc.a, sc.b],
+                    "start_date": "2027-01-04",
+                    "end_date": "2027-01-31"
+                }),
+            )
+            .await;
+        r.assert_status(200);
+        assert_eq!(r.json()["capacity"], 2);
+        assert_eq!(r.json()["participants"].as_array().unwrap().len(), 2);
+        let rows = slots_for(id, "2027-01-%");
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|(_, cap, confirmed)| *cap == 2 && *confirmed == 2));
+    }
+    // Tue/Thu stay private 1:1.
+    for id in [ids[0], ids[2]] {
+        let rows = slots_for(id, "2027-01-%");
+        assert!(rows.iter().all(|(_, cap, confirmed)| *cap == 1 && *confirmed == 1));
+    }
+    let ms_b = s.get_as(sc.b, "/api/me/sessions").await.json();
+    assert_eq!(ms_b["weekly_schedule"].as_array().unwrap().len(), 2);
+
+    // The friend only joins specific weeks if the series is narrowed; removing from Friday restores 1:1.
+    let r = s
+        .patch_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/recurring-series/{}", sc.trainer, ids[3]),
+            json!({
+                "capacity": 1,
+                "client_ids": [sc.a],
+                "start_date": "2027-01-04",
+                "end_date": "2027-01-31"
+            }),
+        )
+        .await;
+    r.assert_status(200);
+    let rows = slots_for(ids[3], "2027-01-%");
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|(_, cap, confirmed)| *cap == 1 && *confirmed == 1));
+    let ms_b = s.get_as(sc.b, "/api/me/sessions").await.json();
+    assert_eq!(ms_b["weekly_schedule"].as_array().unwrap().len(), 1);
+
+    // Delete series cleans future generated occurrences.
+    s.delete_as(
+        sc.trainer,
+        &format!("/api/trainers/{}/recurring-series/{}", sc.trainer, ids[0]),
+    )
+    .await
+    .assert_status(204);
+    assert!(slots_for(ids[0], "2027-01-%").is_empty());
+    let ms_a = s.get_as(sc.a, "/api/me/sessions").await.json();
+    assert_eq!(ms_a["weekly_schedule"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slot_spots_can_be_bumped_and_respect_confirmed_count() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+
+    let slot = make_slot(&s, sc.trainer, "2027-02-15T09:00:00", "2027-02-15T10:00:00", Some(1)).await;
+    trainer_book(&s, slot, sc.trainer, sc.a).await;
+    // Full at 1 spot.
+    let full = book(&s, slot, json!({ "client_id": sc.b, "booked_by": sc.trainer })).await;
+    full.assert_status(409);
+    // Bump spots to 2 for a friend joining this occurrence.
+    let bumped = s
+        .patch_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/slots/{slot}", sc.trainer),
+            json!({ "capacity": 2 }),
+        )
+        .await;
+    bumped.assert_status(200);
+    assert_eq!(bumped.json()["capacity"], 2);
+    let b2 = book(&s, slot, json!({ "client_id": sc.b, "booked_by": sc.trainer })).await;
+    b2.assert_status(201);
+    // Cannot reduce below confirmed bookings.
+    s.patch_as(
+        sc.trainer,
+        &format!("/api/trainers/{}/slots/{slot}", sc.trainer),
+        json!({ "capacity": 1 }),
+    )
+    .await
+    .assert_status(400);
+    s.patch_as(
+        sc.a,
+        &format!("/api/trainers/{}/slots/{slot}", sc.trainer),
+        json!({ "capacity": 3 }),
+    )
+    .await
+    .assert_status(403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trainer_availability_working_hours_breaks_time_off_and_conflicts() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+
+    // Weekly working hours Monday 09:00–13:00, 60-min slots.
+    let rule = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/availability", sc.trainer),
+            json!({
+                "day_of_week": 0,
+                "start_time": "09:00",
+                "end_time": "13:00",
+                "slot_minutes": 60
+            }),
+        )
+        .await;
+    rule.assert_status(201);
+    let rule_id = rule.json()["id"].as_i64().unwrap();
+    s.post_as(
+        sc.trainer,
+        &format!("/api/trainers/{}/availability", sc.trainer),
+        json!({ "day_of_week": 0, "start_time": "13:00", "end_time": "09:00" }),
+    )
+    .await
+    .assert_status(400);
+    s.post_as(
+        sc.a,
+        &format!("/api/trainers/{}/availability", sc.trainer),
+        json!({ "day_of_week": 0, "start_time": "09:00", "end_time": "13:00" }),
+    )
+    .await
+    .assert_status(403);
+    let rules = s
+        .get_as(sc.trainer, &format!("/api/trainers/{}/availability", sc.trainer))
+        .await;
+    rules.assert_status(200);
+    assert_eq!(rules.json().as_array().unwrap().len(), 1);
+
+    // Sync Monday 2027-02-01..Sunday 2027-02-07 -> 09, 10, 11, 12 slots.
+    let sync = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/availability/sync", sc.trainer),
+            json!({ "from": "2027-02-01", "to": "2027-02-07" }),
+        )
+        .await;
+    sync.assert_status(200);
+    assert_eq!(sync.json()["slots_created"], 4);
+    assert_eq!(sync.json()["slots_removed"], 0);
+    let mon = open_calendar_slots_on(&s, sc.trainer, "2027-02-01").await;
+    let times: Vec<String> = mon.iter().map(|x| x["starts_at"].as_str().unwrap()[11..16].to_string()).collect();
+    assert_eq!(times, vec!["09:00", "10:00", "11:00", "12:00"]);
+
+    // Manual slot outside working hours survives sync and is allowed.
+    let manual = make_slot(&s, sc.trainer, "2027-02-01T18:00:00", "2027-02-01T19:00:00", Some(1)).await;
+    let sync2 = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/availability/sync", sc.trainer),
+            json!({ "from": "2027-02-01", "to": "2027-02-07" }),
+        )
+        .await;
+    sync2.assert_status(200);
+    assert_eq!(sync2.json()["slots_created"], 0);
+    assert_eq!(sync2.json()["slots_removed"], 0);
+    assert_eq!(open_calendar_slots_on(&s, sc.trainer, "2027-02-01").await.len(), 5);
+
+    // Book the 09:00 slot, then block 12:00–13:00: auto slot removed, booking kept.
+    let slot9 = mon.iter().find(|x| x["starts_at"] == "2027-02-01T09:00:00").unwrap()["id"].as_i64().unwrap();
+    let slot12 = mon.iter().find(|x| x["starts_at"] == "2027-02-01T12:00:00").unwrap()["id"].as_i64().unwrap();
+    let booking09 = trainer_book(&s, slot9, sc.trainer, sc.a).await;
+    let off_lunch = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/time-off", sc.trainer),
+            json!({ "starts_at": "2027-02-01T12:00", "ends_at": "2027-02-01T13:00", "reason": "Lunch" }),
+        )
+        .await;
+    off_lunch.assert_status(201);
+    assert_eq!(off_lunch.json()["conflicts"].as_array().unwrap().len(), 0);
+    let after_lunch = open_calendar_slots_on(&s, sc.trainer, "2027-02-01").await;
+    assert!(!after_lunch.iter().any(|x| x["id"] == slot12));
+    assert!(after_lunch.iter().any(|x| x["id"] == slot9));
+
+    // Blocking 08:00–10:00 reports conflict with the 09:00 booking and keeps it.
+    let off_conflict = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/time-off", sc.trainer),
+            json!({ "starts_at": "2027-02-01T08:00", "ends_at": "2027-02-01T10:00", "reason": "Busy" }),
+        )
+        .await;
+    off_conflict.assert_status(201);
+    let conflicts = off_conflict.json()["conflicts"].as_array().unwrap().clone();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["slot_id"], slot9);
+    assert_eq!(conflicts[0]["booking_id"], booking09);
+    assert_eq!(booking_status(booking09, &s.db_path), "confirmed");
+    let off_conflict_id = off_conflict.json()["time_off"]["id"].as_i64().unwrap();
+    let off_lunch_id = off_lunch.json()["time_off"]["id"].as_i64().unwrap();
+
+    // cancel_conflicts cancels overlapping bookings immediately.
+    let rule2 = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/availability", sc.trainer),
+            json!({ "day_of_week": 1, "start_time": "09:00", "end_time": "11:00", "slot_minutes": 60 }),
+        )
+        .await;
+    rule2.assert_status(201);
+    let sync3 = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/availability/sync", sc.trainer),
+            json!({ "from": "2027-02-02", "to": "2027-02-02" }),
+        )
+        .await;
+    sync3.assert_status(200);
+    assert_eq!(sync3.json()["slots_created"], 2);
+    let cal_tue = s
+        .get_as(sc.trainer, &format!("/api/trainers/{}/calendar", sc.trainer))
+        .await
+        .json();
+    let tue9 = cal_tue
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["starts_at"] == "2027-02-02T09:00:00")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let booking_tue = trainer_book(&s, tue9, sc.trainer, sc.b).await;
+    let off_cancel = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/time-off", sc.trainer),
+            json!({ "starts_at": "2027-02-02T08:00", "ends_at": "2027-02-02T10:00", "reason": "Vacation", "cancel_conflicts": true }),
+        )
+        .await;
+    off_cancel.assert_status(201);
+    assert_eq!(off_cancel.json()["cancelled_conflicts"], 1);
+    assert_eq!(off_cancel.json()["conflicts"].as_array().unwrap().len(), 0);
+    assert_eq!(booking_status(booking_tue, &s.db_path), "canceled");
+
+    // Removing time off + syncing restores auto slots.
+    s.delete_as(sc.trainer, &format!("/api/trainers/{}/time-off/{off_lunch_id}", sc.trainer))
+        .await
+        .assert_status(204);
+    s.delete_as(sc.trainer, &format!("/api/trainers/{}/time-off/{off_conflict_id}", sc.trainer))
+        .await
+        .assert_status(204);
+    let sync4 = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/availability/sync", sc.trainer),
+            json!({ "from": "2027-02-01", "to": "2027-02-01" }),
+        )
+        .await;
+    sync4.assert_status(200);
+    assert_eq!(sync4.json()["slots_created"], 1);
+    let restored = open_calendar_slots_on(&s, sc.trainer, "2027-02-01").await;
+    assert!(restored.iter().any(|x| x["starts_at"] == "2027-02-01T12:00:00"));
+    assert!(restored.iter().any(|x| x["id"] == manual));
+
+    // Deleting a rule cleans up unbooked auto slots on next sync; deleting time-off idempotent 404.
+    s.delete_as(sc.trainer, &format!("/api/trainers/{}/availability/{rule_id}", sc.trainer))
+        .await
+        .assert_status(204);
+    let sync5 = s
+        .post_as(
+            sc.trainer,
+            &format!("/api/trainers/{}/availability/sync", sc.trainer),
+            json!({ "from": "2027-02-01", "to": "2027-02-07" }),
+        )
+        .await;
+    sync5.assert_status(200);
+    assert_eq!(sync5.json()["slots_removed"], 3);
+    s.delete_as(sc.trainer, &format!("/api/trainers/{}/time-off/{off_lunch_id}", sc.trainer))
+        .await
+        .assert_status(404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trainer_recurring_bookings_list_delete_and_slot_cancel() {
+    let s = TestServer::start().await;
+    let sc = sched_setup(&s).await;
+
+    // Recurring list is empty then returns created weekly times.
+    s.get(&format!("/api/trainers/{}/recurring-bookings", sc.trainer))
+        .await
+        .assert_status(200);
+    let created = s
+        .post(
+            &format!("/api/trainers/{}/recurring-bookings", sc.trainer),
+            json!({ "client_id": sc.a, "day_of_week": 2, "start_time": "18:00", "duration_min": 45 }),
+        )
+        .await;
+    created.assert_status(201);
+    let rid = created.json()["id"].as_i64().unwrap();
+    let list = s
+        .get(&format!("/api/trainers/{}/recurring-bookings", sc.trainer))
+        .await
+        .json();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], rid);
+
+    s.delete(&format!("/api/trainers/{}/recurring-bookings/{rid}", sc.trainer))
+        .await
+        .assert_status(204);
+    s.delete(&format!("/api/trainers/{}/recurring-bookings/{rid}", sc.trainer))
+        .await
+        .assert_status(404);
+    let list = s
+        .get(&format!("/api/trainers/{}/recurring-bookings", sc.trainer))
+        .await
+        .json();
+    assert!(list.as_array().unwrap().is_empty());
+
+    // Canceling a slot cancels its active bookings and hides it from the open calendar dots.
+    let slot = make_slot(&s, sc.trainer, "2027-01-08T09:00:00", "2027-01-08T10:00:00", Some(2)).await;
+    let booking = trainer_book(&s, slot, sc.trainer, sc.a).await;
+    s.delete(&format!("/api/trainers/{}/slots/{slot}", sc.trainer))
+        .await
+        .assert_status(204);
+    let cal = trainer_calendar(&s, sc.trainer).await;
+    let v = slot_in(&cal, slot);
+    assert_eq!(v["status"], "canceled");
+    assert_eq!(v["confirmed_count"], 0);
+    assert_eq!(booking_status(booking, &s.db_path), "canceled");
+    // Wrong trainer cannot cancel someone else's slot.
+    s.delete(&format!("/api/trainers/{}/slots/{slot}", sc.a))
+        .await
+        .assert_status(400);
 }

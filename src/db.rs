@@ -148,8 +148,14 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
             slot_id                    INTEGER NOT NULL,
             client_id                  INTEGER NOT NULL,
             subscription_id            INTEGER,
-            status                     TEXT NOT NULL DEFAULT 'pending_approval' CHECK(status IN ('pending_approval', 'confirmed', 'canceled', 'declined')),
+            status                     TEXT NOT NULL DEFAULT 'pending_approval' CHECK(status IN ('pending_approval', 'confirmed', 'canceled', 'declined', 'cancel_requested')),
             reschedule_from_booking_id INTEGER,
+            reschedule_scope           TEXT NOT NULL DEFAULT 'this',
+            recurring_booking_id       INTEGER REFERENCES recurring_bookings(id) ON DELETE SET NULL,
+            cancel_reason              TEXT,
+            canceled_by                INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            late_cancel                INTEGER NOT NULL DEFAULT 0,
+            cancel_scope               TEXT NOT NULL DEFAULT 'this',
             created_at                 TEXT NOT NULL DEFAULT (datetime('now')),
             FOREIGN KEY (slot_id) REFERENCES trainer_slots(id) ON DELETE CASCADE,
             FOREIGN KEY (client_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -239,8 +245,831 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
     // Weekly template assignments (0=Mon..6=Sun).
     migrate_template_schedule(&conn)?;
     migrate_coaching(&conn)?;
+    migrate_program_builder(&conn)?;
+    migrate_session_review_extras(&conn)?;
+    migrate_notifications(&conn)?;
+    migrate_scheduling_v2(&mut conn)?;
+    migrate_trainer_availability(&conn)?;
+    migrate_recurring_series(&conn)?;
+    migrate_client_profiles(&conn)?;
+    migrate_client_goals(&conn)?;
+    migrate_client_goals_v2(&mut conn)?;
+    migrate_goal_milestones(&conn)?;
+    migrate_workspaces(&mut conn)?;
+    migrate_workspace_member_declined(&mut conn)?;
+    migrate_billing_v2(&conn)?;
+    migrate_exercises_v2(&conn)?;
+    migrate_exercises_context(&conn)?;
 
     Ok(conn)
+}
+
+/// Trainer-connected Stripe billing (Trainerize-style): plan session type/size,
+/// Stripe IDs on subscriptions, payment settings, and invoice ledger.
+fn migrate_billing_v2(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "trainer_plans", "session_type")? {
+        conn.execute_batch(
+            "ALTER TABLE trainer_plans ADD COLUMN session_type TEXT NOT NULL DEFAULT 'one_on_one';",
+        )?;
+    }
+    if !has_column(conn, "trainer_plans", "group_size")? {
+        conn.execute_batch(
+            "ALTER TABLE trainer_plans ADD COLUMN group_size INTEGER NOT NULL DEFAULT 1;",
+        )?;
+    }
+    for (col, decl) in [
+        ("stripe_customer_id", "TEXT"),
+        ("stripe_subscription_id", "TEXT"),
+        ("stripe_checkout_session_id", "TEXT"),
+        ("current_period_end", "TEXT"),
+    ] {
+        if !has_column(conn, "subscriptions", col)? {
+            conn.execute_batch(&format!("ALTER TABLE subscriptions ADD COLUMN {col} {decl};"))?;
+        }
+    }
+    if !has_column(conn, "subscriptions", "cancel_at_period_end")? {
+        conn.execute_batch(
+            "ALTER TABLE subscriptions ADD COLUMN cancel_at_period_end INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !has_column(conn, "subscriptions", "billing_method")? {
+        conn.execute_batch(
+            "ALTER TABLE subscriptions ADD COLUMN billing_method TEXT NOT NULL DEFAULT 'stripe';",
+        )?;
+    }
+    if !has_column(conn, "subscriptions", "currency")? {
+        conn.execute_batch(
+            "ALTER TABLE subscriptions ADD COLUMN currency TEXT NOT NULL DEFAULT 'usd';",
+        )?;
+    }
+    if !has_column(conn, "trainer_plans", "currency")? {
+        conn.execute_batch(
+            "ALTER TABLE trainer_plans ADD COLUMN currency TEXT NOT NULL DEFAULT 'usd';",
+        )?;
+    }
+    for (col, decl) in [
+        ("billing_period_start", "TEXT"),
+        ("billing_period_end", "TEXT"),
+        ("next_invoice_date", "TEXT"),
+    ] {
+        if !has_column(conn, "subscriptions", col)? {
+            conn.execute_batch(&format!("ALTER TABLE subscriptions ADD COLUMN {col} {decl};"))?;
+        }
+    }
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS trainer_payment_settings (
+            trainer_id            INTEGER PRIMARY KEY,
+            stripe_secret_key     TEXT NOT NULL DEFAULT '',
+            stripe_publishable_key TEXT NOT NULL DEFAULT '',
+            stripe_webhook_secret TEXT NOT NULL DEFAULT '',
+            updated_at            TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (trainer_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS billing_invoices (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            trainer_id          INTEGER NOT NULL,
+            client_id           INTEGER NOT NULL,
+            subscription_id     INTEGER,
+            stripe_invoice_id   TEXT NOT NULL UNIQUE,
+            amount_cents        INTEGER NOT NULL DEFAULT 0,
+            currency            TEXT NOT NULL DEFAULT 'usd',
+            status              TEXT NOT NULL DEFAULT 'open',
+            hosted_invoice_url  TEXT,
+            pdf_url             TEXT,
+            period_start        TEXT,
+            period_end          TEXT,
+            paid_at             TEXT,
+            created_at          TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (trainer_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (client_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_billing_invoices_client ON billing_invoices (client_id, trainer_id);
+
+        CREATE TABLE IF NOT EXISTS billing_payments (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            trainer_id      INTEGER NOT NULL,
+            client_id       INTEGER NOT NULL,
+            subscription_id INTEGER,
+            amount_cents    INTEGER NOT NULL CHECK(amount_cents >= 0),
+            currency        TEXT NOT NULL DEFAULT 'usd',
+            method          TEXT NOT NULL CHECK(method IN ('cash', 'etransfer', 'other')),
+            note            TEXT,
+            paid_at         TEXT NOT NULL DEFAULT (datetime('now')),
+            created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (trainer_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (client_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_billing_payments_client ON billing_payments (client_id, trainer_id);
+        CREATE INDEX IF NOT EXISTS idx_billing_payments_trainer ON billing_payments (trainer_id);
+        ",
+    )?;
+    for (col, decl) in [
+        ("kind", "TEXT NOT NULL DEFAULT 'stripe'"),
+        ("invoice_number", "TEXT"),
+        ("due_date", "TEXT"),
+        ("notes", "TEXT"),
+        ("description", "TEXT"),
+        ("amount_paid_cents", "INTEGER NOT NULL DEFAULT 0"),
+        ("subtotal_cents", "INTEGER NOT NULL DEFAULT 0"),
+        ("discount_cents", "INTEGER NOT NULL DEFAULT 0"),
+        ("tax_rate_percent", "REAL NOT NULL DEFAULT 0"),
+        ("tax_label", "TEXT"),
+        ("tax_number", "TEXT"),
+        ("tax_inclusive", "INTEGER NOT NULL DEFAULT 0"),
+        ("tax_cents", "INTEGER NOT NULL DEFAULT 0"),
+        ("seller_name", "TEXT"),
+        ("seller_email", "TEXT"),
+        ("seller_phone", "TEXT"),
+        ("seller_address", "TEXT"),
+    ] {
+        if !has_column(conn, "billing_invoices", col)? {
+            conn.execute_batch(&format!("ALTER TABLE billing_invoices ADD COLUMN {col} {decl};"))?;
+        }
+    }
+    if !has_column(conn, "billing_payments", "invoice_id")? {
+        conn.execute_batch("ALTER TABLE billing_payments ADD COLUMN invoice_id INTEGER;")?;
+    }
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS invoice_line_items (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            invoice_id        INTEGER NOT NULL,
+            description       TEXT NOT NULL,
+            quantity          REAL NOT NULL DEFAULT 1,
+            unit_amount_cents INTEGER NOT NULL DEFAULT 0,
+            amount_cents      INTEGER NOT NULL DEFAULT 0,
+            kind              TEXT NOT NULL DEFAULT 'ad_hoc',
+            FOREIGN KEY (invoice_id) REFERENCES billing_invoices(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_invoice_line_items_invoice ON invoice_line_items (invoice_id);
+
+        CREATE TABLE IF NOT EXISTS trainer_tax_settings (
+            trainer_id        INTEGER PRIMARY KEY,
+            tax_label         TEXT NOT NULL DEFAULT '',
+            tax_rate_percent  REAL NOT NULL DEFAULT 0,
+            tax_inclusive     INTEGER NOT NULL DEFAULT 0,
+            tax_number        TEXT NOT NULL DEFAULT '',
+            business_name     TEXT NOT NULL DEFAULT '',
+            business_email    TEXT NOT NULL DEFAULT '',
+            business_phone    TEXT NOT NULL DEFAULT '',
+            business_address  TEXT NOT NULL DEFAULT '',
+            updated_at        TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (trainer_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        ",
+    )?;
+    for (col, decl) in [
+        ("business_name", "TEXT NOT NULL DEFAULT ''"),
+        ("business_email", "TEXT NOT NULL DEFAULT ''"),
+        ("business_phone", "TEXT NOT NULL DEFAULT ''"),
+        ("business_address", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !has_column(conn, "trainer_tax_settings", col)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE trainer_tax_settings ADD COLUMN {col} {decl};"
+            ))?;
+        }
+    }
+    // Backfill legacy single-amount invoices with subtotal + one line item.
+    conn.execute_batch(
+        "UPDATE billing_invoices SET subtotal_cents = amount_cents
+         WHERE subtotal_cents = 0 AND amount_cents > 0;
+         INSERT INTO invoice_line_items (invoice_id, description, quantity, unit_amount_cents, amount_cents, kind)
+         SELECT i.id, COALESCE(NULLIF(i.description, ''), 'Coaching'), 1,
+                CASE WHEN i.subtotal_cents > 0 THEN i.subtotal_cents ELSE i.amount_cents END,
+                CASE WHEN i.subtotal_cents > 0 THEN i.subtotal_cents ELSE i.amount_cents END,
+                CASE WHEN i.kind = 'subscription' THEN 'plan' ELSE 'ad_hoc' END
+         FROM billing_invoices i
+         WHERE NOT EXISTS (SELECT 1 FROM invoice_line_items li WHERE li.invoice_id = i.id);",
+    )?;
+    Ok(())
+}
+
+/// Recurring schedule series (multi-participant, spots) for trainers.
+
+/// Normalizes an exercise name for alias matching: lowercase, punctuation/whitespace
+/// cleanup, and common abbreviation expansion (DB/BB/KB/SA/SL/OH/RDL/OHP).
+pub fn normalize_exercise_key(input: &str) -> String {
+    let mut s = input.trim().to_lowercase();
+    s = s
+        .replace('’', "'")
+        .replace('–', "-")
+        .replace('—', "-")
+        .replace("w/o", "without ")
+        .replace("w/", "with ")
+        .replace('&', " and ")
+        .replace('_', " ")
+        .replace('-', " ")
+        .replace('/', " ")
+        .replace('\'', "");
+    let expanded: Vec<String> = s
+        .split_whitespace()
+        .map(|w| match w {
+            "db" => "dumbbell".to_string(),
+            "bb" => "barbell".to_string(),
+            "kb" => "kettlebell".to_string(),
+            "sa" => "single arm".to_string(),
+            "sl" => "single leg".to_string(),
+            "oh" => "overhead".to_string(),
+            "rdl" => "romanian deadlift".to_string(),
+            "ohp" => "overhead press".to_string(),
+            _ => w.to_string(),
+        })
+        .collect();
+    expanded.join(" ")
+}
+
+fn find_exercise_id(conn: &Connection, name: &str) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM exercises WHERE LOWER(name) = LOWER(?1) LIMIT 1",
+        [name],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+fn upsert_exercise_alias(
+    conn: &Connection,
+    alias: &str,
+    exercise_id: i64,
+    canonical_name: &str,
+    source: &str,
+) -> rusqlite::Result<()> {
+    let norm = normalize_exercise_key(alias);
+    if norm.is_empty() || norm == normalize_exercise_key(canonical_name) {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO exercise_aliases (alias, alias_norm, exercise_id, source)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(alias_norm) DO UPDATE SET
+            alias = excluded.alias,
+            exercise_id = excluded.exercise_id,
+            source = excluded.source",
+        rusqlite::params![alias, norm, exercise_id, source],
+    )?;
+    Ok(())
+}
+
+/// Repoints existing blocks/templates/goals named after an alias to the canonical exercise.
+fn repoint_exercise_references(
+    conn: &Connection,
+    alias: &str,
+    alias_id: Option<i64>,
+    canonical_id: i64,
+    canonical_name: &str,
+) -> rusqlite::Result<()> {
+    match alias_id {
+        Some(old_id) if old_id != canonical_id => {
+            conn.execute(
+                "UPDATE blocks
+                 SET source_exercise_name = COALESCE(source_exercise_name, exercise_name),
+                     exercise_id = ?1, exercise_name = ?2
+                 WHERE exercise_id = ?3 OR LOWER(exercise_name) = LOWER(?4)",
+                rusqlite::params![canonical_id, canonical_name, old_id, alias],
+            )?;
+            conn.execute(
+                "UPDATE template_blocks
+                 SET exercise_id = ?1, exercise_name = ?2
+                 WHERE exercise_id = ?3 OR LOWER(exercise_name) = LOWER(?4)",
+                rusqlite::params![canonical_id, canonical_name, old_id, alias],
+            )?;
+            conn.execute(
+                "UPDATE client_goals
+                 SET exercise_id = ?1, exercise_name = ?2
+                 WHERE exercise_id = ?3 OR LOWER(exercise_name) = LOWER(?4)",
+                rusqlite::params![canonical_id, canonical_name, old_id, alias],
+            )?;
+        }
+        _ => {
+            conn.execute(
+                "UPDATE blocks
+                 SET source_exercise_name = COALESCE(source_exercise_name, exercise_name),
+                     exercise_id = ?1, exercise_name = ?2
+                 WHERE LOWER(exercise_name) = LOWER(?3)
+                   AND (exercise_id IS NULL OR exercise_id != ?1)",
+                rusqlite::params![canonical_id, canonical_name, alias],
+            )?;
+            conn.execute(
+                "UPDATE template_blocks
+                 SET exercise_id = ?1, exercise_name = ?2
+                 WHERE LOWER(exercise_name) = LOWER(?3)
+                   AND (exercise_id IS NULL OR exercise_id != ?1)",
+                rusqlite::params![canonical_id, canonical_name, alias],
+            )?;
+            conn.execute(
+                "UPDATE client_goals
+                 SET exercise_id = ?1, exercise_name = ?2
+                 WHERE LOWER(exercise_name) = LOWER(?3)
+                   AND (exercise_id IS NULL OR exercise_id != ?1)",
+                rusqlite::params![canonical_id, canonical_name, alias],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn merge_exercise_rows(conn: &Connection, canonical: &str, aliases: &[&str]) -> rusqlite::Result<()> {
+    let mut canonical_id = find_exercise_id(conn, canonical)?;
+    if canonical_id.is_none() {
+        // If only an alias row exists (fresh/variant DB), promote it to canonical.
+        for alias in aliases {
+            if let Some(alias_id) = find_exercise_id(conn, alias)? {
+                conn.execute(
+                    "UPDATE exercises SET name = ?1 WHERE id = ?2",
+                    rusqlite::params![canonical, alias_id],
+                )?;
+                canonical_id = Some(alias_id);
+                break;
+            }
+        }
+    }
+    let Some(canonical_id) = canonical_id else {
+        return Ok(());
+    };
+    for alias in aliases {
+        let alias_id = find_exercise_id(conn, alias)?;
+        repoint_exercise_references(conn, alias, alias_id, canonical_id, canonical)?;
+        upsert_exercise_alias(conn, alias, canonical_id, canonical, "merge")?;
+        if let Some(alias_id) = alias_id {
+            if alias_id != canonical_id {
+                conn.execute("DELETE FROM exercises WHERE id = ?1", [alias_id])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Exercise library cleanup: alias table, duplicate merges, multi-muscle normalization,
+/// and canonical metadata fixes. Idempotent.
+fn migrate_exercises_v2(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS exercise_aliases (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            alias       TEXT NOT NULL,
+            alias_norm  TEXT NOT NULL UNIQUE,
+            exercise_id INTEGER NOT NULL REFERENCES exercises(id) ON DELETE CASCADE,
+            source      TEXT NOT NULL DEFAULT 'manual',
+            created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_aliases_exercise ON exercise_aliases(exercise_id);
+        ",
+    )?;
+    if !has_column(conn, "blocks", "source_exercise_name")? {
+        conn.execute_batch("ALTER TABLE blocks ADD COLUMN source_exercise_name TEXT;")?;
+    }
+
+    // Normalize legacy comma-separated muscle strings ("legs,quads,glutes" -> "legs").
+    conn.execute_batch(
+        "UPDATE exercises
+         SET muscle_group = TRIM(SUBSTR(muscle_group, 1, INSTR(muscle_group, ',') - 1))
+         WHERE INSTR(muscle_group, ',') > 0;",
+    )?;
+
+    let merges: &[(&str, &[&str])] = &[
+        ("Close-Grip Bench Press", &["Close Grip Bench Press"]),
+        ("Dumbbell Bench Press", &["DB Bench Press"]),
+        (
+            "Romanian Deadlift",
+            &["RDL", "Romanian Deadlift (RDL)"],
+        ),
+        ("Weighted Push-Up", &["Weighted Push Up"]),
+        (
+            "Seated Dumbbell Shoulder Press",
+            &["DB Seated Shoulder Press", "Seated DB Press"],
+        ),
+        (
+            "Bent Over Row",
+            &["Bent Over Rows", "Barbell Row", "Bent Over Barbell Row"],
+        ),
+        ("Walking Lunge", &["Walking Lunges", "Lunge Walk"]),
+        ("Skull Crusher", &["Skull Crushers", "EZ Bar Skull Crusher"]),
+        ("Paused Back Squat", &["Pause Back Squat"]),
+        ("Triceps Pushdown", &["Tricep Pushdown"]),
+        ("Banded Tricep Pushdown", &["Band Tricep Push Down"]),
+        ("Barbell Curl", &["Barbell Bicep Curl"]),
+        ("Rear Delt Fly", &["Rear Delt Flyes"]),
+        ("Seated Cable Row", &["Seated Cable Machine Row"]),
+        ("Lat Pulldown", &["Seated Lat Pulldown"]),
+        ("Seated Incline DB Curls", &["Seated Incline DB Bicep Curls"]),
+        ("Back Squat", &["Barbell Back Squat"]),
+        ("Deadlift", &["Barbell Deadlift"]),
+        ("Overhead Press", &["Barbell Overhead Press"]),
+        ("Incline Bench Press", &["Barbell Incline Bench Press"]),
+        ("Hip Thrust", &["Barbell Hip Thrust"]),
+        ("Kettlebell Swing", &["KB swings"]),
+        ("Face Pull", &["Cable Facepull"]),
+        ("Lateral Raise", &["DB Lateral Raise"]),
+        ("Dumbbell Curl", &["DB Bicep Curls"]),
+        (
+            "Overhead Triceps Extension",
+            &["DB Overhead Tricep Extension"],
+        ),
+        ("Incline Dumbbell Press", &["Incline DB Bench Press"]),
+        ("Arnold Press", &["Seated Arnold DB Press"]),
+        ("Farmers Carry", &["DB Farmer's Walk"]),
+        ("Rowing Machine", &["Rowing"]),
+    ];
+    for (canonical, aliases) in merges {
+        merge_exercise_rows(conn, canonical, aliases)?;
+    }
+
+    // Canonical metadata fixes (equipment + corrected muscle groups).
+    let metadata: &[(&str, &str, &str)] = &[
+        ("Bench Press", "chest", "barbell"),
+        ("Back Squat", "legs", "barbell"),
+        ("Deadlift", "legs", "barbell"),
+        ("Romanian Deadlift", "legs", "barbell"),
+        ("Overhead Press", "shoulders", "barbell"),
+        ("Incline Bench Press", "chest", "barbell"),
+        ("Close-Grip Bench Press", "triceps", "barbell"),
+        ("Dumbbell Bench Press", "chest", "dumbbell"),
+        ("Incline Dumbbell Press", "chest", "dumbbell"),
+        ("Bent Over Row", "back", "barbell"),
+        ("Barbell Curl", "biceps", "barbell"),
+        ("Skull Crusher", "triceps", "barbell"),
+        ("Paused Back Squat", "legs", "barbell"),
+        ("Dumbbell Curl", "biceps", "dumbbell"),
+        ("Seated Dumbbell Shoulder Press", "shoulders", "dumbbell"),
+        ("Arnold Press", "shoulders", "dumbbell"),
+        ("Lateral Raise", "shoulders", "dumbbell"),
+        ("Rear Delt Fly", "shoulders", "dumbbell"),
+        ("Face Pull", "shoulders", "cable"),
+        ("Seated Cable Row", "back", "cable"),
+        ("Lat Pulldown", "back", "cable"),
+        ("Triceps Pushdown", "triceps", "cable"),
+        ("Banded Tricep Pushdown", "triceps", "band"),
+        ("Overhead Triceps Extension", "triceps", "dumbbell"),
+        ("Seated Incline DB Curls", "biceps", "dumbbell"),
+        ("Kettlebell Swing", "conditioning", "kettlebell"),
+        ("Hip Thrust", "legs", "barbell"),
+        ("Weighted Push-Up", "chest", "bodyweight"),
+        ("Rowing Machine", "conditioning", "machine"),
+        ("Farmers Carry", "conditioning", "dumbbell"),
+        ("Tricep Rope Pulldowns", "triceps", "cable"),
+        ("GHD Hip Extension", "legs", "bodyweight"),
+    ];
+    for (name, muscle, equipment) in metadata {
+        conn.execute(
+            "UPDATE exercises
+             SET muscle_group = ?1,
+                 equipment = COALESCE(NULLIF(equipment, ''), ?2)
+             WHERE LOWER(name) = LOWER(?3)",
+            rusqlite::params![muscle, equipment, name],
+        )?;
+    }
+
+    // Additional TrainHeroic import aliases (names not present in the library).
+    let import_aliases: &[(&str, &str)] = &[
+        ("Barbell Bench Press", "Bench Press"),
+        ("Flat Bench Press", "Bench Press"),
+        ("OHP", "Overhead Press"),
+        ("Military Press", "Overhead Press"),
+        ("Standing Overhead Press", "Overhead Press"),
+        ("Romanian Deadlifts", "Romanian Deadlift"),
+        ("Barbell RDL", "Romanian Deadlift"),
+        ("Trap Bar Deadlift", "Hex Bar Deadlift"),
+        ("Push Up", "Push-Up"),
+        ("Pull Up", "Pull-Up"),
+        ("Pull Ups", "Pull-Up"),
+        ("Pullups", "Pull-Up"),
+        ("Chin Up", "Chin-Up"),
+        ("Chin Ups", "Chin-Up"),
+        ("Chinups", "Chin-Up"),
+        ("Dumbbell Bench", "Dumbbell Bench Press"),
+        ("DB Curl", "Dumbbell Curl"),
+        ("Cable Tricep Pushdown", "Triceps Pushdown"),
+        ("Leg Press Calf Raise", "Calf Raise off Leg Press"),
+        ("DB Row", "1-Arm DB Row"),
+        ("One-Arm Dumbbell Row", "1-Arm DB Row"),
+        ("One Arm DB Row", "1-Arm DB Row"),
+        ("Incline Press", "Incline Bench Press"),
+    ];
+    for (alias, canonical) in import_aliases {
+        if let Some(canonical_id) = find_exercise_id(conn, canonical)? {
+            repoint_exercise_references(conn, alias, find_exercise_id(conn, alias)?, canonical_id, canonical)?;
+            upsert_exercise_alias(conn, alias, canonical_id, canonical, "import")?;
+        }
+    }
+    Ok(())
+}
+
+
+/// Exercise context fields, favorites, ownership, basic equipment inference, and a
+/// small starter set of curated context for common lifts. Idempotent.
+fn migrate_exercises_context(conn: &Connection) -> rusqlite::Result<()> {
+    for (col, decl) in [
+        ("description", "TEXT NOT NULL DEFAULT ''"),
+        ("cues", "TEXT NOT NULL DEFAULT ''"),
+        ("keywords", "TEXT NOT NULL DEFAULT ''"),
+        ("secondary_muscles", "TEXT NOT NULL DEFAULT ''"),
+        ("created_by", "INTEGER"),
+    ] {
+        if !has_column(conn, "exercises", col)? {
+            conn.execute_batch(&format!("ALTER TABLE exercises ADD COLUMN {col} {decl};"))?;
+        }
+    }
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS user_exercise_favorites (
+            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            exercise_id INTEGER NOT NULL REFERENCES exercises(id) ON DELETE CASCADE,
+            created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (user_id, exercise_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_favorites_exercise ON user_exercise_favorites(exercise_id);
+
+        CREATE TABLE IF NOT EXISTS exercise_media (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            exercise_id   INTEGER NOT NULL REFERENCES exercises(id) ON DELETE CASCADE,
+            kind          TEXT NOT NULL DEFAULT 'image',
+            url           TEXT NOT NULL,
+            thumbnail_url TEXT,
+            source        TEXT NOT NULL DEFAULT '',
+            license       TEXT NOT NULL DEFAULT '',
+            attribution   TEXT NOT NULL DEFAULT '',
+            demo_only     INTEGER NOT NULL DEFAULT 0,
+            sort_order    INTEGER NOT NULL DEFAULT 0,
+            created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(exercise_id, url)
+        );
+        CREATE INDEX IF NOT EXISTS idx_exercise_media_exercise ON exercise_media(exercise_id);
+        ",
+    )?;
+
+    // Basic equipment inference from common name prefixes/tokens when blank.
+    conn.execute_batch(
+        "
+        UPDATE exercises SET equipment = 'dumbbell'
+         WHERE COALESCE(equipment, '') = ''
+           AND (INSTR(' ' || LOWER(name) || ' ', ' db ') > 0
+                OR LOWER(name) LIKE 'dumbbell%' OR LOWER(name) LIKE '% dumbbell%');
+        UPDATE exercises SET equipment = 'barbell'
+         WHERE COALESCE(equipment, '') = ''
+           AND (INSTR(' ' || LOWER(name) || ' ', ' bb ') > 0
+                OR LOWER(name) LIKE 'barbell%' OR LOWER(name) LIKE '% barbell%'
+                OR LOWER(name) LIKE 'ez bar%');
+        UPDATE exercises SET equipment = 'kettlebell'
+         WHERE COALESCE(equipment, '') = ''
+           AND (INSTR(' ' || LOWER(name) || ' ', ' kb ') > 0
+                OR LOWER(name) LIKE 'kettlebell%' OR LOWER(name) LIKE '% kettlebell%');
+        UPDATE exercises SET equipment = 'cable'
+         WHERE COALESCE(equipment, '') = ''
+           AND INSTR(LOWER(name), 'cable') > 0;
+        UPDATE exercises SET equipment = 'machine'
+         WHERE COALESCE(equipment, '') = ''
+           AND INSTR(LOWER(name), 'machine') > 0;
+        ",
+    )?;
+
+    // Starter context for common lifts (only fills empty fields so user edits persist).
+    let seeds: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "Back Squat",
+            "Barbell back squat for lower-body strength.",
+            "Brace core, sit between your hips, knees track over toes, drive through mid-foot.",
+            "squat, bb squat, barbell squat, high bar, low bar",
+            "glutes, hamstrings, core",
+        ),
+        (
+            "Bench Press",
+            "Flat barbell bench press for chest and triceps.",
+            "Retract shoulder blades, touch bar to mid-chest, press up and slightly back.",
+            "bench, bp, flat bench, barbell bench",
+            "triceps, shoulders",
+        ),
+        (
+            "Deadlift",
+            "Conventional barbell deadlift from the floor.",
+            "Bar over mid-foot, hinge hips, keep spine neutral, push the floor away.",
+            "deadlift, dl, conventional deadlift, bb deadlift",
+            "hamstrings, glutes, back",
+        ),
+        (
+            "Overhead Press",
+            "Standing barbell overhead press.",
+            "Brace, bar at collarbone, press overhead keeping ribs down.",
+            "ohp, military press, shoulder press, standing press, bb press",
+            "triceps, core",
+        ),
+        (
+            "Romanian Deadlift",
+            "Barbell Romanian deadlift for hamstrings and glutes.",
+            "Soft knees, hinge hips until hamstrings stretch, squeeze glutes to stand.",
+            "rdl, hinge, stiff leg deadlift, bb rdl",
+            "glutes, back",
+        ),
+        (
+            "Pull-Up",
+            "Upper-body pulling strength using bodyweight or added load.",
+            "Full hang, pull elbows down and back, chin over bar, control the lowering.",
+            "pullup, pull ups, pull up, chin over bar",
+            "biceps, shoulders",
+        ),
+        (
+            "Chin-Up",
+            "Supinated-grip pull-up.",
+            "Palms facing you, drive elbows down, control the lowering.",
+            "chinup, chin ups, chin up",
+            "biceps, back",
+        ),
+        (
+            "Dumbbell Bench Press",
+            "Flat dumbbell bench press.",
+            "Keep wrists stacked over elbows, lower with control, press together.",
+            "db bench, db press, dumbbell bench, dumbbell press",
+            "triceps, shoulders",
+        ),
+        (
+            "Kettlebell Swing",
+            "Hip-hinge kettlebell swing for power and conditioning.",
+            "Hike the bell back, snap hips, bell floats to chest height, guide it down.",
+            "kb swing, kb, kettlebell, kettle bell, bell, swing",
+            "legs, back, grip",
+        ),
+        (
+            "Lat Pulldown",
+            "Vertical pulling on a cable machine.",
+            "Chest tall, pull elbows to ribs, control the stretch at the top.",
+            "pulldown, lat pull down, cable pulldown",
+            "biceps, shoulders",
+        ),
+        (
+            "Seated Cable Row",
+            "Seated horizontal cable row.",
+            "Tall torso, pull handle to torso, squeeze shoulder blades, control return.",
+            "cable row, seated row, machine row",
+            "biceps, shoulders",
+        ),
+        (
+            "Plank",
+            "Anti-extension core hold.",
+            "Elbows under shoulders, squeeze glutes, ribs down, straight line head to heels.",
+            "front plank, core hold",
+            "shoulders, glutes",
+        ),
+    ];
+    for (name, description, cues, keywords, secondary) in seeds {
+        conn.execute(
+            "UPDATE exercises
+             SET description = CASE WHEN description = '' THEN ?1 ELSE description END,
+                 cues = CASE WHEN cues = '' THEN ?2 ELSE cues END,
+                 keywords = CASE WHEN keywords = '' THEN ?3 ELSE keywords END,
+                 secondary_muscles = CASE WHEN secondary_muscles = '' THEN ?4 ELSE secondary_muscles END
+             WHERE LOWER(name) = LOWER(?5)",
+            rusqlite::params![description, cues, keywords, secondary, name],
+        )?;
+    }
+
+    // Rules-based equipment backfill for rows still blank.
+    conn.execute_batch(
+        "
+        UPDATE exercises SET equipment = 'machine'
+         WHERE equipment = 'belt squat';
+        UPDATE exercises SET equipment = 'band'
+         WHERE COALESCE(equipment, '') = ''
+           AND (LOWER(name) LIKE '%band%' OR LOWER(name) LIKE '%banded%');
+        UPDATE exercises SET equipment = 'bodyweight'
+         WHERE COALESCE(equipment, '') = ''
+           AND (LOWER(name) LIKE '%push up%' OR LOWER(name) LIKE '%push-up%'
+                OR LOWER(name) LIKE '%pushup%' OR LOWER(name) LIKE '%plank%'
+                OR LOWER(name) LIKE '%sit-up%' OR LOWER(name) LIKE '%sit up%'
+                OR LOWER(name) LIKE '%crunch%' OR LOWER(name) LIKE '%dead bug%'
+                OR LOWER(name) LIKE '%glute bridge%' OR LOWER(name) LIKE '%leg raise%'
+                OR LOWER(name) LIKE '%leg lower%' OR LOWER(name) LIKE '%jump%'
+                OR LOWER(name) LIKE '%bodyweight%' OR LOWER(name) LIKE '%cmj%'
+                OR LOWER(name) LIKE '%burpee%' OR LOWER(name) LIKE '%hollow%'
+                OR LOWER(name) LIKE '%back extension off floor%');
+        UPDATE exercises SET equipment = 'machine'
+         WHERE COALESCE(equipment, '') = ''
+           AND (LOWER(name) LIKE '%belt squat%' OR LOWER(name) LIKE '%ghd%'
+                OR LOWER(name) LIKE '%glute ham%' OR LOWER(name) LIKE '%glute-ham%'
+                OR LOWER(name) LIKE '%hack squat%' OR LOWER(name) LIKE '%leg press%'
+                OR LOWER(name) LIKE '%preacher%' OR LOWER(name) LIKE '%pec deck%'
+                OR LOWER(name) LIKE '%reverse hyper%' OR LOWER(name) LIKE '%sled%');
+        UPDATE exercises SET equipment = 'kettlebell'
+         WHERE COALESCE(equipment, '') = ''
+           AND (INSTR(' ' || LOWER(name) || ' ', ' kb ') > 0
+                OR LOWER(name) LIKE '%kettlebell%');
+        UPDATE exercises SET equipment = 'dumbbell'
+         WHERE COALESCE(equipment, '') = ''
+           AND (INSTR(' ' || LOWER(name) || ' ', ' db ') > 0
+                OR LOWER(name) LIKE '%dumbbell%');
+        UPDATE exercises SET equipment = 'barbell'
+         WHERE COALESCE(equipment, '') = ''
+           AND (INSTR(' ' || LOWER(name) || ' ', ' bb ') > 0
+                OR LOWER(name) LIKE '%barbell%' OR LOWER(name) LIKE '%ez bar%'
+                OR LOWER(name) LIKE '%landmine%');
+        UPDATE exercises SET equipment = 'cable'
+         WHERE COALESCE(equipment, '') = ''
+           AND (LOWER(name) LIKE '%cable%' OR LOWER(name) LIKE '%pulldown%'
+                OR LOWER(name) LIKE '%pushdown%');
+        UPDATE exercises SET equipment = 'bodyweight'
+         WHERE COALESCE(equipment, '') = ''
+           AND (LOWER(name) LIKE '%chin-up%' OR LOWER(name) LIKE '%chin up%'
+                OR LOWER(name) LIKE '%pull-up%' OR LOWER(name) LIKE '%pull up%'
+                OR LOWER(name) LIKE '%dip%');
+        UPDATE exercises SET equipment = 'barbell'
+         WHERE COALESCE(equipment, '') = ''
+           AND (LOWER(name) LIKE '%deadlift%' OR LOWER(name) LIKE '%hex bar%');
+        UPDATE exercises SET equipment = 'dumbbell'
+         WHERE COALESCE(equipment, '') = ''
+           AND LOWER(name) LIKE '%rear delt%';
+        UPDATE exercises SET equipment = 'medicine ball'
+         WHERE COALESCE(equipment, '') = ''
+           AND (LOWER(name) LIKE '%med ball%' OR LOWER(name) LIKE '%medicine ball%'
+                OR LOWER(name) LIKE 'mb %');
+        ",
+    )?;
+    Ok(())
+}
+
+fn migrate_recurring_series(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS recurring_series (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            trainer_id    INTEGER NOT NULL,
+            day_of_week   INTEGER NOT NULL CHECK(day_of_week >= 0 AND day_of_week <= 6),
+            start_time    TEXT NOT NULL,
+            duration_min  INTEGER NOT NULL CHECK(duration_min > 0),
+            capacity      INTEGER NOT NULL DEFAULT 1 CHECK(capacity > 0),
+            start_date    TEXT,
+            end_date      TEXT,
+            active        INTEGER NOT NULL DEFAULT 1,
+            created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (trainer_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS recurring_series_participants (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            series_id       INTEGER NOT NULL,
+            client_id       INTEGER NOT NULL,
+            subscription_id INTEGER,
+            created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(series_id, client_id),
+            FOREIGN KEY (series_id) REFERENCES recurring_series(id) ON DELETE CASCADE,
+            FOREIGN KEY (client_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE SET NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_recurring_series_trainer ON recurring_series (trainer_id, active, day_of_week);
+        CREATE INDEX IF NOT EXISTS idx_recurring_series_participants_series ON recurring_series_participants (series_id);
+        CREATE INDEX IF NOT EXISTS idx_recurring_series_participants_client ON recurring_series_participants (client_id);
+        ",
+    )?;
+    if !has_column(conn, "trainer_slots", "recurring_series_id")? {
+        conn.execute_batch("ALTER TABLE trainer_slots ADD COLUMN recurring_series_id INTEGER;")?;
+    }
+    if !has_column(conn, "slot_bookings", "recurring_series_id")? {
+        conn.execute_batch("ALTER TABLE slot_bookings ADD COLUMN recurring_series_id INTEGER;")?;
+    }
+    Ok(())
+}
+
+/// Working hours, recurring breaks, and time-off blocks for trainer calendars.
+fn migrate_trainer_availability(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS trainer_availability (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            trainer_id    INTEGER NOT NULL,
+            day_of_week   INTEGER NOT NULL CHECK(day_of_week >= 0 AND day_of_week <= 6),
+            start_time    TEXT NOT NULL,
+            end_time      TEXT NOT NULL,
+            slot_minutes  INTEGER NOT NULL DEFAULT 60 CHECK(slot_minutes > 0),
+            capacity      INTEGER NOT NULL DEFAULT 1 CHECK(capacity > 0),
+            break_start   TEXT,
+            break_end     TEXT,
+            created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (trainer_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS trainer_time_off (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            trainer_id  INTEGER NOT NULL,
+            starts_at   TEXT NOT NULL,
+            ends_at     TEXT NOT NULL,
+            reason      TEXT,
+            created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (trainer_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_trainer_availability_trainer ON trainer_availability (trainer_id, day_of_week);
+        CREATE INDEX IF NOT EXISTS idx_trainer_time_off_trainer ON trainer_time_off (trainer_id, starts_at, ends_at);
+        ",
+    )?;
+    if !has_column(conn, "trainer_slots", "source")? {
+        conn.execute_batch(
+            "ALTER TABLE trainer_slots ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';",
+        )?;
+    }
+    Ok(())
 }
 
 /// Trainer-centric online programming & review: template archiving, client
@@ -292,8 +1121,559 @@ fn migrate_coaching(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Session review extras: grade, feedback sharing, and per-set/exercise comments.
+fn migrate_session_review_extras(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "sessions", "grade")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN grade TEXT;")?;
+    }
+    if !has_column(conn, "sessions", "feedback_shared")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN feedback_shared INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS session_item_comments (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            set_id     INTEGER REFERENCES sets(id) ON DELETE CASCADE,
+            block_id   INTEGER REFERENCES blocks(id) ON DELETE CASCADE,
+            author_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            body       TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            CHECK ((set_id IS NOT NULL) <> (block_id IS NOT NULL))
+        );
+        CREATE INDEX IF NOT EXISTS idx_session_item_comments_session ON session_item_comments (session_id, id);
+        ",
+    )?;
+    Ok(())
+}
+
+/// In-app notifications, web-push subscriptions, and server config (VAPID key).
+fn migrate_notifications(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS notifications (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            actor_id     INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            workspace_id INTEGER REFERENCES workspaces(id) ON DELETE SET NULL,
+            session_id   INTEGER,
+            kind         TEXT NOT NULL,
+            title        TEXT NOT NULL,
+            body         TEXT NOT NULL DEFAULT '',
+            read_at      TEXT,
+            created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications (user_id, read_at, id);
+
+        CREATE TABLE IF NOT EXISTS push_subscriptions (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            endpoint   TEXT NOT NULL UNIQUE,
+            p256dh     TEXT NOT NULL,
+            auth       TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions (user_id);
+
+        CREATE TABLE IF NOT EXISTS server_config (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+/// Scheduling v2: cancellation/reschedule policy metadata on slot bookings.
+fn migrate_scheduling_v2(conn: &mut Connection) -> rusqlite::Result<()> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='slot_bookings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sql) = sql else {
+        return Ok(());
+    };
+    if sql.contains("cancel_requested") && sql.contains("cancel_reason") {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let result = (|| -> rusqlite::Result<()> {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE slot_bookings_new (
+                id                         INTEGER PRIMARY KEY AUTOINCREMENT,
+                slot_id                    INTEGER NOT NULL,
+                client_id                  INTEGER NOT NULL,
+                subscription_id            INTEGER,
+                status                     TEXT NOT NULL DEFAULT 'pending_approval'
+                                           CHECK(status IN ('pending_approval', 'confirmed', 'canceled', 'declined', 'cancel_requested')),
+                reschedule_from_booking_id INTEGER,
+                reschedule_scope           TEXT NOT NULL DEFAULT 'this',
+                recurring_booking_id       INTEGER REFERENCES recurring_bookings(id) ON DELETE SET NULL,
+                cancel_reason              TEXT,
+                canceled_by                INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                late_cancel                INTEGER NOT NULL DEFAULT 0,
+                cancel_scope               TEXT NOT NULL DEFAULT 'this',
+                created_at                 TEXT NOT NULL DEFAULT (datetime('now')),
+                FOREIGN KEY (slot_id) REFERENCES trainer_slots(id) ON DELETE CASCADE,
+                FOREIGN KEY (client_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (subscription_id) REFERENCES subscriptions(id) ON DELETE SET NULL,
+                FOREIGN KEY (reschedule_from_booking_id) REFERENCES slot_bookings(id) ON DELETE SET NULL
+            );
+            INSERT INTO slot_bookings_new (id, slot_id, client_id, subscription_id, status, reschedule_from_booking_id, created_at)
+                SELECT id, slot_id, client_id, subscription_id, status, reschedule_from_booking_id, created_at FROM slot_bookings;
+            DROP TABLE slot_bookings;
+            ALTER TABLE slot_bookings_new RENAME TO slot_bookings;
+            CREATE INDEX IF NOT EXISTS idx_slot_bookings_slot ON slot_bookings (slot_id);
+            ",
+        )?;
+        tx.commit()
+    })();
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    result
+}
+
+/// Richer client profile: details/goals/tags, private trainer notes, body metrics, progress photos.
+fn migrate_client_profiles(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS client_profiles (
+            user_id                 INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            date_of_birth           TEXT,
+            address                 TEXT,
+            emergency_contact_name  TEXT,
+            emergency_contact_phone TEXT,
+            goals                   TEXT,
+            tags                    TEXT,
+            updated_at              TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS trainer_client_notes (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            client_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            author_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            body         TEXT NOT NULL,
+            created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_trainer_client_notes ON trainer_client_notes (workspace_id, client_id, id);
+
+        CREATE TABLE IF NOT EXISTS body_metrics (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            recorded_on TEXT NOT NULL,
+            weight      REAL,
+            weight_unit TEXT NOT NULL DEFAULT 'lb',
+            body_fat    REAL,
+            notes       TEXT,
+            created_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_body_metrics_user ON body_metrics (user_id, recorded_on DESC, id DESC);
+
+        CREATE TABLE IF NOT EXISTS progress_photos (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            taken_on     TEXT NOT NULL,
+            file_path    TEXT NOT NULL,
+            content_type TEXT NOT NULL DEFAULT 'image/jpeg',
+            notes        TEXT,
+            uploaded_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_progress_photos_user ON progress_photos (user_id, taken_on DESC, id DESC);
+        ",
+    )?;
+    Ok(())
+}
+
+/// Client goals linked to exercises/body metrics with start/target tracking.
+fn migrate_client_goals(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS client_goals (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace_id  INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            client_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            title         TEXT NOT NULL,
+            category      TEXT NOT NULL DEFAULT 'custom'
+                          CHECK(category IN ('strength', 'body', 'habit', 'custom')),
+            metric_type   TEXT NOT NULL
+                          CHECK(metric_type IN ('exercise_max_weight', 'exercise_e1rm', 'exercise_1rm', 'exercise_nrm',
+                                                'exercise_volume', 'exercise_reps', 'body_weight', 'body_fat', 'custom')),
+            exercise_id   INTEGER REFERENCES exercises(id) ON DELETE SET NULL,
+            exercise_name TEXT,
+            rep_target    INTEGER,
+            start_value   REAL,
+            target_value  REAL,
+            unit          TEXT,
+            start_date    TEXT,
+            target_date   TEXT,
+            status        TEXT NOT NULL DEFAULT 'active'
+                          CHECK(status IN ('active', 'completed', 'abandoned', 'archived')),
+            completed_at  TEXT,
+            achieved_value REAL,
+            notes         TEXT,
+            created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_client_goals_client ON client_goals (client_id, status, id);
+        CREATE INDEX IF NOT EXISTS idx_client_goals_workspace ON client_goals (workspace_id, client_id, status);
+        ",
+    )?;
+    Ok(())
+}
+
+/// Extends client_goals with rep_target + standard 1RM/nRM metric types (rebuilds CHECK).
+fn migrate_client_goals_v2(conn: &mut Connection) -> rusqlite::Result<()> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='client_goals'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sql) = sql else {
+        return Ok(());
+    };
+    if sql.contains("'exercise_1rm'") && sql.contains("rep_target") {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let result = (|| -> rusqlite::Result<()> {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE client_goals_new (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                workspace_id  INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                client_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                title         TEXT NOT NULL,
+                category      TEXT NOT NULL DEFAULT 'custom'
+                              CHECK(category IN ('strength', 'body', 'habit', 'custom')),
+                metric_type   TEXT NOT NULL
+                              CHECK(metric_type IN ('exercise_max_weight', 'exercise_e1rm', 'exercise_1rm', 'exercise_nrm',
+                                                    'exercise_volume', 'exercise_reps', 'body_weight', 'body_fat', 'custom')),
+                exercise_id   INTEGER REFERENCES exercises(id) ON DELETE SET NULL,
+                exercise_name TEXT,
+                rep_target    INTEGER,
+                start_value   REAL,
+                target_value  REAL,
+                unit          TEXT,
+                start_date    TEXT,
+                target_date   TEXT,
+                status        TEXT NOT NULL DEFAULT 'active'
+                              CHECK(status IN ('active', 'completed', 'abandoned', 'archived')),
+                completed_at  TEXT,
+                achieved_value REAL,
+                notes         TEXT,
+                created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO client_goals_new (id, workspace_id, client_id, created_by, title, category, metric_type,
+                exercise_id, exercise_name, rep_target, start_value, target_value, unit, start_date, target_date,
+                status, completed_at, achieved_value, notes, created_at, updated_at)
+            SELECT id, workspace_id, client_id, created_by, title, category, metric_type,
+                exercise_id, exercise_name, NULL, start_value, target_value, unit, start_date, target_date,
+                status, completed_at, achieved_value, notes, created_at, updated_at FROM client_goals;
+            DROP TABLE client_goals;
+            ALTER TABLE client_goals_new RENAME TO client_goals;
+            CREATE INDEX IF NOT EXISTS idx_client_goals_client ON client_goals (client_id, status, id);
+            CREATE INDEX IF NOT EXISTS idx_client_goals_workspace ON client_goals (workspace_id, client_id, status);
+            ",
+        )?;
+        tx.commit()
+    })();
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    result
+}
+
+/// Tracks which goal progress milestones (50/75/90/100) have been notified.
+fn migrate_goal_milestones(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS goal_milestones (
+            goal_id     INTEGER NOT NULL REFERENCES client_goals(id) ON DELETE CASCADE,
+            milestone   INTEGER NOT NULL,
+            notified_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (goal_id, milestone)
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+/// Workspaces + membership model. Identity lives on users; coaching roles live
+/// on workspace_members. Also backfills legacy users/trainer_clients data.
+fn migrate_workspaces(conn: &mut Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS workspaces (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            name       TEXT NOT NULL,
+            kind       TEXT NOT NULL DEFAULT 'personal'
+                        CHECK(kind IN ('personal', 'coaching', 'gym')),
+            owner_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            review_scope TEXT NOT NULL DEFAULT 'all'
+                        CHECK(review_scope IN ('all', 'coach_only', 'self_only')),
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces (owner_id);
+
+        CREATE TABLE IF NOT EXISTS workspace_members (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace_id    INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            user_id         INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            role            TEXT NOT NULL CHECK(role IN ('owner', 'coach', 'client')),
+            status          TEXT NOT NULL DEFAULT 'active'
+                            CHECK(status IN ('pending', 'active', 'ended', 'declined')),
+            calendar_shared INTEGER NOT NULL DEFAULT 0,
+            invited_by      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(workspace_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_workspace_members_user ON workspace_members (user_id, status);
+        CREATE INDEX IF NOT EXISTS idx_workspace_members_workspace ON workspace_members (workspace_id, role, status);
+        ",
+    )?;
+
+    if !has_column(conn, "workspaces", "review_scope")? {
+        conn.execute_batch(
+            "ALTER TABLE workspaces ADD COLUMN review_scope TEXT NOT NULL DEFAULT 'all'
+             CHECK(review_scope IN ('all', 'coach_only', 'self_only'));",
+        )?;
+    }
+    if !has_column(conn, "workout_assignments", "workspace_id")? {
+        conn.execute_batch(
+            "ALTER TABLE workout_assignments ADD COLUMN workspace_id INTEGER REFERENCES workspaces(id) ON DELETE SET NULL;",
+        )?;
+    }
+    if !has_column(conn, "workout_templates", "workspace_id")? {
+        conn.execute_batch(
+            "ALTER TABLE workout_templates ADD COLUMN workspace_id INTEGER REFERENCES workspaces(id) ON DELETE SET NULL;",
+        )?;
+    }
+
+    let tx = conn.transaction()?;
+
+    // 1. Personal workspace for every user.
+    let users: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, name FROM users ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for (user_id, name) in &users {
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM workspaces WHERE owner_id = ?1 AND kind = 'personal' LIMIT 1",
+                [user_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let workspace_id = match existing {
+            Some(id) => id,
+            None => {
+                tx.execute(
+                    "INSERT INTO workspaces (name, kind, owner_id) VALUES (?1, 'personal', ?2)",
+                    (format!("{name}'s Log"), user_id),
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, status)
+             VALUES (?1, ?2, 'owner', 'active')",
+            (workspace_id, user_id),
+        )?;
+    }
+
+    // 2. Coaching workspaces are created only for legacy trainers who actually
+    //    had clients (on demand while migrating links below). Plain trainer-role
+    //    users who never coached keep only their personal log.
+    let mut coaching_workspaces: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+
+    // 3. Migrate legacy trainer_clients links into workspace memberships.
+    let links: Vec<(i64, i64, String, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT trainer_id, client_id, status, calendar_shared FROM trainer_clients ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for (trainer_id, client_id, status, calendar_shared) in links {
+        let workspace_id = ensure_legacy_coaching_workspace(&tx, trainer_id, &mut coaching_workspaces)?;
+        tx.execute(
+            "INSERT INTO workspace_members (workspace_id, user_id, role, status, calendar_shared)
+             VALUES (?1, ?2, 'client', ?3, ?4)
+             ON CONFLICT(workspace_id, user_id) DO UPDATE SET
+                 role = 'client',
+                 status = excluded.status,
+                 calendar_shared = excluded.calendar_shared",
+            (workspace_id, client_id, &status, calendar_shared),
+        )?;
+    }
+
+    // 4. Attach legacy trainer-owned templates to their coaching workspace.
+    for (trainer_id, workspace_id) in &coaching_workspaces {
+        tx.execute(
+            "UPDATE workout_templates SET workspace_id = ?1
+             WHERE user_id = ?2 AND is_builtin = 0 AND workspace_id IS NULL",
+            (workspace_id, trainer_id),
+        )?;
+    }
+
+    // 5. Attach legacy assignments to the trainer's coaching workspace.
+    let assignment_trainers: Vec<(i64, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, trainer_id FROM workout_assignments WHERE workspace_id IS NULL ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for (assignment_id, trainer_id) in assignment_trainers {
+        let workspace_id = ensure_legacy_coaching_workspace(&tx, trainer_id, &mut coaching_workspaces)?;
+        tx.execute(
+            "UPDATE workout_assignments SET workspace_id = ?1 WHERE id = ?2",
+            (workspace_id, assignment_id),
+        )?;
+    }
+
+    tx.commit()
+}
+
+/// Allow the 'declined' membership status (distinct from ended) for invite history
+/// and client-side "accept again". Rebuilds the table because SQLite cannot alter CHECKs.
+fn migrate_workspace_member_declined(conn: &mut Connection) -> rusqlite::Result<()> {
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'workspace_members'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(table_sql) = table_sql else {
+        return Ok(());
+    };
+    if table_sql.contains("'declined'") {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let result = (|| -> rusqlite::Result<()> {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE workspace_members_new (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                workspace_id    INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                user_id         INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                role            TEXT NOT NULL CHECK(role IN ('owner', 'coach', 'client')),
+                status          TEXT NOT NULL DEFAULT 'active'
+                                CHECK(status IN ('pending', 'active', 'ended', 'declined')),
+                calendar_shared INTEGER NOT NULL DEFAULT 0,
+                invited_by      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(workspace_id, user_id)
+            );
+            INSERT INTO workspace_members_new (id, workspace_id, user_id, role, status, calendar_shared, invited_by, created_at)
+                SELECT id, workspace_id, user_id, role, status, calendar_shared, invited_by, created_at FROM workspace_members;
+            DROP TABLE workspace_members;
+            ALTER TABLE workspace_members_new RENAME TO workspace_members;
+            CREATE INDEX IF NOT EXISTS idx_workspace_members_user ON workspace_members (user_id, status);
+            CREATE INDEX IF NOT EXISTS idx_workspace_members_workspace ON workspace_members (workspace_id, role, status);
+            ",
+        )?;
+        tx.commit()
+    })();
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    result
+}
+
+fn ensure_legacy_coaching_workspace(
+    tx: &rusqlite::Transaction<'_>,
+    trainer_id: i64,
+    cache: &mut std::collections::HashMap<i64, i64>,
+) -> rusqlite::Result<i64> {
+    if let Some(id) = cache.get(&trainer_id) {
+        return Ok(*id);
+    }
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM workspaces WHERE owner_id = ?1 AND kind IN ('coaching', 'gym') ORDER BY id LIMIT 1",
+            [trainer_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let workspace_id = match existing {
+        Some(id) => id,
+        None => {
+            let name: String = tx.query_row(
+                "SELECT name FROM users WHERE id = ?1",
+                [trainer_id],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO workspaces (name, kind, owner_id) VALUES (?1, 'coaching', ?2)",
+                (format!("{name}'s Coaching"), trainer_id),
+            )?;
+            tx.last_insert_rowid()
+        }
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, status)
+         VALUES (?1, ?2, 'owner', 'active')",
+        (workspace_id, trainer_id),
+    )?;
+    cache.insert(trainer_id, workspace_id);
+    Ok(workspace_id)
+}
+
 /// Readiness/goal columns, template tables, and built-in starter templates.
 /// Idempotent: safe on fresh and existing databases.
+
+/// Template/program builder metadata + per-exercise prescription fields.
+fn migrate_program_builder(conn: &Connection) -> rusqlite::Result<()> {
+    for (col, decl) in [
+        ("description", "TEXT NOT NULL DEFAULT ''"),
+        ("duration_min", "INTEGER"),
+        ("level", "TEXT NOT NULL DEFAULT ''"),
+        ("tags", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !has_column(conn, "workout_templates", col)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE workout_templates ADD COLUMN {col} {decl};"
+            ))?;
+        }
+    }
+    for (col, decl) in [
+        ("target_reps", "TEXT NOT NULL DEFAULT ''"),
+        ("rest_sec", "INTEGER"),
+        ("target_weight", "TEXT NOT NULL DEFAULT ''"),
+        ("notes", "TEXT NOT NULL DEFAULT ''"),
+        ("superset_group", "INTEGER"),
+    ] {
+        if !has_column(conn, "template_blocks", col)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE template_blocks ADD COLUMN {col} {decl};"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 fn migrate_templates(conn: &mut Connection) -> rusqlite::Result<()> {
     for column in [
         "readiness_sleep",
@@ -574,6 +1954,12 @@ fn migrate_auth(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
         ",
     )?;
+    if !has_column(conn, "auth_sessions", "last_seen_at")? {
+        conn.execute_batch(
+            "ALTER TABLE auth_sessions ADD COLUMN last_seen_at TEXT;
+             UPDATE auth_sessions SET last_seen_at = created_at WHERE last_seen_at IS NULL;",
+        )?;
+    }
     Ok(())
 }
 
@@ -879,6 +2265,31 @@ fn migrate_user_settings(conn: &Connection) -> rusqlite::Result<()> {
     if !has_column(conn, "users", "warn_minutes")? {
         conn.execute_batch(
             "ALTER TABLE users ADD COLUMN warn_minutes INTEGER NOT NULL DEFAULT 75;",
+        )?;
+    }
+    if !has_column(conn, "users", "cancel_cutoff_hours")? {
+        conn.execute_batch(
+            "ALTER TABLE users ADD COLUMN cancel_cutoff_hours INTEGER NOT NULL DEFAULT 24;",
+        )?;
+    }
+    if !has_column(conn, "users", "advance_booking_days")? {
+        conn.execute_batch(
+            "ALTER TABLE users ADD COLUMN advance_booking_days INTEGER NOT NULL DEFAULT 365;",
+        )?;
+    }
+    if !has_column(conn, "users", "timezone")? {
+        conn.execute_batch(
+            "ALTER TABLE users ADD COLUMN timezone TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    if !has_column(conn, "users", "currency")? {
+        conn.execute_batch(
+            "ALTER TABLE users ADD COLUMN currency TEXT NOT NULL DEFAULT 'USD';",
+        )?;
+    }
+    if !has_column(conn, "users", "theme")? {
+        conn.execute_batch(
+            "ALTER TABLE users ADD COLUMN theme TEXT NOT NULL DEFAULT 'slate';",
         )?;
     }
     Ok(())

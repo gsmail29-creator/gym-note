@@ -1,111 +1,110 @@
 # GymNote Handoff
 
-**Last commit:** `b65d6d3` on `main` (`feat: mobile PWA, swipeable day carousel, drag-drop reorder, offline sync, and local Whisper voice logging`)
+**Last commit:** this commit on `main` — `feat: workspaces, scheduling/timezones, billing/tax/invoices, themes, exercise context, program builder`
 
-**Working tree:** large uncommitted feature set (see §4). Nothing staged/committed yet.
+**Working tree:** clean after this commit (all previously uncommitted work + latest exercises/programs/themes/UI polish committed together).
+
+**Verification (last run):**
+- `cargo test` → **110 passed, 0 failed**
+- `npm --prefix web run build` → passes (`tsc --noEmit` + vite build)
+- `gymnote-backend.service` active on `:3000` serving current binary + `web/dist` (200)
+
+**Design docs:** `.kiro/HIGH_LEVEL_DESIGN.md` + `.kiro/designs/<area>.md` (low-level designs). See `.kiro/README.md`.
 
 ---
 
 ## 1. Architecture & Key Files
 
 - **Rust Backend (`src/`):**
-  - [src/main.rs](src/main.rs): Serves `web/dist` automatically when present (configurable via `GYM_NOTE_DB`, `GYM_NOTE_PORT`, `GYM_NOTE_WEB_DIR`), listening on `0.0.0.0:3000`. Video uploads stored under `GYM_NOTE_UPLOAD_DIR` (default `uploads/videos`).
-  - [src/db.rs](src/db.rs): SQLite schema + migrations. `migrate_blocks_archive` runs **after** table creation (fresh-DB fix). New migrations: `migrate_blocks_superset`, `migrate_sets_type`, `migrate_sets_video`, trainer coaching tables (links, assignments, session comments/review).
-  - [src/lib.rs](src/lib.rs): Axum API routes including:
-    - `PATCH /api/sessions/{id}`: supports clearing `goal` (`""`) and readiness scores (`0`), plus post-workout fields (`post_rpe`, `post_feeling`, `duration_seconds`, `finished_at`).
-    - `POST /api/sessions/{id}/reset`: clears logged sets/checkmarks/notes, check-in readiness/goal, and post-workout checkout while keeping exercise blocks and set rows.
-    - `PATCH /api/blocks/{id}`: supports `sort_order` reordering and `superset_group` (normalized uppercase, max 4 chars; `""` clears).
-    - `PATCH` & `DELETE /api/sets/{id}`: supports `set_number` reordering, `set_type` (`working` | `warmup` | `drop` | `failure`), and set deletion with automatic `1..N` renumbering.
-    - `GET/POST/DELETE /api/sets/{id}/video`: per-set video upload/download/delete (100 MB limit, auth-checked, served with range support).
-    - Session responses include `pr_best` per block (best weight, Epley e1RM, best volume from prior non-warmup completed sets).
-    - `POST /api/voice/transcribe`: proxies audio to local Whisper (`GYM_NOTE_WHISPER_ADDR`, default `127.0.0.1:3001`).
-    - Trainer coaching endpoints:
-      - `GET/POST /api/trainer/clients`: trainer roster (with `last_session_date`, `total_sessions`, `unreviewed_sessions`, `sessions_this_week`) and invite a client by email.
-      - `GET /api/coach-links`: current user's trainer links (pending/active/ended).
-      - `POST /api/trainer-clients/{id}/{accept|decline|end}`: client accepts/declines or either side ends a link.
-      - `GET/POST /api/assignments`, `PATCH/DELETE /api/assignments/{id}`: assign a template to a client by specific date or repeating weekday (`start_date`/`end_date`), with completion tracking (`completed_session_id`/`completed_at`).
-      - `GET/POST /api/sessions/{id}/comments`, `PATCH/DELETE /api/session-comments/{id}`, `PATCH /api/sessions/{id}/review`: session feedback thread and reviewed/unreviewed workflow.
-      - Earlier trainer APIs also present/tested: users & trainer-client links, trainer plans, subscriptions/supervised quota, scheduling (slots, bookings, approvals, recurring generation).
-  - [src/db.rs](src/db.rs) schema also tracks users/roles, sessions, templates, plans, subscriptions, schedule slots/bookings.
-
+  - [src/main.rs](src/main.rs): serves `web/dist`; env `GYM_NOTE_DB`, `GYM_NOTE_PORT`, `GYM_NOTE_WEB_DIR`; listens `0.0.0.0:3000`; `GYM_NOTE_EXERCISE_MEDIA_DIR` (default `uploads/exercises`) served at `/exercise-images`.
+  - [src/db.rs](src/db.rs): SQLite schema + idempotent migrations. 42 tables. Key recent migrations: `migrate_user_settings` (timezone/currency/theme), `migrate_billing_v2` (tax/invoice line items/seller snapshot), `migrate_workspaces`, `migrate_exercises_v2` (aliases, duplicate merges, block source names), `migrate_exercises_context` (context/favorites/media/equipment + starter text), `migrate_program_builder` (template metadata + block prescription fields).
+  - [src/lib.rs](src/lib.rs): Axum routes; auth cookie/Bearer, 30-min idle timeout, invite-only signup, rate limits.
+    - **Workspaces/coaching:** workspace CRUD/members/roster, dashboard/reviews, client profile tabs, goals/milestones, item/session comments, grading/feedback share, notifications/web push.
+    - **Scheduling:** working hours → auto slots, spots/group capacity, recurring series, trainer slots/bookings, cutoffs/advance window, UTC storage + per-user IANA timezone localization, FullCalendar v7.
+    - **Billing:** offline-first subscription cycles/invoices; Business & tax settings (business name/email/phone/address, tax label/rate/inclusive/number); subscription/manual invoice generation with line items, discounts, tax snapshot, seller snapshot; tax-inclusive/exclusive calc; apply-tax-to-open endpoint (`/api/trainer/invoices/apply-tax`, UI disabled when no open invoices need changes); standard HTML invoice document `/api/invoices/{id}/html`; partial/offline payments, waterfall allocation, unapplied credit auto-applied on payment/invoice creation + startup backfill (`apply_client_credit`); trainer credit endpoint kept as safety; Stripe backend dormant.
+    - **Exercises:** library CRUD with ownership (`created_by`), context fields (`description`, `cues`, `keywords`, `secondary_muscles`), favorites (`user_exercise_favorites`), `exercise_aliases` + normalized/compact matching, `exercise_media` (local demo images at `/exercise-images/flat/...` or external demo links), detail endpoint with personal usage history (sessions/last performed/best set), context-aware token search with relevance ranking (name > alias > keywords > context), equipment filter, favorites filter; alias-aware duplicate guard; `blocks.source_exercise_name` provenance.
+    - **Templates/Programs:** templates with metadata (`description`, `duration_min`, `level`, `tags`, `archived_at`, computed `assigned_count`), blocks with `default_sets`, `block_type`, `target_reps`, `rest_sec`, `target_weight`, `notes`, `superset_group`; exercise library picker; duplicate/archive/preview; assign endpoint (`/api/assignments`) reused from Programs UI for one/many clients by date or weekday range; client-context builder loads client goals/notes/sessions and saves a **separate template copy** (`POST /api/templates`).
+    - **Other:** sessions/blocks/sets/PR/last-time/videos/reset/copy/archive, stats, TrainHeroic CSV import (`import_trainheroic_parse`/`batch` with alias/normalized exercise resolution), Whisper transcribe proxy, legacy endpoints remain.
 - **Frontend (`web/`):**
-  - [web/vite.config.ts](web/vite.config.ts): `vite-plugin-pwa` manifest + service worker (`devOptions.enabled: false`), `allowedHosts: true` for Cloudflare Tunnel, `/api` proxy to `127.0.0.1:3000`.
-  - [web/src/offline.ts](web/src/offline.ts): `localStorage` cache (`gymnote:cache:v1:<userId>`) + mutation outbox (`gymnote:outbox:v1`) with auto-flush on `online` / focus / 10s sync.
-  - [web/src/App.tsx](web/src/App.tsx) & [web/src/styles.css](web/src/styles.css):
-    - Mobile-first layout (`16px` inputs to prevent iOS zoom, single-row sets grid, progressive-disclosure per-set & exercise notes).
-    - Topbar compact timer chips (`⏱` Session, `⏳` Rest) with popovers.
-    - 3-panel GPU paper-slide day carousel (`[Yesterday | Today | Tomorrow]`), centered date stepper, directional `← Today` / `Today →`, pull-to-refresh (`↻`), and 10s background sync.
-    - Pre-session check-in editor, gentle check-in + auto-start timer prompt on first log, past/future edit warning banners, `Finish Workout` + post-workout checkout modal, and overtime (`warnMinutes`) prompt.
-    - Press-and-hold marching-ants edit mode on exercise cards (click/tap outside saves & exits), pointer drag-and-drop reordering for both exercise cards and set rows with edge auto-scroll.
-    - Superset grouping UI (`A1`/`A2` labels, group picker) and per-set type badges/selector (`working`/`warmup`/`drop`/`failure`) with warmup-set generation.
-    - PR celebration banner/toast (weight, e1RM, volume PRs) and finish-workout PR summary.
-    - Per-set video attach/record/preview.
-    - Session reset action.
-    - Floating `🎤` voice-log button with `MediaRecorder` + auto-silence detection + exercise soft-selection; expanded commands: `log`, `multi_log`, `add_sets`, `delta`, `same`, `done`, `delete`, `note`, `exercise_note`, `set_type`, `rest` (start/pause/reset), `switch` (next/prev), `encourage`; handles hundreds/ordinals/decimals.
-    - Trainer-centric views (current active work):
-      - Trainer nav when `role === "trainer"`: Clients, Programs, Today, Templates, History & Stats, Exercises (default screen = Clients).
-      - `TrainerClientsScreen`: roster grouped Pending/Active/Ended, add client by email, search, per-client stats and unreviewed badge, End coaching action, Open client.
-      - `TrainerClientScreen` tabs: **Overview** (stats + recent sessions + assignment counts), **Sessions** (full `SessionView` read/write + `SessionFeedbackPanel`), **Stats & History** (`HistoryScreen` scoped to client), **Program** (`ClientProgramPanel` assignment CRUD); header `+ Start session` launches `PreSessionWizard` for the client.
-      - `TrainerProgramsScreen`: custom template CRUD (name, goal, ordered blocks with exercise/sets/type).
-      - `SessionFeedbackPanel`: comment thread with Coach badge, add/edit/delete comments, mark reviewed/unreviewed.
-      - Client side: pending/active coach links banner (`accept`/`decline`/`end`), assigned workouts shown on day view, feedback panel on own sessions.
-      - Settings modal has a role toggle ("Trainer mode" Enable/Disable via `PATCH /api/me`).
-  - [web/src/api.ts](web/src/api.ts): mirrors new types (`SetType`, `ExercisePrBest`, `superset_group`, `set_type`, `has_video`, `RosterClient`, `CoachLink`, `Assignment`, `SessionFeedback`, etc.) and endpoints (`resetSession`, `uploadSetVideo`, `deleteSetVideo`, trainer roster/links, assignments, comments/review).
-- **Local Whisper Server (`scripts/`):**
-  - [scripts/whisper_server.py](scripts/whisper_server.py): Persistent HTTP server on `127.0.0.1:3001` using `faster-whisper` (`base.en`, `cpu`, `int8`, `av==15.1.0` in `~/.local/share/gym-note-whisper`).
-- **Systemd user services + helper scripts (`scripts/`, untracked):**
-  - [scripts/systemd/gymnote-backend.service](scripts/systemd/gymnote-backend.service), [scripts/systemd/gymnote-tunnel.service](scripts/systemd/gymnote-tunnel.service)
-  - [scripts/install-systemd-user.sh](scripts/install-systemd-user.sh), [scripts/restart-server.sh](scripts/restart-server.sh) (cargo build + restart backend), [scripts/restart-frontend.sh](scripts/restart-frontend.sh) (npm build into `web/dist`), [scripts/tunnel-url.sh](scripts/tunnel-url.sh), [scripts/systemd-user.md](scripts/systemd-user.md).
+  - `vite.config.ts`: React + Vite PWA (autoUpdate, Workbox, `push-sw.js`, `/api` proxy, allowedHosts).
+  - `src/offline.ts`: localStorage cache + mutation outbox.
+  - `src/App.tsx` / `src/styles.css`:
+    - Mobile-first responsive UI; fluid wide layout (`max-width: clamp(1040px, 88vw, 1800px)`), fixed settings 960/invoice 1000 caps; no horizontal overflow at 390–2560.
+    - **8 themes** stored in `users.theme`: Slate (default), Warm, Nordic, Rosé Pine, Everforest, Dark, Catppuccin, Tokyo Night. Semantic CSS tokens + theme blocks; FullCalendar `--fc-classic-*` palette mapped to tokens; print forces light invoice colors; Settings → Color scheme swatch picker (persisted via `PATCH /api/auth/me`).
+    - **Accessibility:** focus-visible outlines, skip link, reduced-motion support, touch targets, ARIA labels on controls/modals/menus.
+    - Navigation: Settings lives in top-right user dropdown (Account, Settings, Admin, Log out) — removed from left nav; Currency lives in Business → Business & tax settings; personal nav Today/Sessions/Templates/History & Stats/Exercises/Billing; coach nav Dashboard/Clients/Invites/Reviews/Calendar/Programs/Business/Exercises.
+    - **Programs UI:** generic template library (workspace goals card removed), card metadata/badges/Assigned count, Preview/Duplicate/Assign/Archive overflow; metadata + block prescription editor modal; searchable exercise picker modal; Assign modal (multi-client, specific date or weekly range); “Design for client” and “Customize for client” with client context panel (active goals + Add, recent notes, recent sessions); saves as separate template copy named `<Template> — <Client>`.
+    - **Exercises UI:** card grid with equipment grouping (`Equipment not set` section at bottom), favorites, filters, context-aware debounced search, detail modal (RepDB/free-exercise-db demo photos + demo/attribution notes, description, numbered cues list, keywords, usage history, edit/delete owned custom), custom exercise modal with context fields.
+    - **Billing/invoices:** standard invoice document page + HTML download/print (prints clean server-rendered invoice via hidden iframe; print CSS isolated/always light), Business & tax settings, client billing tab, invoices tabs, payments/unapplied credit list (auto-apply message), tax override fields on ad-hoc invoice forms.
+    - Invites page split into **Pending invites** and **Invite history** (row shows inviter).
+    - Other: reviews, sessions, calendars, notifications bell, voice FAB, offline banner, mobile carousel, goals, etc.
+  - **Exercise data scripts:** `scripts/import_free_exercise_db.py` (public-domain text; optional demo-only hotlinked photos; flags: `--fill-fuzzy-context`, `--reset-fuzzy-context`) and `scripts/import_repdb.py` (RepDB free tier text + local 512px WebP images with attribution; currently RepDB in-app media is switched off in favor of free-exercise-db demo photos).
+- **Systemd helpers (`scripts/`):** `gymnote-backend.service`, `gymnote-tunnel.service`, `install-systemd-user.sh`, `restart-server.sh`, `restart-frontend.sh`, `tunnel-url.sh`, `systemd-user.md`.
+- **Uploads:** `uploads/` ignored by git; current demo exercise images in `uploads/exercises/flat/` (RepDB unused after switching back); session set videos in `uploads/videos`; progress photos in `uploads/photos`.
 
 ---
 
-## 2. Running the Stack Locally
+## 2. Running Locally
 
-Current machine state (last verified): backend runs via `gymnote-backend.service` on port `3000` (latest binary), Vite dev server runs on `127.0.0.1:5173`, Cloudflare tunnel via `gymnote-tunnel.service`.
+1. Backend: `./scripts/restart-server.sh` (build + restart systemd). If `AddrInUse`, kill stray `target/debug/gym_note`.
+2. Frontend prod: `./scripts/restart-frontend.sh` (builds `web/dist`; backend serves it).
+3. Frontend dev: `cd web && npm run dev` → `:5173`.
+4. Whisper (optional): `~/.local/share/gym-note-whisper/bin/python scripts/whisper_server.py`.
+5. Public tunnel: `./scripts/tunnel-url.sh`; keep awake with `systemd-inhibit --what=idle:sleep --why="GymNote tunnel" sleep 10800`.
 
-1. **Backend:** `./scripts/restart-server.sh` (or `cargo run` when not using systemd). If the service crash-loops with `AddrInUse`, kill any manually started `./target/debug/gym_note` holding port 3000, then `systemctl --user restart gymnote-backend.service`.
-2. **Frontend dev (HMR):** `cd /home/gaurav/gym-note/web && npm run dev` → http://localhost:5173
-3. **Production frontend served by backend:** `./scripts/restart-frontend.sh` (builds `web/dist`; no backend restart needed) → http://localhost:3000
-4. **Whisper server (optional, for `🎤` voice logging):**
-   ```bash
-   ~/.local/share/gym-note-whisper/bin/python /home/gaurav/gym-note/scripts/whisper_server.py
-   ```
-5. **Public HTTPS share:** `./scripts/tunnel-url.sh` prints the current Cloudflare quick tunnel URL (or run `~/.local/bin/cloudflared tunnel --url http://127.0.0.1:3000`).
-6. **Keep laptop awake while hosting:**
-   ```bash
-   systemd-inhibit --what=idle:sleep --why="GymNote tunnel" sleep 10800
-   ```
-
-**Seeing trainer views:** sign in → click name pill (top-right) → Settings → Trainer mode → Enable. Nav switches to Clients/Programs. Add a client by email; log in as that account to accept the coach request. (Note: current toggle mutates `users.role`; a separate workspace switch would be more standard.)
+**Test accounts (local DB):** Test Trainer `trainer@test.local` / `password123` (admin, owns Test Trainer's Log + Test Trainer's Coaching); Test Client `client@test.local` / `password123`; demo clients `@demo.local` (Alice/Bob/Priya/Marcus active, Eva/Sofia pending, Zoe ended); Coach Alex `alex@demo.local` separate coaching workspace with Test Client as shared client. Trainers' themes default `slate`; timezones `America/Denver` / currency `CAD` (trainer) / `USD` others. Exercises library currently **297 rows** (duplicates merged; aliases preserved; all have equipment, descriptions, cues/instructions, and demo images; ~108 have precise free-exercise-db instructions, rest use closest fallback mappings).
 
 ---
 
-## 3. Known Issues / Next Steps
+## 3. Product Gap Analysis (updated)
 
-- **`cargo test` status:** 79 passed, 1 failed (`session_with_readiness_goal_and_template` at `tests/api_integration.rs:4106` still asserts `readiness_mood: 0` → 400, but `update_session` now treats `0` as "clear" → 200). Update the test to the new clearing contract and add explicit clear-case assertions.
-- **No integration tests yet** for the new trainer coaching endpoints: `/api/trainer/clients`, `/api/coach-links`, `/api/trainer-clients/{id}/{action}`, `/api/assignments*`, `/api/sessions/{id}/comments`, `/api/session-comments/{id}`, `/api/sessions/{id}/review`. Add coverage (auth, ownership/active-link enforcement, validation, completion linking).
-- **Frontend verification:** `npm --prefix web run build` passes (`tsc --noEmit` + vite build).
-- **Trainer UX refactor idea:** replace the Settings role toggle with an explicit workspace/coach view and a dashboard/inbox home (unreviewed sessions, pending invites, today's clients); keep ability to train yourself and coach simultaneously.
-- **Uncommitted work:** §4 changes are not committed. Update/verify end-to-end smoke test before committing.
-- **24/7 Cloud Hosting:** repo is ready for single-binary VM deploy (Google Cloud `e2-micro` Always Free / Fly.io with persistent volume for `gym-note.db` + `uploads/`), or local via `cloudflared` / Tailscale Funnel.
-- **Uploads persistence:** `uploads/` is gitignored; back it up/persist on deploy.
-- **Note:** `HANDOFF.md`, `.geminiignore`s, and `scripts/` helpers are untracked; keep or remove before future commits as preferred.
+Benchmarked against Trainerize/TrueCoach/TrainHeroic/Everfit/PT Distinction.
+
+Done recently: workspaces, scheduling/timezones/recurring series/spots, Billing/Tax/invoices/standard invoice docs/partial payments/unapplied credit auto-apply, notifications/web push, client profiles/goals/notes/metrics/photos, session timeout, exercise context/favorites/detail/search ranking/media/dedupe/alias mapping, program template builder v1 (metadata/prescription/exercise picker/clone/archive/preview/assign/client-context separate copy), themes/accessibility/responsive wide layout.
+
+Still missing / next:
+1. **Programs v2:** multi-week Program → Week → Day → Template structure, periodization/phases, calendar scheduling, auto-progression/%1RM, duplicate/move weeks; currently templates are flat single workouts.
+2. **Messaging:** no general coach↔client chat (only session/item comments); no notification deep links; notifications in-app+push only.
+3. **Onboarding/intake:** no intake forms/PAR-Q/waivers/consent.
+4. **Check-ins/nutrition:** body metrics/photos exist; no scheduled check-in forms with coach review, habit/task tracking, nutrition/macros/meal plans.
+5. **Payments:** offline-first cycles/invoices/tax/payments done; still missing trials/coupons, refunds/credit notes, proration, dunning, package credits, encrypted Stripe secrets, cancellation/offboarding flow, email delivery; Stripe dormant.
+6. **Exercises:** real instructions for all are mapped approximations for niche variants; curated per-exercise media licensing decision pending (free-exercise-db images demo-only/unclear; RepDB free tier requires attribution/no dataset redistribution; Kinetic MIT offers text/YouTube links); substitutions, upload media per exercise, instructions editing for built-ins, exercise history per client from coach view.
+7. **Scheduling polish:** drag-to-reschedule, external calendar sync, reminders, waitlist, location/video-call links, availability templates.
+8. **Analytics/ops:** adherence %, churn/retention, revenue reports, payouts/commissions, granular roles, client reassignment, audit log; reports lightweight HTML/print.
+9. **Branding/delivery:** custom logo/colors/domain, onboarding automation, program autoflows.
+10. **Account/security:** email verification/password reset/2FA, GDPR export/delete, upload quotas/backups; push requires HTTPS and DB VAPID key.
+11. **Mobile:** PWA web push over HTTPS works; no native app/background timers; offline editing limited to logging.
+12. **DB/architecture (deferred):** single global `Arc<Mutex<Connection>>` serializes requests; plan WAL/pool/`spawn_blocking` or Postgres when multi-tenant concurrency arrives; use JSON columns for evolving context instead of new tables; prune legacy tables only via deprecation/telemetry (`trainer_clients`, `trainer_time_off`, `recurring_bookings`, `template_schedule`, etc.); dashboards/stats should use rollups/read models before scaling.
+
+Priority suggestion: Programs v2 → messaging/chat → exercise media/licensing + instructions curation → check-ins/nutrition → payments/offboarding → calendar sync/analytics.
 
 ---
 
-## 4. Uncommitted Changes Summary
+## 4. Session Timeout & Auth
 
-Modified: `.gitignore`, `src/db.rs`, `src/lib.rs`, `tests/api_integration.rs`, `web/.geminiignore`, `web/src/App.tsx`, `web/src/api.ts`, `web/src/styles.css`.
-Untracked: `.geminiignore`, `HANDOFF.md`, `scripts/` (systemd/restart/tunnel helpers).
+- 30-min idle timeout: backend `auth_sessions.last_seen_at` checked/slid per request; frontend activity tracking + logout; test `idle_session_expires_after_30_minutes`.
+- Auth: Argon2 passwords, HttpOnly cookie `gym_note_session` (SameSite=Lax, 30d) or Bearer, invite-only signup, admin signup requests.
+- Themes persist in `users.theme` via `PATCH /api/auth/me` (`slate|warm|nord|dark|rose|everforest|catppuccin|tokyo`); validated in backend and test.
 
-Added features:
-- **Trainer-centric views:** trainer roster + invite flow, coach-link acceptance/ending, client detail with Overview/Sessions/Stats & History/Program tabs, assignment CRUD (specific date or repeating weekday), custom program/template builder, session feedback comments + reviewed tracking, client-side coach requests and assigned-workout display.
-- **Trainer backend:** roster/coach-links/assignments/comments/review routes + tables/migrations.
-- Superset grouping on blocks (schema, API, UI labels/picker).
-- Set types (`working`/`warmup`/`drop`/`failure`) with UI badges/selector and warmup-set generation.
-- Exercise PR tracking (`pr_best` in responses, PR detection/celebration, finish summary).
-- Per-set video upload/download/delete with auth + filesystem storage under `uploads/videos`.
-- Session reset endpoint + UI action.
-- Expanded voice command parser and encouragement replies.
-- Fresh-DB migration ordering fix plus new column migrations.
-- Systemd user service files + helper scripts.
+---
+
+## 5. Known Issues / Next Steps
+
+- **Programs v2 pending:** multi-week programs/phases/day scheduling; template copies currently stored as independent templates (no source link).
+- **Exercise data cleanup:** `Calf Raise` block remains unmatched; instructions for fuzzy-matched variants are approximate; duplicate detection should continue reviewing descriptions/cues.
+- **Exercise media licensing:** current popup photos hotlinked from free-exercise-db (README warns images not clearly public domain; flagged `demo_only=1`); RepDB free images were tried (local WebP + attribution) but visuals disliked; before production replace with owned/trainer media or clearly licensed source; YouTube embeds free but can show ads.
+- **Legacy/compat endpoints:** `/api/trainer-clients*`, `/api/trainer/clients`, `/api/coach-links`, `/api/users`, `users.role` remain; decide keep/remove with deprecation plan.
+- **Push delivery:** real push requires HTTPS tunnel + browser permission; no delivery tests.
+- **Uploads persistence:** `uploads/` gitignored; back up/persist on deploy.
+- **Invoice print:** uses hidden iframe of `/api/invoices/{id}/html` and print isolation; direct Ctrl+P forced light tokens.
+- **24/7 hosting:** single binary + persistent volume for `gym-note.db` + `uploads/`; tunnel works.
+
+---
+
+## 6. Latest Feature Summary (this commit)
+
+- **Billing/Invoices:** business details + tax settings; standard invoice page/HTML layout; tax row/line column/fallback fixes; apply-tax disabled when current; unapplied credit auto-apply + startup backfill; tax overrides on ad-hoc invoices; print-to-PDF fixed; currency moved to Business & tax settings.
+- **UI/themes:** 8 persisted themes + FullCalendar palette mapping + contrast tuning; focus-visible/skip link/reduced motion/touch polish; fluid wide layout (clamp up to 1800px); alignment fixes (checkbox fields, goal pct, chart labels, headers, calendar actions); Settings in user dropdown; invites split Pending/History.
+- **Exercises:** duplicate mapping/merge (aliases/import resolution/source names); context fields + favorites + media; detail/history; ranked context search; custom CRUD/ownership; equipment backfill/grouping; free-exercise-db text + demo images; RepDB import script; dedupe follow-up (Lunge Walk/EZ Bar Skull Crusher merged, Assault Bike mapping fixed); all 297 exercises have equipment/description/cues.
+- **Programs v1 / client context:** template metadata + prescription fields + exercise picker + duplicate/archive/preview/assign multi-client; generic library clean; Design/Customize for client with client goals/notes/sessions sidebar; saves separate template copy.
+- **Scripts/tests:** `scripts/import_free_exercise_db.py`, `scripts/import_repdb.py`; tests now **110 passing**.

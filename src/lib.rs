@@ -5,17 +5,143 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::StatusCode,
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     http::{header, HeaderMap, HeaderName, HeaderValue},
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
+use ct_codecs::{Base64UrlSafeNoPadding, Encoder};
+use rand::RngCore;
 use rusqlite::OptionalExtension;
+use sad_web_push::{
+    ContentEncoding, HyperWebPushClient, SubscriptionInfo, VapidSignatureBuilder, WebPushClient,
+    WebPushMessageBuilder, WebPushError,
+};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
 use tower_http::services::{ServeDir, ServeFile};
+
+fn parse_tz(name: &str) -> Tz {
+    name.trim().parse::<Tz>().unwrap_or(chrono_tz::UTC)
+}
+
+fn user_currency(conn: &rusqlite::Connection, user_id: i64) -> String {
+    conn.query_row("SELECT currency FROM users WHERE id = ?1", [user_id], |r| r.get::<_, String>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "USD".to_string())
+        .to_uppercase()
+}
+
+fn user_timezone(conn: &rusqlite::Connection, user_id: i64) -> Tz {
+    let name: Option<String> = conn
+        .query_row("SELECT timezone FROM users WHERE id = ?1", [user_id], |row| row.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    match name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tz) => parse_tz(tz),
+        None => server_timezone(),
+    }
+}
+
+fn server_timezone() -> Tz {
+    iana_time_zone::get_timezone()
+        .ok()
+        .and_then(|name| name.parse::<Tz>().ok())
+        .unwrap_or(chrono_tz::UTC)
+}
+
+fn format_naive_stored(dt: NaiveDateTime) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+fn parse_stored_datetime(value: &str) -> Option<NaiveDateTime> {
+    let trimmed = value.trim();
+    NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M"))
+        .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S"))
+        .ok()
+}
+
+fn now_utc_naive_string() -> String {
+    format_naive_stored(Utc::now().naive_utc())
+}
+
+/// Convert a wall-clock date/time in `tz` to stored UTC naive string.
+fn local_wall_to_utc_naive(date: &str, time: &str, tz: Tz) -> Option<String> {
+    let date = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").ok()?;
+    let time_trimmed = time.trim();
+    let time = NaiveTime::parse_from_str(time_trimmed, "%H:%M:%S")
+        .or_else(|_| NaiveTime::parse_from_str(time_trimmed, "%H:%M"))
+        .ok()?;
+    let local = NaiveDateTime::new(date, time);
+    let dt = tz.from_local_datetime(&local).earliest()?;
+    Some(format_naive_stored(dt.naive_utc()))
+}
+
+fn local_datetime_to_utc_naive(value: &str, tz: Tz) -> Option<String> {
+    let local = parse_stored_datetime(value)?;
+    let dt = tz.from_local_datetime(&local).earliest()?;
+    Some(format_naive_stored(dt.naive_utc()))
+}
+
+/// Convert stored UTC naive string to wall-clock string in `tz` (same naive format).
+fn utc_naive_to_local_string(value: &str, tz: Tz) -> String {
+    match parse_stored_datetime(value) {
+        Some(utc_naive) => {
+            let local = Utc.from_utc_datetime(&utc_naive).with_timezone(&tz);
+            format_naive_stored(local.naive_local())
+        }
+        None => value.to_string(),
+    }
+}
+
+fn convert_utc_opt_to_local(value: Option<String>, tz: Tz) -> Option<String> {
+    value.map(|v| utc_naive_to_local_string(&v, tz))
+}
+
+fn local_today_for_tz(tz: Tz) -> NaiveDate {
+    Utc::now().with_timezone(&tz).date_naive()
+}
+
+fn weekday_from_days(z: i64) -> i64 {
+    (z + 3).rem_euclid(7)
+}
+
+fn format_hhmm_from_minutes(minutes: i64) -> String {
+    let mins = minutes.rem_euclid(1440);
+    format!("{:02}:{:02}", mins / 60, mins % 60)
+}
+
+fn next_wall_occurrence_in_viewer(
+    day_of_week: i64,
+    start_time: &str,
+    trainer_tz: Tz,
+    viewer_tz: Tz,
+) -> Option<(i64, String)> {
+    let Some(start_min) = parse_hhmm(start_time) else {
+        return None;
+    };
+    let today = local_today_for_tz(trainer_tz);
+    let current_dow = today.weekday().num_days_from_monday() as i64;
+    let delta = (day_of_week - current_dow).rem_euclid(7);
+    let date = today + chrono::Duration::days(delta);
+    let date_str = date.format("%Y-%m-%d").to_string();
+    let time_str = format_hhmm_from_minutes(start_min);
+    let utc = local_wall_to_utc_naive(&date_str, &time_str, trainer_tz)?;
+    let utc_naive = parse_stored_datetime(&utc)?;
+    let viewer_local = Utc.from_utc_datetime(&utc_naive).with_timezone(&viewer_tz);
+    Some((
+        viewer_local.weekday().num_days_from_monday() as i64,
+        viewer_local.format("%H:%M").to_string(),
+    ))
+}
 
 #[derive(Clone)]
 struct AppState {
@@ -44,6 +170,7 @@ struct SessionSummary {
     post_feeling: Option<i64>,
     duration_seconds: Option<i64>,
     finished_at: Option<String>,
+    reviewed_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -214,10 +341,17 @@ struct SessionResponse {
 }
 
 #[derive(Serialize)]
+struct RepMaxBest {
+    reps: i32,
+    weight: f64,
+}
+
+#[derive(Serialize)]
 struct ExercisePrBest {
     best_weight: Option<f64>,
     best_e1rm: Option<f64>,
     best_volume: Option<f64>,
+    rep_maxes: Vec<RepMaxBest>,
 }
 
 #[derive(Serialize)]
@@ -397,6 +531,7 @@ fn load_pr_best(
     let mut best_weight: Option<f64> = None;
     let mut best_e1rm: Option<f64> = None;
     let mut best_volume: Option<f64> = None;
+    let mut rep_maxes: std::collections::BTreeMap<i32, f64> = std::collections::BTreeMap::new();
 
     let rows = stmt.query_map(
         (user_id, session_id, &session_date, exercise_id, &exercise_name),
@@ -423,6 +558,14 @@ fn load_pr_best(
         if best_volume.map_or(true, |b| vol > b) {
             best_volume = Some(vol);
         }
+        rep_maxes
+            .entry(reps)
+            .and_modify(|b| {
+                if w > *b {
+                    *b = w;
+                }
+            })
+            .or_insert(w);
     }
 
     if best_weight.is_none() {
@@ -432,6 +575,10 @@ fn load_pr_best(
             best_weight,
             best_e1rm,
             best_volume,
+            rep_maxes: rep_maxes
+                .into_iter()
+                .map(|(reps, weight)| RepMaxBest { reps, weight })
+                .collect(),
         }))
     }
 }
@@ -454,7 +601,7 @@ fn load_session(
 ) -> rusqlite::Result<Option<SessionResponse>> {
     let session = conn
         .query_row(
-            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at FROM sessions WHERE id = ?1 AND archived_at IS NULL",
+            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at, reviewed_at FROM sessions WHERE id = ?1 AND archived_at IS NULL",
             [session_id],
             |row| {
                 Ok((
@@ -603,6 +750,7 @@ fn session_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session
         post_feeling: row.get(15)?,
         duration_seconds: row.get(16)?,
         finished_at: row.get(17)?,
+        reviewed_at: row.get(18)?,
     })
 }
 
@@ -686,12 +834,11 @@ async fn list_sessions(
 
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
-    // Clients can only list their own sessions; trainers default to their own
-    // and can filter only to active clients.
-    if query.user_id.is_none() || authed.role == "client" {
+    // Default to own sessions; only an active coach may filter to a coached client.
+    if query.user_id.is_none() || !user_is_coach(&conn, authed.id)? {
         query.user_id = Some(authed.id);
     } else if let Some(target) = query.user_id {
-        if !can_access_user(&conn, target, &authed)? {
+        if target != authed.id && !can_access_user(&conn, target, &authed)? {
             return Ok(Json(vec![]));
         }
     }
@@ -699,7 +846,7 @@ async fn list_sessions(
     // Optional filters combine with AND: user_id, exact day, calendar month.
     let mut stmt = conn
         .prepare(
-            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at FROM sessions
+            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at, reviewed_at FROM sessions
              WHERE (?1 IS NULL OR user_id = ?1)
                AND (?2 IS NULL OR session_date = ?2)
                AND (?3 IS NULL OR substr(session_date, 1, 7) = ?3)
@@ -793,15 +940,7 @@ async fn create_session(
             if !user_exists(&conn, created_by)? {
                 return Err(StatusCode::NOT_FOUND);
             }
-            let active_link: Option<()> = conn
-                .query_row(
-                    "SELECT 1 FROM trainer_clients WHERE trainer_id = ?1 AND client_id = ?2 AND status = 'active'",
-                    (created_by, user_id),
-                    |_| Ok(()),
-                )
-                .optional()
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            if active_link.is_none() {
+            if !can_coach_user(&conn, created_by, user_id)? {
                 return Err(StatusCode::FORBIDDEN);
             }
             created_by
@@ -844,8 +983,14 @@ async fn create_session(
                 "SELECT t.id FROM workout_templates t
                  WHERE t.id = ?1 AND t.archived_at IS NULL
                    AND (t.is_builtin = 1 OR t.user_id = ?2
-                        OR EXISTS (SELECT 1 FROM trainer_clients tc
-                                   WHERE tc.trainer_id = t.user_id AND tc.client_id = ?2 AND tc.status = 'active'))",
+                        OR EXISTS (
+                            SELECT 1 FROM workspace_members cm
+                            JOIN workspace_members tm ON tm.workspace_id = cm.workspace_id
+                            JOIN workspaces w ON w.id = cm.workspace_id
+                            WHERE cm.user_id = ?2 AND cm.role = 'client' AND cm.status = 'active'
+                              AND tm.user_id = t.user_id AND tm.role IN ('owner', 'coach') AND tm.status = 'active'
+                              AND w.kind IN ('coaching', 'gym')
+                        ))",
                 (template_id, user_id),
                 |r| r.get(0),
             )
@@ -869,7 +1014,8 @@ async fn create_session(
         let found: Option<i64> = tx
             .query_row(
                 "SELECT a.id FROM workout_assignments a
-                 JOIN trainer_clients tc ON tc.trainer_id = a.trainer_id AND tc.client_id = a.client_id AND tc.status = 'active'
+                 JOIN workspace_members cm ON cm.workspace_id = a.workspace_id
+                      AND cm.user_id = ?2 AND cm.role = 'client' AND cm.status = 'active'
                  WHERE a.id = ?1 AND a.client_id = ?2 AND a.archived_at IS NULL",
                 (assignment_id, user_id),
                 |r| r.get(0),
@@ -927,7 +1073,7 @@ async fn create_session(
 
     let created = tx
         .query_row(
-            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at FROM sessions WHERE id = ?1",
+            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at, reviewed_at FROM sessions WHERE id = ?1",
             [session_id],
             session_summary_from_row,
         )
@@ -1122,7 +1268,7 @@ async fn restore_session(
     }
     let restored = conn
         .query_row(
-            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at FROM sessions WHERE id = ?1",
+            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at, reviewed_at FROM sessions WHERE id = ?1",
             [session_id],
             session_summary_from_row,
         )
@@ -1505,6 +1651,228 @@ fn user_role(conn: &rusqlite::Connection, user_id: i64) -> Result<Option<String>
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+// ---------------------------------------------------------------------------
+// Workspaces & membership-based authorization
+// ---------------------------------------------------------------------------
+
+fn load_user_workspaces(
+    conn: &rusqlite::Connection,
+    user_id: i64,
+) -> Result<Vec<WorkspaceSummary>, StatusCode> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT w.id, m.id, w.name, w.kind, w.owner_id, m.role, m.status,
+                    m.calendar_shared, inviter.name, COALESCE(w.review_scope, 'all'), m.created_at
+             FROM workspace_members m
+             JOIN workspaces w ON w.id = m.workspace_id
+             LEFT JOIN users inviter ON inviter.id = m.invited_by
+             WHERE m.user_id = ?1 AND m.status != 'ended' AND m.role != 'client'
+             ORDER BY CASE w.kind WHEN 'personal' THEN 1 ELSE 0 END, w.id",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([user_id], |row| {
+            Ok(WorkspaceSummary {
+                id: row.get(0)?,
+                member_id: row.get(1)?,
+                name: row.get(2)?,
+                kind: row.get(3)?,
+                owner_id: row.get(4)?,
+                role: row.get(5)?,
+                status: row.get(6)?,
+                calendar_shared: row.get::<_, i64>(7)? != 0,
+                invited_by_name: row.get(8)?,
+                review_scope: row.get(9)?,
+                created_at: row.get(10)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(rows)
+}
+
+fn review_scope_clause(scope: &str) -> &'static str {
+    match scope {
+        "coach_only" => {
+            " AND ((s.created_by IS NOT NULL AND s.created_by != s.user_id) OR s.subscription_id IS NOT NULL)"
+        }
+        "self_only" => " AND (s.created_by IS NULL OR s.created_by = s.user_id) AND s.subscription_id IS NULL",
+        _ => "",
+    }
+}
+
+fn create_workspace_with_owner(
+    conn: &rusqlite::Connection,
+    owner_id: i64,
+    name: &str,
+    kind: &str,
+) -> Result<i64, StatusCode> {
+    conn.execute(
+        "INSERT INTO workspaces (name, kind, owner_id) VALUES (?1, ?2, ?3)",
+        (name, kind, owner_id),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let workspace_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, status)
+         VALUES (?1, ?2, 'owner', 'active')",
+        (workspace_id, owner_id),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(workspace_id)
+}
+
+fn ensure_personal_workspace(conn: &rusqlite::Connection, user_id: i64) -> Result<i64, StatusCode> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM workspaces WHERE owner_id = ?1 AND kind = 'personal' ORDER BY id LIMIT 1",
+            [user_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let workspace_id = match existing {
+        Some(id) => id,
+        None => {
+            let name: String = conn
+                .query_row("SELECT name FROM users WHERE id = ?1", [user_id], |row| row.get(0))
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            create_workspace_with_owner(conn, user_id, &format!("{name}'s Log"), "personal")?
+        }
+    };
+    conn.execute(
+        "INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, status)
+         VALUES (?1, ?2, 'owner', 'active')",
+        (workspace_id, user_id),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(workspace_id)
+}
+
+fn ensure_coaching_workspace(conn: &rusqlite::Connection, user_id: i64) -> Result<i64, StatusCode> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM workspaces WHERE owner_id = ?1 AND kind IN ('coaching', 'gym') ORDER BY id LIMIT 1",
+            [user_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(id) = existing {
+        conn.execute(
+            "INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, status)
+             VALUES (?1, ?2, 'owner', 'active')",
+            (id, user_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        return Ok(id);
+    }
+    let name: String = conn
+        .query_row("SELECT name FROM users WHERE id = ?1", [user_id], |row| row.get(0))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    create_workspace_with_owner(conn, user_id, &format!("{name}'s Coaching"), "coaching")
+}
+
+fn workspace_membership(
+    conn: &rusqlite::Connection,
+    workspace_id: i64,
+    user_id: i64,
+) -> Result<Option<(i64, String, String, bool)>, StatusCode> {
+    conn.query_row(
+        "SELECT id, role, status, calendar_shared FROM workspace_members
+         WHERE workspace_id = ?1 AND user_id = ?2",
+        (workspace_id, user_id),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)? != 0)),
+    )
+    .optional()
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// True when the user is an active owner/coach of at least one coaching/gym workspace.
+fn user_is_coach(conn: &rusqlite::Connection, user_id: i64) -> Result<bool, StatusCode> {
+    let found: Option<()> = conn
+        .query_row(
+            "SELECT 1 FROM workspace_members m
+             JOIN workspaces w ON w.id = m.workspace_id
+             WHERE m.user_id = ?1 AND m.status = 'active'
+               AND m.role IN ('owner', 'coach') AND w.kind IN ('coaching', 'gym')
+             LIMIT 1",
+            [user_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(found.is_some())
+}
+
+/// True when the user is an active owner/coach in this specific workspace.
+fn can_manage_workspace(
+    conn: &rusqlite::Connection,
+    workspace_id: i64,
+    user_id: i64,
+) -> Result<bool, StatusCode> {
+    match workspace_membership(conn, workspace_id, user_id)? {
+        Some((_, role, status, _)) => Ok(status == "active" && (role == "owner" || role == "coach")),
+        None => Ok(false),
+    }
+}
+
+/// True when 'coach_id' coaches 'client_id' in at least one shared workspace.
+fn can_coach_user(
+    conn: &rusqlite::Connection,
+    coach_id: i64,
+    client_id: i64,
+) -> Result<bool, StatusCode> {
+    let found: Option<()> = conn
+        .query_row(
+            "SELECT 1 FROM workspace_members c
+             JOIN workspace_members t ON t.workspace_id = c.workspace_id
+             JOIN workspaces w ON w.id = c.workspace_id
+             WHERE c.user_id = ?2 AND c.role = 'client' AND c.status = 'active'
+               AND t.user_id = ?1 AND t.role IN ('owner', 'coach') AND t.status = 'active'
+               AND w.kind IN ('coaching', 'gym')
+             LIMIT 1",
+            (coach_id, client_id),
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(found.is_some())
+}
+
+/// Lowest shared workspace id where 'coach_id' can coach 'client_id'.
+fn shared_workspace_id(
+    conn: &rusqlite::Connection,
+    coach_id: i64,
+    client_id: i64,
+) -> Result<Option<i64>, StatusCode> {
+    conn.query_row(
+        "SELECT c.workspace_id FROM workspace_members c
+         JOIN workspace_members t ON t.workspace_id = c.workspace_id
+         JOIN workspaces w ON w.id = c.workspace_id
+         WHERE c.user_id = ?2 AND c.role = 'client' AND c.status = 'active'
+           AND t.user_id = ?1 AND t.role IN ('owner', 'coach') AND t.status = 'active'
+           AND w.kind IN ('coaching', 'gym')
+         ORDER BY c.workspace_id LIMIT 1",
+        (coach_id, client_id),
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// True if the user exists (404) and has a coaching/gym workspace (400 otherwise).
+fn require_coach(conn: &rusqlite::Connection, user_id: i64) -> Result<(), StatusCode> {
+    if !user_exists(conn, user_id)? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if !user_is_coach(conn, user_id)? {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
 async fn create_user(
     State(state): State<AppState>,
     Json(payload): Json<CreateUserRequest>,
@@ -1539,6 +1907,10 @@ async fn create_user(
     }
 
     let user_id = conn.last_insert_rowid();
+    ensure_personal_workspace(&conn, user_id)?;
+    if payload.role == "trainer" {
+        ensure_coaching_workspace(&conn, user_id)?;
+    }
 
     let created = conn
         .query_row(
@@ -1628,19 +2000,22 @@ async fn create_trainer_client(
 
     let conn = state.db.lock().await;
 
-    let Some(trainer_role) = user_role(&conn, payload.trainer_id)? else {
-        return Err(StatusCode::NOT_FOUND);
-    };
-    if user_role(&conn, payload.client_id)?.is_none() {
+    if !user_exists(&conn, payload.client_id)? {
         return Err(StatusCode::NOT_FOUND);
     }
-    if trainer_role != "trainer" {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    require_coach(&conn, payload.trainer_id)?;
+    let workspace_id = ensure_coaching_workspace(&conn, payload.trainer_id)?;
 
     if let Err(err) = conn.execute(
-        "INSERT INTO trainer_clients (trainer_id, client_id, status, calendar_shared) VALUES (?1, ?2, ?3, ?4)",
-        (payload.trainer_id, payload.client_id, status, if calendar_shared { 1 } else { 0 }),
+        "INSERT INTO workspace_members (workspace_id, user_id, role, status, calendar_shared, invited_by)
+         VALUES (?1, ?2, 'client', ?3, ?4, ?5)",
+        (
+            workspace_id,
+            payload.client_id,
+            status,
+            if calendar_shared { 1 } else { 0 },
+            payload.trainer_id,
+        ),
     ) {
         return Err(if is_constraint_violation(&err) {
             StatusCode::CONFLICT
@@ -1661,7 +2036,9 @@ fn load_trainer_client(
     link_id: i64,
 ) -> Result<Option<TrainerClientResponse>, StatusCode> {
     conn.query_row(
-        "SELECT id, trainer_id, client_id, status, calendar_shared, created_at FROM trainer_clients WHERE id = ?1",
+        "SELECT m.id, w.owner_id, m.user_id, m.status, m.calendar_shared, m.created_at
+         FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id
+         WHERE m.id = ?1 AND w.kind IN ('coaching', 'gym')",
         [link_id],
         |row| {
             Ok(TrainerClientResponse {
@@ -1702,7 +2079,7 @@ async fn update_trainer_client(
     }
 
     conn.execute(
-        "UPDATE trainer_clients SET status = ?1, calendar_shared = ?2 WHERE id = ?3",
+        "UPDATE workspace_members SET status = ?1, calendar_shared = ?2 WHERE id = ?3",
         (&link.status, if link.calendar_shared { 1 } else { 0 }, link_id),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1738,12 +2115,21 @@ fn linked_users(
     Ok(rows)
 }
 
-/// Verifies the user exists (404) and has the expected role (400).
+/// Verifies the user exists (404) and has the expected capability (400).
 fn require_role(
     conn: &rusqlite::Connection,
     user_id: i64,
     expected_role: &str,
 ) -> Result<(), StatusCode> {
+    if !user_exists(conn, user_id)? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if expected_role == "trainer" {
+        if !user_is_coach(conn, user_id)? {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        return Ok(());
+    }
     match user_role(conn, user_id)? {
         None => Err(StatusCode::NOT_FOUND),
         Some(role) if role != expected_role => Err(StatusCode::BAD_REQUEST),
@@ -1760,11 +2146,14 @@ async fn list_trainer_clients(
 
     let clients = linked_users(
         &conn,
-        "SELECT tc.id, tc.status, u.id, u.name, u.email, u.phone, u.role, tc.calendar_shared, u.created_at
-         FROM trainer_clients tc
-         JOIN users u ON u.id = tc.client_id
-         WHERE tc.trainer_id = ?1
-         ORDER BY tc.id",
+        "SELECT m.id, m.status, u.id, u.name, u.email, u.phone, u.role, m.calendar_shared, u.created_at
+         FROM workspace_members m
+         JOIN workspaces w ON w.id = m.workspace_id
+         JOIN workspace_members t ON t.workspace_id = m.workspace_id
+              AND t.user_id = ?1 AND t.role IN ('owner', 'coach') AND t.status = 'active'
+         JOIN users u ON u.id = m.user_id
+         WHERE m.role = 'client' AND w.kind IN ('coaching', 'gym')
+         ORDER BY m.id",
         trainer_id,
     )?;
 
@@ -1782,11 +2171,14 @@ async fn list_client_trainers(
 
     let trainers = linked_users(
         &conn,
-        "SELECT tc.id, tc.status, u.id, u.name, u.email, u.phone, u.role, tc.calendar_shared, u.created_at
-         FROM trainer_clients tc
-         JOIN users u ON u.id = tc.trainer_id
-         WHERE tc.client_id = ?1
-         ORDER BY tc.id",
+        "SELECT c.id, c.status, u.id, u.name, u.email, u.phone, u.role, c.calendar_shared, c.created_at
+         FROM workspace_members c
+         JOIN workspaces w ON w.id = c.workspace_id
+         JOIN workspace_members m ON m.workspace_id = c.workspace_id
+              AND m.role IN ('owner', 'coach') AND m.status = 'active'
+         JOIN users u ON u.id = m.user_id
+         WHERE c.user_id = ?1 AND c.role = 'client' AND w.kind IN ('coaching', 'gym')
+         ORDER BY c.id, u.id",
         client_id,
     )?;
 
@@ -1811,6 +2203,12 @@ struct RosterClientResponse {
     total_sessions: i64,
     unreviewed_sessions: i64,
     sessions_this_week: i64,
+    workspace_id: Option<i64>,
+    workspace_name: Option<String>,
+    goals: Option<String>,
+    tags: Option<String>,
+    invited_by_name: Option<String>,
+    invited_by: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -1824,24 +2222,35 @@ async fn trainer_roster(
 ) -> Result<Json<Vec<RosterClientResponse>>, StatusCode> {
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
-    if authed.role != "trainer" {
+    if !user_is_coach(&conn, authed.id)? {
         return Err(StatusCode::FORBIDDEN);
     }
     let mut stmt = conn
         .prepare(
-            "SELECT tc.id, tc.status, tc.calendar_shared, tc.created_at,
+            "SELECT m.id, m.status, m.calendar_shared, m.created_at,
                     u.id, u.name, u.email, u.phone,
                     (SELECT MAX(COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)))
                        FROM sessions s WHERE s.user_id = u.id AND s.archived_at IS NULL),
                     (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.archived_at IS NULL),
                     (SELECT COUNT(*) FROM sessions s
-                       WHERE s.user_id = u.id AND s.archived_at IS NULL AND s.reviewed_at IS NULL),
+                       WHERE s.user_id = u.id AND s.archived_at IS NULL AND s.reviewed_at IS NULL AND s.finished_at IS NOT NULL
+                         AND COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) <= date('now')
+                         AND (w.review_scope = 'all'
+                              OR (w.review_scope = 'coach_only' AND ((s.created_by IS NOT NULL AND s.created_by != s.user_id) OR s.subscription_id IS NOT NULL))
+                              OR (w.review_scope = 'self_only' AND (s.created_by IS NULL OR s.created_by = s.user_id) AND s.subscription_id IS NULL))),
                     (SELECT COUNT(*) FROM sessions s
                        WHERE s.user_id = u.id AND s.archived_at IS NULL
-                         AND strftime('%Y-%W', COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10))) = strftime('%Y-%W', 'now'))
-             FROM trainer_clients tc JOIN users u ON u.id = tc.client_id
-             WHERE tc.trainer_id = ?1
-             ORDER BY CASE tc.status WHEN 'pending' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, tc.id",
+                         AND strftime('%Y-%W', COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10))) = strftime('%Y-%W', 'now')),
+                    w.id, w.name, p.goals, p.tags, inviter.name, m.invited_by
+             FROM workspace_members m
+             JOIN workspaces w ON w.id = m.workspace_id
+             JOIN workspace_members t ON t.workspace_id = m.workspace_id
+                  AND t.user_id = ?1 AND t.role IN ('owner', 'coach') AND t.status = 'active'
+             JOIN users u ON u.id = m.user_id
+             LEFT JOIN client_profiles p ON p.user_id = u.id
+             LEFT JOIN users inviter ON inviter.id = m.invited_by
+             WHERE m.role = 'client' AND w.kind IN ('coaching', 'gym')
+             ORDER BY CASE m.status WHEN 'pending' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, m.id",
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let clients = stmt
@@ -1859,6 +2268,12 @@ async fn trainer_roster(
                 total_sessions: row.get(9)?,
                 unreviewed_sessions: row.get(10)?,
                 sessions_this_week: row.get(11)?,
+                workspace_id: row.get(12)?,
+                workspace_name: row.get(13)?,
+                goals: row.get(14)?,
+                tags: row.get(15)?,
+                invited_by_name: row.get(16)?,
+                invited_by: row.get(17)?,
             })
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -1878,9 +2293,8 @@ async fn add_roster_client(
     }
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
-    if authed.role != "trainer" {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    let workspace_id = ensure_coaching_workspace(&conn, authed.id)?;
+    let ws_name = workspace_name(&conn, workspace_id);
     let client: Option<i64> = conn
         .query_row(
             "SELECT id FROM users WHERE email = ?1 COLLATE NOCASE",
@@ -1897,31 +2311,60 @@ async fn add_roster_client(
     }
     let existing: Option<(i64, String)> = conn
         .query_row(
-            "SELECT id, status FROM trainer_clients WHERE trainer_id = ?1 AND client_id = ?2",
-            (authed.id, client_id),
+            "SELECT id, status FROM workspace_members
+             WHERE workspace_id = ?1 AND user_id = ?2 AND role = 'client'",
+            (workspace_id, client_id),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some((link_id, status)) = existing {
-        if status != "ended" {
+        if status != "ended" && status != "declined" {
             return Err(StatusCode::CONFLICT);
         }
         conn.execute(
-            "UPDATE trainer_clients SET status = 'pending' WHERE id = ?1",
-            [link_id],
+            "UPDATE workspace_members SET status = 'pending', invited_by = ?2 WHERE id = ?1",
+            (link_id, authed.id),
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let updated = load_trainer_client(&conn, link_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        notify_user(
+            &state,
+            &conn,
+            client_id,
+            Some(authed.id),
+            Some(workspace_id),
+            None,
+            "invite",
+            "Coaching invite",
+            &format!("{} invited you to join {}", authed.name, ws_name),
+        );
         return Ok((StatusCode::OK, Json(updated)));
     }
-    conn.execute(
-        "INSERT INTO trainer_clients (trainer_id, client_id, status) VALUES (?1, ?2, 'pending')",
-        (authed.id, client_id),
-    )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Err(err) = conn.execute(
+        "INSERT INTO workspace_members (workspace_id, user_id, role, status, invited_by)
+         VALUES (?1, ?2, 'client', 'pending', ?3)",
+        (workspace_id, client_id, authed.id),
+    ) {
+        return Err(if is_constraint_violation(&err) {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        });
+    }
     let link_id = conn.last_insert_rowid();
     let created = load_trainer_client(&conn, link_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    notify_user(
+        &state,
+        &conn,
+        client_id,
+        Some(authed.id),
+        Some(workspace_id),
+        None,
+        "invite",
+        "Coaching invite",
+        &format!("{} invited you to join {}", authed.name, ws_name),
+    );
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -1931,9 +2374,14 @@ fn load_my_coach_links(
 ) -> Result<Vec<LinkedUserResponse>, StatusCode> {
     linked_users(
         conn,
-        "SELECT tc.id, tc.status, u.id, u.name, u.email, u.phone, u.role, tc.calendar_shared, u.created_at
-         FROM trainer_clients tc JOIN users u ON u.id = tc.trainer_id
-         WHERE tc.client_id = ?1 ORDER BY tc.id",
+        "SELECT c.id, c.status, u.id, u.name, u.email, u.phone, u.role, c.calendar_shared, c.created_at
+         FROM workspace_members c
+         JOIN workspaces w ON w.id = c.workspace_id
+         JOIN workspace_members m ON m.workspace_id = c.workspace_id
+              AND m.role IN ('owner', 'coach') AND m.status = 'active'
+         JOIN users u ON u.id = m.user_id
+         WHERE c.user_id = ?1 AND c.role = 'client' AND w.kind IN ('coaching', 'gym')
+         ORDER BY c.id, u.id",
         client_id,
     )
 }
@@ -1954,36 +2402,57 @@ async fn respond_coach_link(
 ) -> Result<Json<TrainerClientResponse>, StatusCode> {
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
-    let Some(link) = load_trainer_client(&conn, link_id)? else {
+    let membership: Option<(i64, i64, String, String, i64, Option<i64>)> = conn
+        .query_row(
+            "SELECT m.workspace_id, m.user_id, m.role, m.status, w.owner_id, m.invited_by
+             FROM workspace_members m JOIN workspaces w ON w.id = m.workspace_id
+             WHERE m.id = ?1",
+            [link_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some((workspace_id, member_user_id, member_role, status, owner_id, invited_by)) = membership else {
         return Err(StatusCode::NOT_FOUND);
     };
     match action.as_str() {
         "accept" => {
-            if link.client_id != authed.id || link.status != "pending" {
+            if member_user_id != authed.id || (status != "pending" && status != "declined") {
                 return Err(StatusCode::FORBIDDEN);
             }
             conn.execute(
-                "UPDATE trainer_clients SET status = 'active' WHERE id = ?1",
+                "UPDATE workspace_members SET status = 'active' WHERE id = ?1",
                 [link_id],
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
         "decline" => {
-            if link.client_id != authed.id || link.status != "pending" {
+            if member_user_id != authed.id || status != "pending" {
                 return Err(StatusCode::FORBIDDEN);
             }
             conn.execute(
-                "UPDATE trainer_clients SET status = 'ended' WHERE id = ?1",
+                "UPDATE workspace_members SET status = 'declined' WHERE id = ?1",
                 [link_id],
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
         "end" => {
-            if link.trainer_id != authed.id && link.client_id != authed.id {
+            let is_owner = owner_id == authed.id;
+            let is_manager = member_role == "client" && can_manage_workspace(&conn, workspace_id, authed.id)?;
+            if member_user_id != authed.id && !is_owner && !is_manager {
                 return Err(StatusCode::FORBIDDEN);
             }
             conn.execute(
-                "UPDATE trainer_clients SET status = 'ended' WHERE id = ?1",
+                "UPDATE workspace_members SET status = 'ended' WHERE id = ?1",
                 [link_id],
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1991,7 +2460,1190 @@ async fn respond_coach_link(
         _ => return Err(StatusCode::BAD_REQUEST),
     }
     let updated = load_trainer_client(&conn, link_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    if action == "accept" || action == "decline" {
+        let target = invited_by.unwrap_or(owner_id);
+        let member_name = user_name(&conn, member_user_id);
+        let ws_name = workspace_name(&conn, workspace_id);
+        let (title, verb) = if action == "accept" {
+            ("Invite accepted", "accepted")
+        } else {
+            ("Invite declined", "declined")
+        };
+        notify_user(
+            &state,
+            &conn,
+            target,
+            Some(authed.id),
+            Some(workspace_id),
+            None,
+            "invite_response",
+            title,
+            &format!("{} {} the invite to {}", member_name, verb, ws_name),
+        );
+    }
     Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+struct CreateWorkspaceRequest {
+    name: String,
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct InviteWorkspaceMemberRequest {
+    email: String,
+}
+
+#[derive(Serialize)]
+struct WorkspaceMemberResponse {
+    id: i64,
+    workspace_id: i64,
+    user_id: i64,
+    name: String,
+    email: String,
+    phone: Option<String>,
+    role: String,
+    status: String,
+    calendar_shared: bool,
+    created_at: String,
+}
+
+fn load_workspace_member(
+    conn: &rusqlite::Connection,
+    member_id: i64,
+) -> Result<Option<WorkspaceMemberResponse>, StatusCode> {
+    conn.query_row(
+        "SELECT m.id, m.workspace_id, m.user_id, u.name, u.email, u.phone,
+                m.role, m.status, m.calendar_shared, m.created_at
+         FROM workspace_members m JOIN users u ON u.id = m.user_id
+         WHERE m.id = ?1",
+        [member_id],
+        |row| {
+            Ok(WorkspaceMemberResponse {
+                id: row.get(0)?,
+                workspace_id: row.get(1)?,
+                user_id: row.get(2)?,
+                name: row.get(3)?,
+                email: row.get(4)?,
+                phone: row.get(5)?,
+                role: row.get(6)?,
+                status: row.get(7)?,
+                calendar_shared: row.get::<_, i64>(8)? != 0,
+                created_at: row.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn list_workspaces(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<WorkspaceSummary>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    Ok(Json(load_user_workspaces(&conn, authed.id)?))
+}
+
+async fn create_workspace(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateWorkspaceRequest>,
+) -> Result<(StatusCode, Json<WorkspaceSummary>), StatusCode> {
+    let name = payload.name.trim();
+    if name.is_empty() || name.len() > 120 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let kind = payload.kind.as_deref().unwrap_or("coaching");
+    if kind != "coaching" && kind != "gym" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let duplicate: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM workspaces WHERE owner_id = ?1 AND lower(name) = lower(?2) LIMIT 1",
+            (authed.id, name),
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if duplicate.is_some() {
+        return Err(StatusCode::CONFLICT);
+    }
+    let workspace_id = create_workspace_with_owner(&conn, authed.id, name, kind)?;
+    let created = load_user_workspaces(&conn, authed.id)?
+        .into_iter()
+        .find(|w| w.id == workspace_id)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+#[derive(Deserialize)]
+struct UpdateWorkspaceRequest {
+    review_scope: Option<String>,
+}
+
+async fn update_workspace(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(workspace_id): Path<i64>,
+    Json(payload): Json<UpdateWorkspaceRequest>,
+) -> Result<Json<WorkspaceSummary>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if !can_manage_workspace(&conn, workspace_id, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let kind: String = conn
+        .query_row(
+            "SELECT kind FROM workspaces WHERE id = ?1",
+            [workspace_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if kind == "personal" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Some(scope) = payload.review_scope.as_deref() else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if !matches!(scope, "all" | "coach_only" | "self_only") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    conn.execute(
+        "UPDATE workspaces SET review_scope = ?1 WHERE id = ?2",
+        (scope, workspace_id),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let updated = load_user_workspaces(&conn, authed.id)?
+        .into_iter()
+        .find(|w| w.id == workspace_id)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(updated))
+}
+
+async fn list_workspace_members(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(workspace_id): Path<i64>,
+) -> Result<Json<Vec<WorkspaceMemberResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if workspace_membership(&conn, workspace_id, authed.id)?.is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id, m.workspace_id, m.user_id, u.name, u.email, u.phone,
+                    m.role, m.status, m.calendar_shared, m.created_at
+             FROM workspace_members m JOIN users u ON u.id = m.user_id
+             WHERE m.workspace_id = ?1
+             ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'coach' THEN 1 ELSE 2 END, m.id",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([workspace_id], |row| {
+            Ok(WorkspaceMemberResponse {
+                id: row.get(0)?,
+                workspace_id: row.get(1)?,
+                user_id: row.get(2)?,
+                name: row.get(3)?,
+                email: row.get(4)?,
+                phone: row.get(5)?,
+                role: row.get(6)?,
+                status: row.get(7)?,
+                calendar_shared: row.get::<_, i64>(8)? != 0,
+                created_at: row.get(9)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows))
+}
+
+async fn invite_workspace_client(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(workspace_id): Path<i64>,
+    Json(payload): Json<InviteWorkspaceMemberRequest>,
+) -> Result<(StatusCode, Json<WorkspaceMemberResponse>), StatusCode> {
+    let email = payload.email.trim().to_lowercase();
+    if email.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if !can_manage_workspace(&conn, workspace_id, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let kind: String = conn
+        .query_row("SELECT kind FROM workspaces WHERE id = ?1", [workspace_id], |row| row.get(0))
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if kind == "personal" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let ws_name = workspace_name(&conn, workspace_id);
+    let client_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM users WHERE email = ?1 COLLATE NOCASE",
+            [&email],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some(client_id) = client_id else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if client_id == authed.id {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let existing = workspace_membership(&conn, workspace_id, client_id)?;
+    if let Some((member_id, _role, status, _)) = existing {
+        if status == "ended" || status == "declined" {
+            conn.execute(
+                "UPDATE workspace_members SET role = 'client', status = 'pending', invited_by = ?2 WHERE id = ?1",
+                (member_id, authed.id),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let updated = load_workspace_member(&conn, member_id)?
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            notify_user(
+                &state,
+                &conn,
+                client_id,
+                Some(authed.id),
+                Some(workspace_id),
+                None,
+                "invite",
+                "Coaching invite",
+                &format!("{} invited you to join {}", authed.name, ws_name),
+            );
+            return Ok((StatusCode::OK, Json(updated)));
+        }
+        return Err(StatusCode::CONFLICT);
+    }
+    if let Err(err) = conn.execute(
+        "INSERT INTO workspace_members (workspace_id, user_id, role, status, invited_by)
+         VALUES (?1, ?2, 'client', 'pending', ?3)",
+        (workspace_id, client_id, authed.id),
+    ) {
+        return Err(if is_constraint_violation(&err) {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        });
+    }
+    let member_id = conn.last_insert_rowid();
+    let created = load_workspace_member(&conn, member_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    notify_user(
+        &state,
+        &conn,
+        client_id,
+        Some(authed.id),
+        Some(workspace_id),
+        None,
+        "invite",
+        "Coaching invite",
+        &format!("{} invited you to join {}", authed.name, ws_name),
+    );
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn invite_workspace_coach(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(workspace_id): Path<i64>,
+    Json(payload): Json<InviteWorkspaceMemberRequest>,
+) -> Result<(StatusCode, Json<WorkspaceMemberResponse>), StatusCode> {
+    let email = payload.email.trim().to_lowercase();
+    if email.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let is_owner = matches!(
+        workspace_membership(&conn, workspace_id, authed.id)?,
+        Some((_, role, status, _)) if role == "owner" && status == "active"
+    );
+    if !is_owner {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let kind: String = conn
+        .query_row("SELECT kind FROM workspaces WHERE id = ?1", [workspace_id], |row| row.get(0))
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if kind == "personal" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let ws_name = workspace_name(&conn, workspace_id);
+    let coach_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM users WHERE email = ?1 COLLATE NOCASE",
+            [&email],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some(coach_id) = coach_id else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if coach_id == authed.id {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some((member_id, _role, status, _)) = workspace_membership(&conn, workspace_id, coach_id)? {
+        if status != "ended" && status != "declined" {
+            return Err(StatusCode::CONFLICT);
+        }
+        conn.execute(
+            "UPDATE workspace_members SET role = 'coach', status = 'pending', invited_by = ?2 WHERE id = ?1",
+            (member_id, authed.id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let updated = load_workspace_member(&conn, member_id)?
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        notify_user(
+            &state,
+            &conn,
+            coach_id,
+            Some(authed.id),
+            Some(workspace_id),
+            None,
+            "invite",
+            "Coach invite",
+            &format!("{} invited you to coach in {}", authed.name, ws_name),
+        );
+        return Ok((StatusCode::OK, Json(updated)));
+    }
+    if let Err(err) = conn.execute(
+        "INSERT INTO workspace_members (workspace_id, user_id, role, status, invited_by)
+         VALUES (?1, ?2, 'coach', 'pending', ?3)",
+        (workspace_id, coach_id, authed.id),
+    ) {
+        return Err(if is_constraint_violation(&err) {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        });
+    }
+    let member_id = conn.last_insert_rowid();
+    let created = load_workspace_member(&conn, member_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    notify_user(
+        &state,
+        &conn,
+        coach_id,
+        Some(authed.id),
+        Some(workspace_id),
+        None,
+        "invite",
+        "Coach invite",
+        &format!("{} invited you to coach in {}", authed.name, ws_name),
+    );
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn workspace_clients(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(workspace_id): Path<i64>,
+) -> Result<Json<Vec<RosterClientResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if !can_manage_workspace(&conn, workspace_id, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id, m.status, m.calendar_shared, m.created_at,
+                    u.id, u.name, u.email, u.phone,
+                    (SELECT MAX(COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)))
+                       FROM sessions s WHERE s.user_id = u.id AND s.archived_at IS NULL),
+                    (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.archived_at IS NULL),
+                    (SELECT COUNT(*) FROM sessions s
+                       WHERE s.user_id = u.id AND s.archived_at IS NULL AND s.reviewed_at IS NULL AND s.finished_at IS NOT NULL
+                         AND COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) <= date('now')
+                         AND (w.review_scope = 'all'
+                              OR (w.review_scope = 'coach_only' AND ((s.created_by IS NOT NULL AND s.created_by != s.user_id) OR s.subscription_id IS NOT NULL))
+                              OR (w.review_scope = 'self_only' AND (s.created_by IS NULL OR s.created_by = s.user_id) AND s.subscription_id IS NULL))),
+                    (SELECT COUNT(*) FROM sessions s
+                       WHERE s.user_id = u.id AND s.archived_at IS NULL
+                         AND strftime('%Y-%W', COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10))) = strftime('%Y-%W', 'now')),
+                    w.id, w.name, p.goals, p.tags, inviter.name, m.invited_by
+             FROM workspace_members m
+             JOIN workspaces w ON w.id = m.workspace_id
+             JOIN users u ON u.id = m.user_id
+             LEFT JOIN client_profiles p ON p.user_id = u.id
+             LEFT JOIN users inviter ON inviter.id = m.invited_by
+             WHERE m.workspace_id = ?1 AND m.role = 'client'
+             ORDER BY CASE m.status WHEN 'pending' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, m.id",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let clients = stmt
+        .query_map([workspace_id], |row| {
+            Ok(RosterClientResponse {
+                relationship_id: row.get(0)?,
+                status: row.get(1)?,
+                calendar_shared: row.get::<_, i64>(2)? != 0,
+                created_at: row.get(3)?,
+                id: row.get(4)?,
+                name: row.get(5)?,
+                email: row.get(6)?,
+                phone: row.get(7)?,
+                last_session_date: row.get(8)?,
+                total_sessions: row.get(9)?,
+                unreviewed_sessions: row.get(10)?,
+                sessions_this_week: row.get(11)?,
+                workspace_id: row.get(12)?,
+                workspace_name: row.get(13)?,
+                goals: row.get(14)?,
+                tags: row.get(15)?,
+                invited_by_name: row.get(16)?,
+                invited_by: row.get(17)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(clients))
+}
+
+#[derive(Serialize)]
+struct DashboardSessionRow {
+    session_id: i64,
+    client_id: i64,
+    client_name: String,
+    title: String,
+    session_date: String,
+    created_at: String,
+    finished_at: Option<String>,
+    reviewed_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DashboardBooking {
+    booking_id: i64,
+    slot_id: i64,
+    starts_at: String,
+    ends_at: String,
+    client_id: i64,
+    client_name: String,
+    status: String,
+    reschedule_from_starts_at: Option<String>,
+    cancel_reason: Option<String>,
+    late_cancel: bool,
+    recurring_booking_id: Option<i64>,
+    cancel_scope: String,
+    reschedule_scope: String,
+}
+
+#[derive(Serialize)]
+struct DashboardGoalRow {
+    client_id: i64,
+    client_name: String,
+    goal: ClientGoalResponse,
+}
+
+#[derive(Serialize)]
+struct DashboardInactiveClient {
+    client_id: i64,
+    client_name: String,
+    last_session_date: Option<String>,
+    days_inactive: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct DashboardRenewal {
+    subscription_id: i64,
+    client_name: String,
+    plan_name: String,
+    final_price_cents: i64,
+    billing_interval: String,
+    ends_at: String,
+}
+
+#[derive(Serialize)]
+struct DashboardPlanSlice {
+    plan_id: i64,
+    plan_name: String,
+    active_clients: i64,
+    monthly_revenue_cents: i64,
+}
+
+#[derive(Serialize)]
+struct DashboardBusiness {
+    active_subscriptions: i64,
+    paused_subscriptions: i64,
+    canceled_subscriptions: i64,
+    active_plans: i64,
+    subscribed_clients: i64,
+    unsubscribed_active_clients: i64,
+    mrr_cents: i64,
+    arr_cents: i64,
+    avg_revenue_per_subscription_cents: i64,
+    paused_value_cents: i64,
+    upcoming_renewals_count: i64,
+    upcoming_renewals_value_cents: i64,
+    upcoming_renewals: Vec<DashboardRenewal>,
+    plan_mix: Vec<DashboardPlanSlice>,
+    quota_used_sessions: i64,
+    quota_included_sessions: i64,
+    quota_utilization_percent: i64,
+    clients_over_quota: i64,
+    clients_under_quota: i64,
+}
+
+#[derive(Serialize)]
+struct WorkspaceDashboardResponse {
+    workspace_id: i64,
+    workspace_name: String,
+    clients_active: i64,
+    clients_pending: i64,
+    unreviewed_count: i64,
+    sessions_left_this_week: i64,
+    pending_approvals: i64,
+    active_goals: i64,
+    overdue_goals: i64,
+    at_risk_goals: i64,
+    missed_assignments: i64,
+    inactive_clients_count: i64,
+    today_bookings: Vec<DashboardBooking>,
+    upcoming_bookings: Vec<DashboardBooking>,
+    goals_spotlight: Vec<DashboardGoalRow>,
+    recent_activity: Vec<DashboardSessionRow>,
+    inactive_clients: Vec<DashboardInactiveClient>,
+    business: DashboardBusiness,
+    scheduling_requests: Vec<DashboardBooking>,
+    scheduling_notifications: Vec<NotificationResponse>,
+}
+
+#[derive(Serialize)]
+struct WorkspaceReviewsResponse {
+    workspace_id: i64,
+    pending_count: i64,
+    reviewed_count: i64,
+    pending: Vec<DashboardSessionRow>,
+    recently_reviewed: Vec<DashboardSessionRow>,
+}
+
+fn dashboard_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DashboardSessionRow> {
+    Ok(DashboardSessionRow {
+        session_id: row.get(0)?,
+        client_id: row.get(1)?,
+        client_name: row.get(2)?,
+        title: row.get(3)?,
+        session_date: row.get(4)?,
+        created_at: row.get(5)?,
+        finished_at: row.get(6)?,
+        reviewed_at: row.get(7)?,
+    })
+}
+
+async fn workspace_dashboard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(workspace_id): Path<i64>,
+) -> Result<Json<WorkspaceDashboardResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if !can_manage_workspace(&conn, workspace_id, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let tz = user_timezone(&conn, authed.id);
+    let (workspace_name, kind, review_scope): (String, String, String) = conn
+        .query_row(
+            "SELECT name, kind, COALESCE(review_scope, 'all') FROM workspaces WHERE id = ?1",
+            [workspace_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if kind == "personal" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let clients_active: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workspace_members WHERE workspace_id = ?1 AND role = 'client' AND status = 'active'",
+            [workspace_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let clients_pending: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workspace_members WHERE workspace_id = ?1 AND role = 'client' AND status = 'pending'",
+            [workspace_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let unreviewed_count: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM sessions s
+                 JOIN workspace_members m ON m.user_id = s.user_id
+                      AND m.workspace_id = ?1 AND m.role = 'client' AND m.status = 'active'
+                 WHERE s.archived_at IS NULL AND s.reviewed_at IS NULL AND s.finished_at IS NOT NULL
+                   AND COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) <= date('now'){}",
+                review_scope_clause(&review_scope)
+            ),
+            [workspace_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let local_today = local_today_for_tz(tz);
+    let today = local_today.format("%Y-%m-%d").to_string();
+    let local_dow = local_today.weekday().num_days_from_monday() as i64;
+    let week_start_date = local_today - chrono::Duration::days(local_dow);
+    let week_end_date = week_start_date + chrono::Duration::days(7);
+    let week_end = week_end_date.format("%Y-%m-%d").to_string();
+    let sessions_left_this_week: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM slot_bookings b
+             JOIN trainer_slots s ON s.id = b.slot_id
+             WHERE s.trainer_id = ?1 AND s.status = 'open'
+               AND b.status IN ('confirmed', 'pending_approval')
+               AND replace(s.starts_at, 'T', ' ') >= datetime('now')
+               AND replace(s.starts_at, 'T', ' ') < replace(?2, 'T', ' ')",
+            (
+                authed.id,
+                local_wall_to_utc_naive(&week_end, "00:00", tz)
+                    .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
+            ),
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Today's + upcoming (7 day) bookings for the caller's slots.
+    let booking_sql = "SELECT b.id, s.id, s.starts_at, s.ends_at, u.id, u.name, b.status,
+                (SELECT ts.starts_at FROM slot_bookings rb JOIN trainer_slots ts ON ts.id = rb.slot_id WHERE rb.id = b.reschedule_from_booking_id),
+                b.cancel_reason, b.late_cancel, b.recurring_booking_id, b.cancel_scope, b.reschedule_scope
+         FROM slot_bookings b
+         JOIN trainer_slots s ON s.id = b.slot_id
+         JOIN users u ON u.id = b.client_id
+         WHERE s.trainer_id = ?1 AND s.status = 'open'
+           AND b.status IN ('confirmed', 'pending_approval', 'cancel_requested')";
+    let map_booking = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DashboardBooking> {
+        let starts_at: String = row.get(2)?;
+        let ends_at: String = row.get(3)?;
+        let reschedule_from: Option<String> = row.get(7)?;
+        Ok(DashboardBooking {
+            booking_id: row.get(0)?,
+            slot_id: row.get(1)?,
+            starts_at: utc_naive_to_local_string(&starts_at, tz),
+            ends_at: utc_naive_to_local_string(&ends_at, tz),
+            client_id: row.get(4)?,
+            client_name: row.get(5)?,
+            status: row.get(6)?,
+            reschedule_from_starts_at: convert_utc_opt_to_local(reschedule_from, tz),
+            cancel_reason: row.get(8)?,
+            late_cancel: row.get::<_, i64>(9)? != 0,
+            recurring_booking_id: row.get(10)?,
+            cancel_scope: row.get(11)?,
+            reschedule_scope: row.get(12)?,
+        })
+    };
+    let today_start_utc = local_wall_to_utc_naive(&today, "00:00", tz)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let next_day_date = (local_today + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+    let tomorrow_start_utc = local_wall_to_utc_naive(&next_day_date, "00:00", tz)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let week_ahead_date = (local_today + chrono::Duration::days(8)).format("%Y-%m-%d").to_string();
+    let week_ahead_utc = local_wall_to_utc_naive(&week_ahead_date, "00:00", tz)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let today_bookings: Vec<DashboardBooking> = {
+        let mut stmt = conn
+            .prepare(&format!(
+                "{booking_sql} AND s.starts_at >= ?2 AND s.starts_at < ?3 ORDER BY s.starts_at, b.id"
+            ))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((authed.id, &today_start_utc, &tomorrow_start_utc), map_booking)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    let upcoming_bookings: Vec<DashboardBooking> = {
+        let mut stmt = conn
+            .prepare(&format!(
+                "{booking_sql} AND s.starts_at >= ?2 AND s.starts_at < ?3 ORDER BY s.starts_at, b.id LIMIT 20"
+            ))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((authed.id, &tomorrow_start_utc, &week_ahead_utc), map_booking)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    let pending_approvals: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM slot_bookings b
+             JOIN trainer_slots s ON s.id = b.slot_id
+             WHERE s.trainer_id = ?1 AND s.status = 'open' AND b.status = 'pending_approval'
+               AND replace(s.starts_at, 'T', ' ') >= datetime('now')",
+            [authed.id],
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Goals: active across active clients + completed in last 7 days.
+    let mut active_goals_rows: Vec<DashboardGoalRow> = Vec::new();
+    let mut completed_goals_rows: Vec<DashboardGoalRow> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT g.id, g.client_id, g.status, u.name FROM client_goals g
+                 JOIN users u ON u.id = g.client_id
+                 JOIN workspace_members m ON m.workspace_id = g.workspace_id AND m.user_id = g.client_id
+                      AND m.role = 'client' AND m.status = 'active'
+                 WHERE g.workspace_id = ?1
+                   AND (g.status = 'active' OR (g.status = 'completed' AND g.completed_at >= datetime('now', '-7 days')))",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let metas = stmt
+            .query_map([workspace_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        for (gid, cid, status, cname) in metas {
+            if let Some(row) = load_goal(&conn, Some(workspace_id), cid, gid)? {
+                let goal = goal_to_response(&conn, row)?;
+                let entry = DashboardGoalRow { client_id: cid, client_name: cname, goal };
+                if status == "active" {
+                    active_goals_rows.push(entry);
+                } else {
+                    completed_goals_rows.push(entry);
+                }
+            }
+        }
+    }
+    let active_goals = active_goals_rows.len() as i64;
+    let overdue_goals = active_goals_rows.iter().filter(|g| g.goal.overdue).count() as i64;
+    let at_risk_goals = active_goals_rows.iter().filter(|g| g.goal.at_risk).count() as i64;
+    active_goals_rows.sort_by(|a, b| {
+        let rank = |g: &DashboardGoalRow| {
+            if g.goal.overdue { 0 } else if g.goal.at_risk { 1 } else if g.goal.progress_percent.unwrap_or(0.0) >= 75.0 { 2 } else { 3 }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| {
+            b.goal.progress_percent.unwrap_or(0.0).partial_cmp(&a.goal.progress_percent.unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    active_goals_rows.truncate(6);
+    completed_goals_rows.truncate(2);
+    let mut goals_spotlight = active_goals_rows;
+    goals_spotlight.extend(completed_goals_rows);
+
+    // Missed assignments (past scheduled date, not completed).
+    let missed_assignments: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workout_assignments a
+             JOIN workspace_members m ON m.workspace_id = ?1 AND m.user_id = a.client_id
+                  AND m.role = 'client' AND m.status = 'active'
+             WHERE a.archived_at IS NULL AND a.completed_at IS NULL
+               AND a.scheduled_date IS NOT NULL AND a.scheduled_date < ?2",
+            (workspace_id, &today),
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Recent activity (latest client sessions).
+    let recent_activity: Vec<DashboardSessionRow> = {
+        let session_sql = format!(
+            "SELECT s.id, u.id, u.name, s.title,
+                    COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)),
+                    s.created_at, s.finished_at, s.reviewed_at
+             FROM sessions s
+             JOIN users u ON u.id = s.user_id
+             JOIN workspace_members m ON m.user_id = s.user_id
+                  AND m.workspace_id = ?1 AND m.role = 'client' AND m.status = 'active'
+             WHERE s.archived_at IS NULL{}",
+            review_scope_clause(&review_scope)
+        );
+        let mut stmt = conn
+            .prepare(&format!(
+                "{session_sql} ORDER BY COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) DESC, s.id DESC LIMIT 8"
+            ))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([workspace_id], dashboard_session_from_row)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+
+    // Inactive clients (no session in last 14 days or never).
+    let inactive_clients: Vec<DashboardInactiveClient> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT client_id, client_name, last_date,
+                        CASE WHEN last_date IS NULL THEN NULL
+                             ELSE CAST(julianday(?2) - julianday(last_date) AS INTEGER) END
+                 FROM (
+                   SELECT u.id AS client_id, u.name AS client_name,
+                     (SELECT MAX(COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)))
+                        FROM sessions s WHERE s.user_id = u.id AND s.archived_at IS NULL) AS last_date
+                   FROM workspace_members m JOIN users u ON u.id = m.user_id
+                   WHERE m.workspace_id = ?1 AND m.role = 'client' AND m.status = 'active'
+                 )
+                 WHERE last_date IS NULL OR last_date <= date(?2, '-14 days')
+                 ORDER BY last_date IS NOT NULL, last_date ASC",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((workspace_id, &today), |row| {
+                Ok(DashboardInactiveClient {
+                    client_id: row.get(0)?,
+                    client_name: row.get(1)?,
+                    last_session_date: row.get(2)?,
+                    days_inactive: row.get(3)?,
+                })
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    let inactive_clients_count = inactive_clients.len() as i64;
+
+    // Business snapshot (internal pricing bookkeeping; no payment gateway yet).
+    let (
+        active_subscriptions,
+        paused_subscriptions,
+        canceled_subscriptions,
+        mrr_cents,
+        paused_value_cents,
+    ): (i64, i64, i64, i64, i64) = conn
+        .query_row(
+            "SELECT
+               COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN status = 'canceled' THEN 1 ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN status = 'active'
+                    THEN CASE WHEN billing_interval = 'monthly' THEN final_price_cents
+                              ELSE CAST(ROUND(final_price_cents * 52.0 / 12.0) AS INTEGER) END
+                    ELSE 0 END), 0),
+               COALESCE(SUM(CASE WHEN status = 'paused'
+                    THEN CASE WHEN billing_interval = 'monthly' THEN final_price_cents
+                              ELSE CAST(ROUND(final_price_cents * 52.0 / 12.0) AS INTEGER) END
+                    ELSE 0 END), 0)
+             FROM subscriptions WHERE trainer_id = ?1",
+            [authed.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let arr_cents = mrr_cents * 12;
+    let avg_revenue_per_subscription_cents = if active_subscriptions > 0 {
+        mrr_cents / active_subscriptions
+    } else {
+        0
+    };
+    let active_plans: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM trainer_plans WHERE trainer_id = ?1 AND active = 1",
+            [authed.id],
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let subscribed_clients: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT s.client_id) FROM subscriptions s
+             JOIN workspace_members m ON m.workspace_id = ?2 AND m.user_id = s.client_id
+                  AND m.role = 'client' AND m.status = 'active'
+             WHERE s.trainer_id = ?1 AND s.status = 'active'",
+            (authed.id, workspace_id),
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let unsubscribed_active_clients = (clients_active - subscribed_clients).max(0);
+    let (upcoming_renewals_count, upcoming_renewals_value_cents): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(final_price_cents), 0) FROM subscriptions
+             WHERE trainer_id = ?1 AND status = 'active' AND ends_at IS NOT NULL
+               AND date(ends_at) >= date('now', 'localtime')
+               AND date(ends_at) <= date('now', 'localtime', '+30 days')",
+            [authed.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let upcoming_renewals: Vec<DashboardRenewal> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, u.name, p.name, s.final_price_cents, s.billing_interval, s.ends_at
+                 FROM subscriptions s
+                 JOIN users u ON u.id = s.client_id
+                 JOIN trainer_plans p ON p.id = s.plan_id
+                 WHERE s.trainer_id = ?1 AND s.status = 'active'
+                   AND s.ends_at IS NOT NULL
+                   AND date(s.ends_at) >= date('now', 'localtime')
+                   AND date(s.ends_at) <= date('now', 'localtime', '+30 days')
+                 ORDER BY s.ends_at LIMIT 10",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([authed.id], |row| {
+                Ok(DashboardRenewal {
+                    subscription_id: row.get(0)?,
+                    client_name: row.get(1)?,
+                    plan_name: row.get(2)?,
+                    final_price_cents: row.get(3)?,
+                    billing_interval: row.get(4)?,
+                    ends_at: row.get(5)?,
+                })
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+
+    let plan_mix: Vec<DashboardPlanSlice> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.id, p.name, COUNT(s.id),
+                        COALESCE(SUM(CASE WHEN s.billing_interval = 'monthly'
+                            THEN s.final_price_cents
+                            ELSE CAST(ROUND(s.final_price_cents * 52.0 / 12.0) AS INTEGER) END), 0)
+                 FROM trainer_plans p
+                 JOIN subscriptions s ON s.plan_id = p.id AND s.status = 'active'
+                 JOIN workspace_members m ON m.workspace_id = ?2 AND m.user_id = s.client_id
+                      AND m.role = 'client' AND m.status = 'active'
+                 WHERE p.trainer_id = ?1
+                 GROUP BY p.id, p.name
+                 HAVING COUNT(s.id) > 0
+                 ORDER BY 4 DESC, p.id",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((authed.id, workspace_id), |row| {
+                Ok(DashboardPlanSlice {
+                    plan_id: row.get(0)?,
+                    plan_name: row.get(1)?,
+                    active_clients: row.get(2)?,
+                    monthly_revenue_cents: row.get(3)?,
+                })
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    let mut quota_used_sessions = 0i64;
+    let mut quota_included_sessions = 0i64;
+    let mut clients_over_quota = 0i64;
+    let mut clients_under_quota = 0i64;
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.sessions_per_week,
+                        (SELECT COUNT(*) FROM sessions w
+                          WHERE w.subscription_id = s.id AND w.archived_at IS NULL
+                            AND strftime('%Y-%W', w.created_at) = strftime('%Y-%W', 'now')) AS used
+                 FROM subscriptions s
+                 JOIN workspace_members m ON m.workspace_id = ?2 AND m.user_id = s.client_id
+                      AND m.role = 'client' AND m.status = 'active'
+                 WHERE s.trainer_id = ?1 AND s.status = 'active'",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((authed.id, workspace_id), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        for row in rows.flatten() {
+            let (included, used) = row;
+            quota_included_sessions += included;
+            quota_used_sessions += used;
+            if used >= included && included > 0 {
+                clients_over_quota += 1;
+            } else if used * 2 < included {
+                clients_under_quota += 1;
+            }
+        }
+    }
+    let quota_utilization_percent = if quota_included_sessions > 0 {
+        ((quota_used_sessions as f64 / quota_included_sessions as f64) * 100.0).round() as i64
+    } else {
+        0
+    };
+
+    let scheduling_requests: Vec<DashboardBooking> = {
+        let mut stmt = conn
+            .prepare(&format!(
+                "{booking_sql} AND b.status IN ('pending_approval', 'cancel_requested')
+                 AND replace(s.starts_at, 'T', ' ') >= datetime('now')
+                 ORDER BY s.starts_at, b.id LIMIT 20"
+            ))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([authed.id], map_booking)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    let scheduling_notifications: Vec<NotificationResponse> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, actor_id, workspace_id, session_id, kind, title, body, read_at, created_at
+                 FROM notifications WHERE user_id = ?1
+                   AND (kind LIKE 'booking_%' OR kind LIKE 'reschedule_%' OR kind LIKE 'cancel_%')
+                   AND kind NOT IN ('booking_request', 'reschedule_request', 'cancel_request')
+                 ORDER BY id DESC LIMIT 5",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([authed.id], notification_from_row)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+
+    Ok(Json(WorkspaceDashboardResponse {
+        workspace_id,
+        workspace_name,
+        clients_active,
+        clients_pending,
+        unreviewed_count,
+        sessions_left_this_week,
+        pending_approvals,
+        active_goals,
+        overdue_goals,
+        at_risk_goals,
+        missed_assignments,
+        inactive_clients_count,
+        today_bookings,
+        upcoming_bookings,
+        goals_spotlight,
+        recent_activity,
+        inactive_clients,
+        scheduling_requests,
+        scheduling_notifications,
+        business: DashboardBusiness {
+            active_subscriptions,
+            paused_subscriptions,
+            canceled_subscriptions,
+            active_plans,
+            subscribed_clients,
+            unsubscribed_active_clients,
+            mrr_cents,
+            arr_cents,
+            avg_revenue_per_subscription_cents,
+            paused_value_cents,
+            upcoming_renewals_count,
+            upcoming_renewals_value_cents,
+            upcoming_renewals,
+            plan_mix,
+            quota_used_sessions,
+            quota_included_sessions,
+            quota_utilization_percent,
+            clients_over_quota,
+            clients_under_quota,
+        },
+    }))
+}
+
+async fn workspace_reviews(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(workspace_id): Path<i64>,
+) -> Result<Json<WorkspaceReviewsResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if !can_manage_workspace(&conn, workspace_id, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let (kind, review_scope): (String, String) = conn
+        .query_row(
+            "SELECT kind, COALESCE(review_scope, 'all') FROM workspaces WHERE id = ?1",
+            [workspace_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if kind == "personal" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let scope_clause = review_scope_clause(&review_scope);
+
+    let session_select = format!(
+        "SELECT s.id, u.id, u.name, s.title,
+            COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)),
+            s.created_at, s.finished_at, s.reviewed_at
+         FROM sessions s
+         JOIN users u ON u.id = s.user_id
+         JOIN workspace_members m ON m.user_id = s.user_id
+              AND m.workspace_id = ?1 AND m.role = 'client' AND m.status = 'active'
+         WHERE s.archived_at IS NULL AND s.finished_at IS NOT NULL
+           AND COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) <= date('now'){}",
+        scope_clause
+    );
+
+    let pending = {
+        let mut stmt = conn
+            .prepare(&format!(
+                "{session_select} AND s.reviewed_at IS NULL
+                 ORDER BY COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) DESC, s.id DESC
+                 LIMIT 50"
+            ))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([workspace_id], dashboard_session_from_row)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    let recently_reviewed = {
+        let mut stmt = conn
+            .prepare(&format!(
+                "{session_select} AND s.reviewed_at IS NOT NULL
+                 ORDER BY s.reviewed_at DESC, s.id DESC
+                 LIMIT 20"
+            ))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([workspace_id], dashboard_session_from_row)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    let reviewed_count: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM sessions s
+                 JOIN workspace_members m ON m.user_id = s.user_id
+                      AND m.workspace_id = ?1 AND m.role = 'client' AND m.status = 'active'
+                 WHERE s.archived_at IS NULL AND s.finished_at IS NOT NULL AND s.reviewed_at IS NOT NULL
+                   AND COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) <= date('now'){}",
+                scope_clause
+            ),
+            [workspace_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(WorkspaceReviewsResponse {
+        workspace_id,
+        pending_count: pending.len() as i64,
+        reviewed_count,
+        pending,
+        recently_reviewed,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -2003,6 +3655,7 @@ struct CreateAssignmentRequest {
     start_date: Option<String>,
     end_date: Option<String>,
     notes: Option<String>,
+    workspace_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -2010,6 +3663,7 @@ struct AssignmentResponse {
     id: i64,
     trainer_id: i64,
     client_id: i64,
+    workspace_id: Option<i64>,
     template_id: i64,
     template_name: String,
     scheduled_date: Option<String>,
@@ -2043,6 +3697,7 @@ fn assignment_from_row(
         created_at: row.get(10)?,
         completed_session_id: row.get(11)?,
         completed_at: row.get(12)?,
+        workspace_id: row.get(13)?,
         template,
     })
 }
@@ -2050,7 +3705,7 @@ fn assignment_from_row(
 const ASSIGNMENT_SELECT: &str = "
     SELECT a.id, a.trainer_id, a.client_id, a.template_id, t.name,
            a.scheduled_date, a.day_of_week, a.start_date, a.end_date, a.notes, a.created_at,
-           a.completed_session_id, a.completed_at
+           a.completed_session_id, a.completed_at, a.workspace_id
     FROM workout_assignments a
     JOIN workout_templates t ON t.id = a.template_id";
 
@@ -2065,15 +3720,21 @@ async fn list_assignments(
     if target != authed.id && !can_access_user(&conn, target, &authed)? {
         return Err(StatusCode::FORBIDDEN);
     }
+    if let Some(workspace_id) = query.workspace_id {
+        if workspace_membership(&conn, workspace_id, authed.id)?.is_none() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
     let mut stmt = conn
         .prepare(&format!(
             "{ASSIGNMENT_SELECT}
              WHERE a.client_id = ?1 AND a.archived_at IS NULL AND t.archived_at IS NULL
+               AND (?2 IS NULL OR a.workspace_id = ?2)
              ORDER BY COALESCE(a.scheduled_date, a.start_date, ''), a.id"
         ))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let ids: Vec<i64> = stmt
-        .query_map([target], |row| row.get(0))
+        .query_map((target, query.workspace_id), |row| row.get(0))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -2093,6 +3754,7 @@ async fn list_assignments(
 #[derive(Deserialize)]
 struct AssignmentQuery {
     client_id: Option<i64>,
+    workspace_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -2112,7 +3774,30 @@ async fn create_assignment(
 ) -> Result<(StatusCode, Json<AssignmentResponse>), StatusCode> {
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
-    if authed.role != "trainer" || !can_access_user(&conn, payload.client_id, &authed)? {
+    let workspace_id = match payload.workspace_id {
+        Some(workspace_id) => {
+            if !can_manage_workspace(&conn, workspace_id, authed.id)?
+                || !can_coach_user(&conn, authed.id, payload.client_id)?
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let client_member = matches!(
+                workspace_membership(&conn, workspace_id, payload.client_id)?,
+                Some((_, role, status, _)) if role == "client" && status == "active"
+            );
+            if !client_member {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            Some(workspace_id)
+        }
+        None => shared_workspace_id(&conn, authed.id, payload.client_id)?,
+    };
+    let Some(workspace_id) = workspace_id else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    if !can_manage_workspace(&conn, workspace_id, authed.id)?
+        || !can_coach_user(&conn, authed.id, payload.client_id)?
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     let template: Option<(Option<i64>, bool)> = conn
@@ -2126,9 +3811,20 @@ async fn create_assignment(
     let Some((template_owner_id, is_builtin)) = template else {
         return Err(StatusCode::NOT_FOUND);
     };
+    let owner_is_workspace_coach = match template_owner_id {
+        Some(owner_id) => {
+            matches!(
+                workspace_membership(&conn, workspace_id, owner_id)?,
+                Some((_, role, status, _))
+                    if (role == "owner" || role == "coach") && status == "active"
+            )
+        }
+        None => false,
+    };
     let can_use_template = is_builtin
         || template_owner_id == Some(authed.id)
-        || template_owner_id == Some(payload.client_id);
+        || template_owner_id == Some(payload.client_id)
+        || owner_is_workspace_coach;
     if !can_use_template {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -2155,11 +3851,12 @@ async fn create_assignment(
     }
     let notes = payload.notes.as_deref().map(str::trim).filter(|n| !n.is_empty());
     conn.execute(
-        "INSERT INTO workout_assignments (trainer_id, client_id, template_id, scheduled_date, day_of_week, start_date, end_date, notes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO workout_assignments (trainer_id, client_id, workspace_id, template_id, scheduled_date, day_of_week, start_date, end_date, notes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         (
             authed.id,
             payload.client_id,
+            workspace_id,
             payload.template_id,
             scheduled_date,
             payload.day_of_week,
@@ -2176,6 +3873,26 @@ async fn create_assignment(
     let created = stmt
         .query_row([id], |row| assignment_from_row(&conn, row))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if payload.client_id != authed.id {
+        let template_name: String = conn
+            .query_row(
+                "SELECT name FROM workout_templates WHERE id = ?1",
+                [payload.template_id],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| "a workout".to_string());
+        notify_user(
+            &state,
+            &conn,
+            payload.client_id,
+            Some(authed.id),
+            Some(workspace_id),
+            None,
+            "assignment",
+            "New workout assigned",
+            &format!("{} assigned \"{}\" to you", authed.name, template_name),
+        );
+    }
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -2187,18 +3904,22 @@ async fn update_assignment(
 ) -> Result<Json<AssignmentResponse>, StatusCode> {
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
-    let existing: Option<(i64, i64)> = conn
+    let existing: Option<(i64, i64, Option<i64>)> = conn
         .query_row(
-            "SELECT trainer_id, client_id FROM workout_assignments WHERE id = ?1 AND archived_at IS NULL",
+            "SELECT trainer_id, client_id, workspace_id FROM workout_assignments WHERE id = ?1 AND archived_at IS NULL",
             [assignment_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let Some((trainer_id, client_id)) = existing else {
+    let Some((trainer_id, client_id, workspace_id)) = existing else {
         return Err(StatusCode::NOT_FOUND);
     };
-    if trainer_id != authed.id {
+    let allowed = match workspace_id {
+        Some(workspace_id) => can_manage_workspace(&conn, workspace_id, authed.id)?,
+        None => trainer_id == authed.id,
+    };
+    if !allowed {
         return Err(StatusCode::FORBIDDEN);
     }
     let template: Option<(Option<i64>, bool)> = conn
@@ -2212,7 +3933,19 @@ async fn update_assignment(
     let Some((template_owner_id, is_builtin)) = template else {
         return Err(StatusCode::NOT_FOUND);
     };
-    if !(is_builtin || template_owner_id == Some(authed.id) || template_owner_id == Some(client_id)) {
+    let owner_is_workspace_coach = match (template_owner_id, workspace_id) {
+        (Some(owner_id), Some(workspace_id)) => matches!(
+            workspace_membership(&conn, workspace_id, owner_id)?,
+            Some((_, role, status, _))
+                if (role == "owner" || role == "coach") && status == "active"
+        ),
+        _ => false,
+    };
+    if !(is_builtin
+        || template_owner_id == Some(authed.id)
+        || template_owner_id == Some(client_id)
+        || owner_is_workspace_coach)
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     let scheduled_date = payload.scheduled_date.as_deref().map(str::trim).filter(|d| !d.is_empty());
@@ -2268,18 +4001,22 @@ async fn delete_assignment(
 ) -> Result<StatusCode, StatusCode> {
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
-    let existing: Option<(i64, Option<String>)> = conn
+    let existing: Option<(i64, Option<i64>, Option<String>)> = conn
         .query_row(
-            "SELECT trainer_id, archived_at FROM workout_assignments WHERE id = ?1",
+            "SELECT trainer_id, workspace_id, archived_at FROM workout_assignments WHERE id = ?1",
             [assignment_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let Some((trainer_id, archived_at)) = existing else {
+    let Some((trainer_id, workspace_id, archived_at)) = existing else {
         return Err(StatusCode::NOT_FOUND);
     };
-    if trainer_id != authed.id || archived_at.is_some() {
+    let allowed = match workspace_id {
+        Some(workspace_id) => can_manage_workspace(&conn, workspace_id, authed.id)?,
+        None => trainer_id == authed.id,
+    };
+    if !allowed || archived_at.is_some() {
         return Err(StatusCode::NOT_FOUND);
     }
     conn.execute(
@@ -2306,6 +4043,8 @@ struct SessionFeedbackResponse {
     comments: Vec<SessionCommentResponse>,
     reviewed_at: Option<String>,
     reviewed_by: Option<i64>,
+    grade: Option<String>,
+    feedback_shared: bool,
 }
 
 #[derive(Deserialize)]
@@ -2315,7 +4054,9 @@ struct CreateCommentRequest {
 
 #[derive(Deserialize)]
 struct ReviewSessionRequest {
-    reviewed: bool,
+    reviewed: Option<bool>,
+    grade: Option<String>,
+    feedback_shared: Option<bool>,
 }
 
 fn load_session_feedback(
@@ -2324,8 +4065,21 @@ fn load_session_feedback(
 ) -> Result<SessionFeedbackResponse, StatusCode> {
     let mut stmt = conn
         .prepare(
-            "SELECT c.id, c.session_id, c.author_id, u.name, u.role, c.body, c.created_at
-             FROM session_comments c JOIN users u ON u.id = c.author_id
+            "SELECT c.id, c.session_id, c.author_id, u.name,
+                    CASE WHEN c.author_id = s.user_id THEN 'client'
+                         WHEN EXISTS (
+                             SELECT 1 FROM workspace_members cm
+                             JOIN workspace_members tm ON tm.workspace_id = cm.workspace_id
+                             JOIN workspaces w ON w.id = cm.workspace_id
+                             WHERE cm.user_id = s.user_id AND cm.role = 'client' AND cm.status = 'active'
+                               AND tm.user_id = c.author_id AND tm.role IN ('owner', 'coach') AND tm.status = 'active'
+                               AND w.kind IN ('coaching', 'gym')
+                         ) THEN 'trainer'
+                         ELSE 'client' END,
+                    c.body, c.created_at
+             FROM session_comments c
+             JOIN users u ON u.id = c.author_id
+             JOIN sessions s ON s.id = c.session_id
              WHERE c.session_id = ?1 ORDER BY c.id ASC",
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -2344,20 +4098,45 @@ fn load_session_feedback(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let (reviewed_at, reviewed_by): (Option<String>, Option<i64>) = conn
+    let (reviewed_at, reviewed_by, grade, feedback_shared): (Option<String>, Option<i64>, Option<String>, i64) = conn
         .query_row(
-            "SELECT reviewed_at, reviewed_by FROM sessions WHERE id = ?1",
+            "SELECT reviewed_at, reviewed_by, grade, feedback_shared FROM sessions WHERE id = ?1",
             [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .unwrap_or((None, None));
+        .unwrap_or((None, None, None, 0));
     Ok(SessionFeedbackResponse {
         comments,
         reviewed_at,
         reviewed_by,
+        grade,
+        feedback_shared: feedback_shared != 0,
     })
+}
+
+/// Client viewers only see their own overall thread comments and no grade unless
+/// the trainer explicitly shared the overall feedback.
+fn feedback_for_viewer(
+    conn: &rusqlite::Connection,
+    session_id: i64,
+    viewer_id: i64,
+    mut feedback: SessionFeedbackResponse,
+) -> Result<SessionFeedbackResponse, StatusCode> {
+    let (owner_id, shared): (i64, i64) = conn
+        .query_row(
+            "SELECT user_id, COALESCE(feedback_shared, 0) FROM sessions WHERE id = ?1",
+            [session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if owner_id == viewer_id && shared == 0 {
+        feedback.comments.retain(|c| c.author_id == viewer_id);
+        feedback.grade = None;
+        feedback.feedback_shared = false;
+    }
+    Ok(feedback)
 }
 
 async fn get_session_feedback(
@@ -2368,7 +4147,8 @@ async fn get_session_feedback(
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
     require_session_access(&conn, session_id, &authed)?;
-    Ok(Json(load_session_feedback(&conn, session_id)?))
+    let fb = load_session_feedback(&conn, session_id)?;
+    Ok(Json(feedback_for_viewer(&conn, session_id, authed.id, fb)?))
 }
 
 async fn create_session_comment(
@@ -2389,14 +4169,51 @@ async fn create_session_comment(
         (session_id, authed.id, body),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if authed.role == "trainer" {
+    let (owner_id, session_title, feedback_shared): (i64, String, i64) = conn
+        .query_row(
+            "SELECT user_id, title, COALESCE(feedback_shared, 0) FROM sessions WHERE id = ?1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let body_preview = preview_text(body, 100);
+    if owner_id != authed.id && can_coach_user(&conn, authed.id, owner_id)? {
         conn.execute(
             "UPDATE sessions SET reviewed_at = COALESCE(reviewed_at, datetime('now')), reviewed_by = COALESCE(reviewed_by, ?2) WHERE id = ?1",
             (session_id, authed.id),
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if feedback_shared != 0 {
+            let ws = shared_workspace_id(&conn, authed.id, owner_id)?;
+            notify_user(
+                &state,
+                &conn,
+                owner_id,
+                Some(authed.id),
+                ws,
+                Some(session_id),
+                "session_comment",
+                &format!("New coach feedback on {}", session_title),
+                &format!("{}: {}", authed.name, body_preview),
+            );
+        }
+    } else if owner_id == authed.id {
+        for (coach_id, ws) in coach_recipients(&conn, owner_id) {
+            notify_user(
+                &state,
+                &conn,
+                coach_id,
+                Some(authed.id),
+                ws,
+                Some(session_id),
+                "session_comment",
+                &format!("New reply from {}", authed.name),
+                &format!("{}: {}", session_title, body_preview),
+            );
+        }
     }
-    Ok((StatusCode::CREATED, Json(load_session_feedback(&conn, session_id)?)))
+    let fb = load_session_feedback(&conn, session_id)?;
+    Ok((StatusCode::CREATED, Json(feedback_for_viewer(&conn, session_id, authed.id, fb)?)))
 }
 
 #[derive(Deserialize)]
@@ -2436,7 +4253,8 @@ async fn update_session_comment(
         (body, comment_id),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(load_session_feedback(&conn, session_id)?))
+    let fb = load_session_feedback(&conn, session_id)?;
+    Ok(Json(feedback_for_viewer(&conn, session_id, authed.id, fb)?))
 }
 
 async fn delete_session_comment(
@@ -2472,26 +4290,4062 @@ async fn review_session(
     Path(session_id): Path<i64>,
     Json(payload): Json<ReviewSessionRequest>,
 ) -> Result<Json<SessionFeedbackResponse>, StatusCode> {
+    if payload.reviewed.is_none() && payload.grade.is_none() && payload.feedback_shared.is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
-    if authed.role != "trainer" {
+    require_session_access(&conn, session_id, &authed)?;
+    let (owner_id, finished, due, session_title, prev_reviewed, prev_shared, prev_grade): (
+        i64,
+        bool,
+        bool,
+        String,
+        bool,
+        bool,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT user_id, finished_at IS NOT NULL,
+                    COALESCE(NULLIF(session_date, ''), substr(created_at, 1, 10)) <= date('now'),
+                    title, reviewed_at IS NOT NULL, COALESCE(feedback_shared, 0), grade
+             FROM sessions WHERE id = ?1",
+            [session_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get(3)?,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get::<_, i64>(5)? != 0,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if owner_id == authed.id || !can_coach_user(&conn, authed.id, owner_id)? {
         return Err(StatusCode::FORBIDDEN);
     }
-    require_session_access(&conn, session_id, &authed)?;
-    if payload.reviewed {
+    if !finished || !due {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(reviewed) = payload.reviewed {
+        if reviewed {
+            conn.execute(
+                "UPDATE sessions SET reviewed_at = datetime('now'), reviewed_by = ?2 WHERE id = ?1",
+                (session_id, authed.id),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        } else {
+            conn.execute(
+                "UPDATE sessions SET reviewed_at = NULL, reviewed_by = NULL WHERE id = ?1",
+                [session_id],
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+    }
+    if let Some(grade) = payload.grade.as_deref() {
+        let grade = grade.trim();
+        if !matches!(grade, "" | "excellent" | "good" | "needs_improvement") {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if grade.is_empty() {
+            conn.execute("UPDATE sessions SET grade = NULL WHERE id = ?1", [session_id])
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        } else {
+            conn.execute("UPDATE sessions SET grade = ?1 WHERE id = ?2", (grade, session_id))
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+    }
+    if let Some(shared) = payload.feedback_shared {
         conn.execute(
-            "UPDATE sessions SET reviewed_at = datetime('now'), reviewed_by = ?2 WHERE id = ?1",
-            (session_id, authed.id),
+            "UPDATE sessions SET feedback_shared = ?1 WHERE id = ?2",
+            (if shared { 1 } else { 0 }, session_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    let ws = shared_workspace_id(&conn, authed.id, owner_id)?;
+    if payload.reviewed == Some(true) && !prev_reviewed {
+        notify_user(
+            &state,
+            &conn,
+            owner_id,
+            Some(authed.id),
+            ws,
+            Some(session_id),
+            "review_completed",
+            "Session reviewed",
+            &format!("{} reviewed your session \"{}\"", authed.name, session_title),
+        );
+    }
+    let new_shared = payload.feedback_shared.unwrap_or(prev_shared);
+    let new_grade = if payload.grade.is_some() {
+        payload.grade.as_deref().map(str::trim).filter(|g| !g.is_empty()).map(str::to_string)
+    } else {
+        prev_grade.clone()
+    };
+    let grade_changed = new_grade != prev_grade;
+    if new_shared && (!prev_shared || grade_changed) {
+        let grade_label = match new_grade.as_deref() {
+            Some("excellent") => Some("Excellent"),
+            Some("good") => Some("Good"),
+            Some("needs_improvement") => Some("Needs Improvement"),
+            _ => None,
+        };
+        let body = match grade_label {
+            Some(label) => format!("{} shared overall feedback for \"{}\" — grade: {}", authed.name, session_title, label),
+            None => format!("{} shared overall feedback for \"{}\"", authed.name, session_title),
+        };
+        notify_user(
+            &state,
+            &conn,
+            owner_id,
+            Some(authed.id),
+            ws,
+            Some(session_id),
+            "feedback_shared",
+            "Coach shared feedback",
+            &body,
+        );
+    }
+    let fb = load_session_feedback(&conn, session_id)?;
+    Ok(Json(feedback_for_viewer(&conn, session_id, authed.id, fb)?))
+}
+
+// ---------------------------------------------------------------------------
+// Per-set / per-exercise comments
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ItemCommentResponse {
+    id: i64,
+    session_id: i64,
+    set_id: Option<i64>,
+    block_id: Option<i64>,
+    author_id: i64,
+    author_name: String,
+    author_role: String,
+    body: String,
+    created_at: String,
+}
+
+fn item_comment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ItemCommentResponse> {
+    Ok(ItemCommentResponse {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        set_id: row.get(2)?,
+        block_id: row.get(3)?,
+        author_id: row.get(4)?,
+        author_name: row.get(5)?,
+        author_role: row.get(6)?,
+        body: row.get(7)?,
+        created_at: row.get(8)?,
+    })
+}
+
+const ITEM_COMMENT_SELECT: &str = "SELECT c.id, c.session_id, c.set_id, c.block_id, c.author_id, u.name,
+        CASE WHEN c.author_id = s.user_id THEN 'client' ELSE 'trainer' END,
+        c.body, c.created_at
+     FROM session_item_comments c
+     JOIN users u ON u.id = c.author_id
+     JOIN sessions s ON s.id = c.session_id";
+
+async fn list_item_comments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<i64>,
+) -> Result<Json<Vec<ItemCommentResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_session_access(&conn, session_id, &authed)?;
+    let mut stmt = conn
+        .prepare(&format!("{ITEM_COMMENT_SELECT} WHERE c.session_id = ?1 ORDER BY c.id ASC"))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([session_id], item_comment_from_row)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+struct CreateItemCommentRequest {
+    set_id: Option<i64>,
+    block_id: Option<i64>,
+    body: String,
+}
+
+async fn create_item_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<i64>,
+    Json(payload): Json<CreateItemCommentRequest>,
+) -> Result<(StatusCode, Json<ItemCommentResponse>), StatusCode> {
+    let body = payload.body.trim();
+    if body.is_empty() || body.len() > 2000 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_session_access(&conn, session_id, &authed)?;
+    match (payload.set_id, payload.block_id) {
+        (Some(set_id), None) => {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT st.id FROM sets st JOIN blocks b ON b.id = st.block_id WHERE st.id = ?1 AND b.session_id = ?2",
+                    (set_id, session_id),
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if found.is_none() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+        }
+        (None, Some(block_id)) => {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM blocks WHERE id = ?1 AND session_id = ?2",
+                    (block_id, session_id),
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if found.is_none() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+        }
+        _ => return Err(StatusCode::BAD_REQUEST),
+    }
+    let cur = conn
+        .execute(
+            "INSERT INTO session_item_comments (session_id, set_id, block_id, author_id, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (session_id, payload.set_id, payload.block_id, authed.id, body),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let comment_id = conn.last_insert_rowid();
+    let _ = cur;
+    let created = conn
+        .query_row(
+            &format!("{ITEM_COMMENT_SELECT} WHERE c.id = ?1"),
+            [comment_id],
+            item_comment_from_row,
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some((owner_id, session_title)) = conn
+        .query_row(
+            "SELECT user_id, title FROM sessions WHERE id = ?1",
+            [session_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        let target_name = match (payload.set_id, payload.block_id) {
+            (Some(_), None) => conn
+                .query_row(
+                    "SELECT b.exercise_name FROM sets st JOIN blocks b ON b.id = st.block_id WHERE st.id = ?1",
+                    [payload.set_id.unwrap()],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap_or_else(|_| "an exercise".to_string()),
+            (None, Some(block_id)) => conn
+                .query_row(
+                    "SELECT exercise_name FROM blocks WHERE id = ?1",
+                    [block_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap_or_else(|_| "an exercise".to_string()),
+            _ => "an exercise".to_string(),
+        };
+        let body_preview = preview_text(body, 100);
+        if authed.id != owner_id {
+            if can_coach_user(&conn, authed.id, owner_id)? {
+                let ws = shared_workspace_id(&conn, authed.id, owner_id)?;
+                notify_user(
+                    &state,
+                    &conn,
+                    owner_id,
+                    Some(authed.id),
+                    ws,
+                    Some(session_id),
+                    "item_comment",
+                    &format!("New coach comment on {}", session_title),
+                    &format!("{} ({}) — {}", authed.name, target_name, body_preview),
+                );
+            }
+        } else {
+            for (coach_id, ws) in coach_recipients(&conn, owner_id) {
+                notify_user(
+                    &state,
+                    &conn,
+                    coach_id,
+                    Some(authed.id),
+                    ws,
+                    Some(session_id),
+                    "item_comment",
+                    &format!("New comment from {}", authed.name),
+                    &format!("{} on {}: {}", session_title, target_name, body_preview),
+                );
+            }
+        }
+    }
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+// ---------------------------------------------------------------------------
+// Notifications & web push
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct NotificationResponse {
+    id: i64,
+    actor_id: Option<i64>,
+    workspace_id: Option<i64>,
+    session_id: Option<i64>,
+    kind: String,
+    title: String,
+    body: String,
+    read_at: Option<String>,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+struct NotificationListResponse {
+    notifications: Vec<NotificationResponse>,
+    unread_count: i64,
+}
+
+fn notification_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NotificationResponse> {
+    Ok(NotificationResponse {
+        id: row.get(0)?,
+        actor_id: row.get(1)?,
+        workspace_id: row.get(2)?,
+        session_id: row.get(3)?,
+        kind: row.get(4)?,
+        title: row.get(5)?,
+        body: row.get(6)?,
+        read_at: row.get(7)?,
+        created_at: row.get(8)?,
+    })
+}
+
+fn vapid_private_key(conn: &rusqlite::Connection) -> Result<String, StatusCode> {
+    if let Some(existing) = conn
+        .query_row(
+            "SELECT value FROM server_config WHERE key = 'vapid_private_key'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Ok(existing);
+    }
+    let mut rng = rand::thread_rng();
+    let mut key = String::new();
+    for _ in 0..16 {
+        let mut bytes = [0u8; 32];
+        rng.fill_bytes(&mut bytes);
+        let encoded = Base64UrlSafeNoPadding::encode_to_string(bytes)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if VapidSignatureBuilder::from_base64_no_sub(&encoded).is_ok() {
+            key = encoded;
+            break;
+        }
+    }
+    if key.is_empty() {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO server_config (key, value) VALUES ('vapid_private_key', ?1)",
+        [&key],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(key)
+}
+
+fn vapid_public_key(conn: &rusqlite::Connection) -> Result<String, StatusCode> {
+    let private = vapid_private_key(conn)?;
+    let builder = VapidSignatureBuilder::from_base64_no_sub(&private)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Base64UrlSafeNoPadding::encode_to_string(builder.get_public_key())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn push_to_user(state: AppState, user_id: i64, title: String, body: String) {
+    let (private_key, subs) = {
+        let conn = state.db.lock().await;
+        let Ok(private_key) = vapid_private_key(&conn) else {
+            return;
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT endpoint, p256dh, auth FROM push_subscriptions WHERE user_id = ?1",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return,
+        };
+        let subs = stmt
+            .query_map([user_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .ok()
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>().ok())
+            .unwrap_or_default();
+        (private_key, subs)
+    };
+    if subs.is_empty() {
+        return;
+    }
+    let Ok(client) = HyperWebPushClient::new() else {
+        return;
+    };
+    let payload = serde_json::json!({ "title": title, "body": body, "url": "/" }).to_string();
+    for (endpoint, p256dh, auth) in subs {
+        let info = SubscriptionInfo::new(endpoint.clone(), p256dh, auth);
+        let Ok(mut sig_builder) = VapidSignatureBuilder::from_base64(&private_key, &info) else {
+            continue;
+        };
+        sig_builder.add_claim("sub", "mailto:admin@gymnote.local");
+        let Ok(signature) = sig_builder.build() else {
+            continue;
+        };
+        let mut builder = WebPushMessageBuilder::new(&info);
+        builder.set_payload(ContentEncoding::Aes128Gcm, payload.as_bytes());
+        builder.set_vapid_signature(signature);
+        builder.set_ttl(86400);
+        let Ok(message) = builder.build() else {
+            continue;
+        };
+        if let Err(err) = client.send(message).await {
+            if matches!(
+                err,
+                WebPushError::EndpointNotFound(_) | WebPushError::EndpointNotValid(_)
+            ) {
+                let conn = state.db.lock().await;
+                let _ = conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?1", [&endpoint]);
+            }
+        }
+    }
+}
+
+/// Insert an in-app notification and schedule a web-push delivery.
+fn notify_user(
+    state: &AppState,
+    conn: &rusqlite::Connection,
+    user_id: i64,
+    actor_id: Option<i64>,
+    workspace_id: Option<i64>,
+    session_id: Option<i64>,
+    kind: &str,
+    title: &str,
+    body: &str,
+) {
+    if actor_id == Some(user_id) {
+        return;
+    }
+    let result = conn.execute(
+        "INSERT INTO notifications (user_id, actor_id, workspace_id, session_id, kind, title, body)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (user_id, actor_id, workspace_id, session_id, kind, title, body),
+    );
+    if result.is_err() {
+        return;
+    }
+    let st = state.clone();
+    let title = title.to_string();
+    let body = body.to_string();
+    tokio::spawn(async move {
+        push_to_user(st, user_id, title, body).await;
+    });
+}
+
+fn user_name(conn: &rusqlite::Connection, user_id: i64) -> String {
+    conn.query_row("SELECT name FROM users WHERE id = ?1", [user_id], |row| row.get(0))
+        .unwrap_or_else(|_| "Someone".to_string())
+}
+
+fn workspace_name(conn: &rusqlite::Connection, workspace_id: i64) -> String {
+    conn.query_row("SELECT name FROM workspaces WHERE id = ?1", [workspace_id], |row| row.get(0))
+        .unwrap_or_else(|_| "workspace".to_string())
+}
+
+/// Active owners/coaches in coaching/gym workspaces where `client_id` is an active client.
+fn coach_recipients(conn: &rusqlite::Connection, client_id: i64) -> Vec<(i64, Option<i64>)> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT tm.user_id, cm.workspace_id FROM workspace_members cm
+         JOIN workspace_members tm ON tm.workspace_id = cm.workspace_id
+              AND tm.role IN ('owner', 'coach') AND tm.status = 'active'
+         JOIN workspaces w ON w.id = cm.workspace_id
+         WHERE cm.user_id = ?1 AND cm.role = 'client' AND cm.status = 'active'
+           AND w.kind IN ('coaching', 'gym') AND tm.user_id != ?1
+         ORDER BY tm.user_id, cm.workspace_id",
+    ) else {
+        return Vec::new();
+    };
+    let rows = stmt
+        .query_map([client_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        .ok();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    if let Some(rows) = rows {
+        for item in rows.flatten() {
+            if seen.insert(item.0) {
+                out.push((item.0, Some(item.1)));
+            }
+        }
+    }
+    out
+}
+
+fn preview_text(body: &str, max: usize) -> String {
+    let clean = body.trim().replace('\n', " ");
+    if clean.chars().count() <= max {
+        clean
+    } else {
+        let mut out: String = clean.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+async fn list_notifications(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<NotificationListResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, actor_id, workspace_id, session_id, kind, title, body, read_at, created_at
+             FROM notifications WHERE user_id = ?1 ORDER BY id DESC LIMIT 50",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let notifications = stmt
+        .query_map([authed.id], notification_from_row)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let unread_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL",
+            [authed.id],
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(NotificationListResponse {
+        notifications,
+        unread_count,
+    }))
+}
+
+async fn mark_notification_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(notification_id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let changed = conn
+        .execute(
+            "UPDATE notifications SET read_at = COALESCE(read_at, datetime('now')) WHERE id = ?1 AND user_id = ?2",
+            (notification_id, authed.id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if changed == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn mark_all_notifications_read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    conn.execute(
+        "UPDATE notifications SET read_at = datetime('now') WHERE user_id = ?1 AND read_at IS NULL",
+        [authed.id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn push_public_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let conn = state.db.lock().await;
+    let _authed = require_auth(&headers, &conn)?;
+    let public_key = vapid_public_key(&conn)?;
+    Ok(Json(serde_json::json!({ "public_key": public_key })))
+}
+
+#[derive(Deserialize)]
+struct PushSubscribeRequest {
+    endpoint: String,
+    keys: PushSubscribeKeys,
+}
+
+#[derive(Deserialize)]
+struct PushSubscribeKeys {
+    p256dh: String,
+    auth: String,
+}
+
+async fn push_subscribe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<PushSubscribeRequest>,
+) -> Result<StatusCode, StatusCode> {
+    if payload.endpoint.trim().is_empty()
+        || payload.keys.p256dh.trim().is_empty()
+        || payload.keys.auth.trim().is_empty()
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    conn.execute(
+        "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth",
+        (
+            authed.id,
+            payload.endpoint.trim(),
+            payload.keys.p256dh.trim(),
+            payload.keys.auth.trim(),
+        ),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct PushUnsubscribeRequest {
+    endpoint: String,
+}
+
+async fn push_unsubscribe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<PushUnsubscribeRequest>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    conn.execute(
+        "DELETE FROM push_subscriptions WHERE user_id = ?1 AND endpoint = ?2",
+        (authed.id, payload.endpoint.trim()),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Client profile, notes, metrics, photos, reports, billing
+// ---------------------------------------------------------------------------
+
+fn require_workspace_client(
+    conn: &rusqlite::Connection,
+    workspace_id: i64,
+    client_id: i64,
+    authed_id: i64,
+) -> Result<(), StatusCode> {
+    if !can_manage_workspace(conn, workspace_id, authed_id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    match workspace_membership(conn, workspace_id, client_id)? {
+        Some((_, role, _status, _)) if role == "client" => Ok(()),
+        _ => Err(StatusCode::NOT_FOUND),
+    }
+}
+
+#[derive(Serialize)]
+struct ClientProfileResponse {
+    user_id: i64,
+    name: String,
+    email: String,
+    phone: Option<String>,
+    status: String,
+    joined_at: String,
+    calendar_shared: bool,
+    date_of_birth: Option<String>,
+    address: Option<String>,
+    emergency_contact_name: Option<String>,
+    emergency_contact_phone: Option<String>,
+    goals: Option<String>,
+    tags: Option<String>,
+}
+
+fn load_client_profile(
+    conn: &rusqlite::Connection,
+    workspace_id: i64,
+    client_id: i64,
+) -> Result<ClientProfileResponse, StatusCode> {
+    conn.query_row(
+        "SELECT u.id, u.name, u.email, u.phone, m.status, m.created_at, m.calendar_shared,
+                p.date_of_birth, p.address, p.emergency_contact_name, p.emergency_contact_phone, p.goals, p.tags
+         FROM workspace_members m
+         JOIN users u ON u.id = m.user_id
+         LEFT JOIN client_profiles p ON p.user_id = u.id
+         WHERE m.workspace_id = ?1 AND m.user_id = ?2 AND m.role = 'client'",
+        (workspace_id, client_id),
+        |row| {
+            Ok(ClientProfileResponse {
+                user_id: row.get(0)?,
+                name: row.get(1)?,
+                email: row.get(2)?,
+                phone: row.get(3)?,
+                status: row.get(4)?,
+                joined_at: row.get(5)?,
+                calendar_shared: row.get::<_, i64>(6)? != 0,
+                date_of_birth: row.get(7)?,
+                address: row.get(8)?,
+                emergency_contact_name: row.get(9)?,
+                emergency_contact_phone: row.get(10)?,
+                goals: row.get(11)?,
+                tags: row.get(12)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn get_client_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+) -> Result<Json<ClientProfileResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    Ok(Json(load_client_profile(&conn, workspace_id, client_id)?))
+}
+
+#[derive(Deserialize)]
+struct UpdateClientProfileRequest {
+    phone: Option<String>,
+    date_of_birth: Option<String>,
+    address: Option<String>,
+    emergency_contact_name: Option<String>,
+    emergency_contact_phone: Option<String>,
+    goals: Option<String>,
+    tags: Option<String>,
+}
+
+fn clean_opt(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+async fn update_client_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+    Json(payload): Json<UpdateClientProfileRequest>,
+) -> Result<Json<ClientProfileResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    if let Some(dob) = payload.date_of_birth.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_date(dob) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let current = load_client_profile(&conn, workspace_id, client_id)?;
+    let pick = |new: Option<String>, old: Option<String>| -> Option<String> {
+        match new {
+            Some(v) => clean_opt(Some(v)),
+            None => old,
+        }
+    };
+    if let Some(phone_in) = payload.phone.as_ref() {
+        let phone = clean_opt(Some(phone_in.clone()));
+        conn.execute("UPDATE users SET phone = ?1 WHERE id = ?2", (&phone, client_id))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    let dob = pick(payload.date_of_birth, current.date_of_birth);
+    let address = pick(payload.address, current.address);
+    let ec_name = pick(payload.emergency_contact_name, current.emergency_contact_name);
+    let ec_phone = pick(payload.emergency_contact_phone, current.emergency_contact_phone);
+    let goals = pick(payload.goals, current.goals);
+    let tags = pick(payload.tags, current.tags);
+    conn.execute(
+        "INSERT INTO client_profiles (user_id, date_of_birth, address, emergency_contact_name, emergency_contact_phone, goals, tags, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))
+         ON CONFLICT(user_id) DO UPDATE SET
+           date_of_birth = excluded.date_of_birth,
+           address = excluded.address,
+           emergency_contact_name = excluded.emergency_contact_name,
+           emergency_contact_phone = excluded.emergency_contact_phone,
+           goals = excluded.goals,
+           tags = excluded.tags,
+           updated_at = datetime('now')",
+        (client_id, &dob, &address, &ec_name, &ec_phone, &goals, &tags),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(load_client_profile(&conn, workspace_id, client_id)?))
+}
+
+#[derive(Serialize)]
+struct ClientNoteResponse {
+    id: i64,
+    body: String,
+    author_id: i64,
+    author_name: String,
+    created_at: String,
+}
+
+fn load_my_profile(conn: &rusqlite::Connection, user_id: i64) -> Result<ClientProfileResponse, StatusCode> {
+    conn.query_row(
+        "SELECT u.id, u.name, u.email, u.phone, u.created_at, p.date_of_birth, p.address,
+                p.emergency_contact_name, p.emergency_contact_phone, p.goals, p.tags
+         FROM users u LEFT JOIN client_profiles p ON p.user_id = u.id WHERE u.id = ?1",
+        [user_id],
+        |row| {
+            Ok(ClientProfileResponse {
+                user_id: row.get(0)?,
+                name: row.get(1)?,
+                email: row.get(2)?,
+                phone: row.get(3)?,
+                status: "active".to_string(),
+                joined_at: row.get(4)?,
+                calendar_shared: false,
+                date_of_birth: row.get(5)?,
+                address: row.get(6)?,
+                emergency_contact_name: row.get(7)?,
+                emergency_contact_phone: row.get(8)?,
+                goals: row.get(9)?,
+                tags: row.get(10)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn get_my_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ClientProfileResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    Ok(Json(load_my_profile(&conn, authed.id)?))
+}
+
+#[derive(Deserialize)]
+struct UpdateMyProfileRequest {
+    date_of_birth: Option<String>,
+    address: Option<String>,
+    emergency_contact_name: Option<String>,
+    emergency_contact_phone: Option<String>,
+    tags: Option<String>,
+}
+
+async fn update_my_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpdateMyProfileRequest>,
+) -> Result<Json<ClientProfileResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if let Some(dob) = payload.date_of_birth.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_date(dob) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let current = load_my_profile(&conn, authed.id)?;
+    let pick = |new: Option<String>, old: Option<String>| -> Option<String> {
+        match new {
+            Some(v) => clean_opt(Some(v)),
+            None => old,
+        }
+    };
+    let dob = pick(payload.date_of_birth, current.date_of_birth);
+    let address = pick(payload.address, current.address);
+    let ec_name = pick(payload.emergency_contact_name, current.emergency_contact_name);
+    let ec_phone = pick(payload.emergency_contact_phone, current.emergency_contact_phone);
+    let tags = pick(payload.tags, current.tags);
+    conn.execute(
+        "INSERT INTO client_profiles (user_id, date_of_birth, address, emergency_contact_name, emergency_contact_phone, goals, tags, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, datetime('now'))
+         ON CONFLICT(user_id) DO UPDATE SET
+           date_of_birth = excluded.date_of_birth,
+           address = excluded.address,
+           emergency_contact_name = excluded.emergency_contact_name,
+           emergency_contact_phone = excluded.emergency_contact_phone,
+           tags = excluded.tags,
+           updated_at = datetime('now')",
+        (authed.id, &dob, &address, &ec_name, &ec_phone, &current.goals, &tags),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(load_my_profile(&conn, authed.id)?))
+}
+
+async fn list_client_notes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+) -> Result<Json<Vec<ClientNoteResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT n.id, n.body, n.author_id, u.name, n.created_at
+             FROM trainer_client_notes n JOIN users u ON u.id = n.author_id
+             WHERE n.workspace_id = ?1 AND n.client_id = ?2 ORDER BY n.id DESC",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map((workspace_id, client_id), |row| {
+            Ok(ClientNoteResponse {
+                id: row.get(0)?,
+                body: row.get(1)?,
+                author_id: row.get(2)?,
+                author_name: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+struct ClientNoteRequest {
+    body: String,
+}
+
+async fn create_client_note(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+    Json(payload): Json<ClientNoteRequest>,
+) -> Result<(StatusCode, Json<ClientNoteResponse>), StatusCode> {
+    let body = payload.body.trim();
+    if body.is_empty() || body.len() > 4000 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    conn.execute(
+        "INSERT INTO trainer_client_notes (workspace_id, client_id, author_id, body) VALUES (?1, ?2, ?3, ?4)",
+        (workspace_id, client_id, authed.id, body),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let id = conn.last_insert_rowid();
+    let created = conn
+        .query_row(
+            "SELECT n.id, n.body, n.author_id, u.name, n.created_at
+             FROM trainer_client_notes n JOIN users u ON u.id = n.author_id WHERE n.id = ?1",
+            [id],
+            |row| {
+                Ok(ClientNoteResponse {
+                    id: row.get(0)?,
+                    body: row.get(1)?,
+                    author_id: row.get(2)?,
+                    author_name: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            },
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn delete_client_note(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id, note_id)): Path<(i64, i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let changed = conn
+        .execute(
+            "DELETE FROM trainer_client_notes WHERE id = ?1 AND workspace_id = ?2 AND client_id = ?3",
+            (note_id, workspace_id, client_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if changed == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct BodyMetricResponse {
+    id: i64,
+    recorded_on: String,
+    weight: Option<f64>,
+    weight_unit: String,
+    body_fat: Option<f64>,
+    notes: Option<String>,
+    created_at: String,
+}
+
+async fn list_my_metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<BodyMetricResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, recorded_on, weight, weight_unit, body_fat, notes, created_at
+             FROM body_metrics WHERE user_id = ?1 ORDER BY recorded_on DESC, id DESC LIMIT 100",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([authed.id], |row| {
+            Ok(BodyMetricResponse {
+                id: row.get(0)?,
+                recorded_on: row.get(1)?,
+                weight: row.get(2)?,
+                weight_unit: row.get(3)?,
+                body_fat: row.get(4)?,
+                notes: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows))
+}
+
+async fn create_my_metric(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateBodyMetricRequest>,
+) -> Result<(StatusCode, Json<BodyMetricResponse>), StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let recorded_on = payload
+        .recorded_on
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    if !recorded_on.is_empty() && !is_valid_date(recorded_on) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(w) = payload.weight {
+        if !w.is_finite() || w < 0.0 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let Some(bf) = payload.body_fat {
+        if !bf.is_finite() || !(0.0..=100.0).contains(&bf) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let unit = payload.weight_unit.as_deref().unwrap_or("lb");
+    if unit != "lb" && unit != "kg" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let notes = clean_opt(payload.notes);
+    if recorded_on.is_empty() {
+        conn.execute(
+            "INSERT INTO body_metrics (user_id, recorded_on, weight, weight_unit, body_fat, notes, created_by) VALUES (?1, date('now'), ?2, ?3, ?4, ?5, ?6)",
+            (authed.id, payload.weight, unit, payload.body_fat, &notes, authed.id),
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     } else {
         conn.execute(
-            "UPDATE sessions SET reviewed_at = NULL, reviewed_by = NULL WHERE id = ?1",
-            [session_id],
+            "INSERT INTO body_metrics (user_id, recorded_on, weight, weight_unit, body_fat, notes, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (authed.id, recorded_on, payload.weight, unit, payload.body_fat, &notes, authed.id),
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
-    Ok(Json(load_session_feedback(&conn, session_id)?))
+    let id = conn.last_insert_rowid();
+    let created = conn
+        .query_row(
+            "SELECT id, recorded_on, weight, weight_unit, body_fat, notes, created_at FROM body_metrics WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(BodyMetricResponse {
+                    id: row.get(0)?,
+                    recorded_on: row.get(1)?,
+                    weight: row.get(2)?,
+                    weight_unit: row.get(3)?,
+                    body_fat: row.get(4)?,
+                    notes: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            },
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = check_goal_events(&state, &conn, authed.id, Some(authed.id), None, None, true);
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn delete_my_metric(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(metric_id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let changed = conn
+        .execute(
+            "DELETE FROM body_metrics WHERE id = ?1 AND user_id = ?2",
+            (metric_id, authed.id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if changed == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_my_photos(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ProgressPhotoResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, taken_on, notes, content_type, created_at
+             FROM progress_photos WHERE user_id = ?1 ORDER BY taken_on DESC, id DESC LIMIT 100",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([authed.id], |row| {
+            Ok(ProgressPhotoResponse {
+                id: row.get(0)?,
+                taken_on: row.get(1)?,
+                notes: row.get(2)?,
+                content_type: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows))
+}
+
+async fn upload_my_photo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<UploadPhotoQuery>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<ProgressPhotoResponse>), StatusCode> {
+    if body.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    let ext = match content_type.as_str() {
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/jpeg" | "image/jpg" => "jpg",
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let taken_on = query.taken_on.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(d) = taken_on {
+        if !is_valid_date(d) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let notes = clean_opt(query.notes);
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let dir = photo_dir();
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let nonce: u64 = rand::random();
+    let filename = format!("{}-{}-{}.{}", authed.id, chrono_free_timestamp(), nonce, ext);
+    let path = format!("{}/{}", dir.trim_end_matches('/'), filename);
+    tokio::fs::write(&path, &body)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let insert_result = if let Some(d) = taken_on {
+        conn.execute(
+            "INSERT INTO progress_photos (user_id, taken_on, file_path, content_type, notes, uploaded_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (authed.id, d, &path, &content_type, &notes, authed.id),
+        )
+    } else {
+        conn.execute(
+            "INSERT INTO progress_photos (user_id, taken_on, file_path, content_type, notes, uploaded_by) VALUES (?1, date('now'), ?2, ?3, ?4, ?5)",
+            (authed.id, &path, &content_type, &notes, authed.id),
+        )
+    };
+    if insert_result.is_err() {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let id = conn.last_insert_rowid();
+    let created = conn
+        .query_row(
+            "SELECT id, taken_on, notes, content_type, created_at FROM progress_photos WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(ProgressPhotoResponse {
+                    id: row.get(0)?,
+                    taken_on: row.get(1)?,
+                    notes: row.get(2)?,
+                    content_type: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            },
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn get_my_photo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(photo_id): Path<i64>,
+) -> Result<Response, StatusCode> {
+    let (path, content_type) = {
+        let conn = state.db.lock().await;
+        let authed = require_auth(&headers, &conn)?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT file_path, content_type FROM progress_photos WHERE id = ?1 AND user_id = ?2",
+                (photo_id, authed.id),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        row.ok_or(StatusCode::NOT_FOUND)?
+    };
+    let bytes = tokio::fs::read(&path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    let mut res = bytes.into_response();
+    if let Ok(v) = HeaderValue::from_str(&content_type) {
+        res.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    Ok(res)
+}
+
+async fn delete_my_photo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(photo_id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT file_path FROM progress_photos WHERE id = ?1 AND user_id = ?2",
+            (photo_id, authed.id),
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some(path) = row else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    conn.execute("DELETE FROM progress_photos WHERE id = ?1", [photo_id])
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = tokio::fs::remove_file(path).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_body_metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+) -> Result<Json<Vec<BodyMetricResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, recorded_on, weight, weight_unit, body_fat, notes, created_at
+             FROM body_metrics WHERE user_id = ?1 ORDER BY recorded_on DESC, id DESC LIMIT 100",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([client_id], |row| {
+            Ok(BodyMetricResponse {
+                id: row.get(0)?,
+                recorded_on: row.get(1)?,
+                weight: row.get(2)?,
+                weight_unit: row.get(3)?,
+                body_fat: row.get(4)?,
+                notes: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+struct CreateBodyMetricRequest {
+    recorded_on: Option<String>,
+    weight: Option<f64>,
+    weight_unit: Option<String>,
+    body_fat: Option<f64>,
+    notes: Option<String>,
+}
+
+async fn create_body_metric(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+    Json(payload): Json<CreateBodyMetricRequest>,
+) -> Result<(StatusCode, Json<BodyMetricResponse>), StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let recorded_on = payload
+        .recorded_on
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    if !recorded_on.is_empty() && !is_valid_date(recorded_on) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(w) = payload.weight {
+        if !w.is_finite() || w < 0.0 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let Some(bf) = payload.body_fat {
+        if !bf.is_finite() || !(0.0..=100.0).contains(&bf) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let unit = payload.weight_unit.as_deref().unwrap_or("lb");
+    if unit != "lb" && unit != "kg" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let notes = clean_opt(payload.notes);
+    if recorded_on.is_empty() {
+        conn.execute(
+            "INSERT INTO body_metrics (user_id, recorded_on, weight, weight_unit, body_fat, notes, created_by) VALUES (?1, date('now'), ?2, ?3, ?4, ?5, ?6)",
+            (client_id, payload.weight, unit, payload.body_fat, &notes, authed.id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    } else {
+        conn.execute(
+            "INSERT INTO body_metrics (user_id, recorded_on, weight, weight_unit, body_fat, notes, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (client_id, recorded_on, payload.weight, unit, payload.body_fat, &notes, authed.id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    let id = conn.last_insert_rowid();
+    let created = conn
+        .query_row(
+            "SELECT id, recorded_on, weight, weight_unit, body_fat, notes, created_at FROM body_metrics WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(BodyMetricResponse {
+                    id: row.get(0)?,
+                    recorded_on: row.get(1)?,
+                    weight: row.get(2)?,
+                    weight_unit: row.get(3)?,
+                    body_fat: row.get(4)?,
+                    notes: row.get(5)?,
+                    created_at: row.get(6)?,
+                })
+            },
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = check_goal_events(&state, &conn, client_id, Some(authed.id), None, None, true);
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn delete_body_metric(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id, metric_id)): Path<(i64, i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let changed = conn
+        .execute(
+            "DELETE FROM body_metrics WHERE id = ?1 AND user_id = ?2",
+            (metric_id, client_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if changed == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct ProgressPhotoResponse {
+    id: i64,
+    taken_on: String,
+    notes: Option<String>,
+    content_type: String,
+    created_at: String,
+}
+
+async fn list_progress_photos(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+) -> Result<Json<Vec<ProgressPhotoResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, taken_on, notes, content_type, created_at
+             FROM progress_photos WHERE user_id = ?1 ORDER BY taken_on DESC, id DESC LIMIT 100",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([client_id], |row| {
+            Ok(ProgressPhotoResponse {
+                id: row.get(0)?,
+                taken_on: row.get(1)?,
+                notes: row.get(2)?,
+                content_type: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows))
+}
+
+fn photo_dir() -> String {
+    std::env::var("GYM_NOTE_PHOTO_DIR").unwrap_or_else(|_| "uploads/photos".to_string())
+}
+
+#[derive(Deserialize)]
+struct UploadPhotoQuery {
+    taken_on: Option<String>,
+    notes: Option<String>,
+}
+
+async fn upload_progress_photo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+    Query(query): Query<UploadPhotoQuery>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<ProgressPhotoResponse>), StatusCode> {
+    if body.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/jpeg")
+        .to_string();
+    let ext = match content_type.as_str() {
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/jpeg" | "image/jpg" => "jpg",
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let taken_on = query.taken_on.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(d) = taken_on {
+        if !is_valid_date(d) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let notes = clean_opt(query.notes);
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let dir = photo_dir();
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let nonce: u64 = rand::random();
+    let filename = format!("{}-{}-{}.{}", client_id, chrono_free_timestamp(), nonce, ext);
+    let path = format!("{}/{}", dir.trim_end_matches('/'), filename);
+    tokio::fs::write(&path, &body)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let date_value = taken_on.map(str::to_string);
+    let insert_result = if let Some(ref d) = date_value {
+        conn.execute(
+            "INSERT INTO progress_photos (user_id, taken_on, file_path, content_type, notes, uploaded_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (client_id, d, &path, &content_type, &notes, authed.id),
+        )
+    } else {
+        conn.execute(
+            "INSERT INTO progress_photos (user_id, taken_on, file_path, content_type, notes, uploaded_by) VALUES (?1, date('now'), ?2, ?3, ?4, ?5)",
+            (client_id, &path, &content_type, &notes, authed.id),
+        )
+    };
+    if insert_result.is_err() {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let id = conn.last_insert_rowid();
+    let created = conn
+        .query_row(
+            "SELECT id, taken_on, notes, content_type, created_at FROM progress_photos WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(ProgressPhotoResponse {
+                    id: row.get(0)?,
+                    taken_on: row.get(1)?,
+                    notes: row.get(2)?,
+                    content_type: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            },
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+fn chrono_free_timestamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+async fn get_progress_photo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id, photo_id)): Path<(i64, i64, i64)>,
+) -> Result<Response, StatusCode> {
+    let (path, content_type) = {
+        let conn = state.db.lock().await;
+        let authed = require_auth(&headers, &conn)?;
+        require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT file_path, content_type FROM progress_photos WHERE id = ?1 AND user_id = ?2",
+                (photo_id, client_id),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        row.ok_or(StatusCode::NOT_FOUND)?
+    };
+    let bytes = tokio::fs::read(&path).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    let mut res = bytes.into_response();
+    if let Ok(v) = HeaderValue::from_str(&content_type) {
+        res.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    Ok(res)
+}
+
+async fn delete_progress_photo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id, photo_id)): Path<(i64, i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT file_path FROM progress_photos WHERE id = ?1 AND user_id = ?2",
+            (photo_id, client_id),
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some(path) = row else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    conn.execute("DELETE FROM progress_photos WHERE id = ?1", [photo_id])
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = tokio::fs::remove_file(path).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ReportQuery {
+    start_date: Option<String>,
+    end_date: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ClientReportResponse {
+    client_name: String,
+    client_email: String,
+    start_date: String,
+    end_date: String,
+    goals: Option<String>,
+    sessions_logged: i64,
+    finished_sessions: i64,
+    reviewed_sessions: i64,
+    completed_sets: i64,
+    total_volume: f64,
+    volume_unit: String,
+    grades: serde_json::Value,
+    assignments_completed: i64,
+    assignments_total: i64,
+    recent_metrics: Vec<BodyMetricResponse>,
+}
+
+async fn client_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+    Query(query): Query<ReportQuery>,
+) -> Result<Json<ClientReportResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let start_date = query
+        .start_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let end_date = query
+        .end_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    if !start_date.is_empty() && !is_valid_date(start_date) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !end_date.is_empty() && !is_valid_date(end_date) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let start_date = if start_date.is_empty() {
+        conn.query_row("SELECT date('now', '-30 days')", [], |r| r.get::<_, String>(0))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    } else {
+        start_date.to_string()
+    };
+    let end_date = if end_date.is_empty() {
+        conn.query_row("SELECT date('now')", [], |r| r.get::<_, String>(0))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    } else {
+        end_date.to_string()
+    };
+    if start_date > end_date {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let profile = load_client_profile(&conn, workspace_id, client_id)?;
+    let volume_unit: String = conn
+        .query_row("SELECT default_weight_unit FROM users WHERE id = ?1", [client_id], |r| r.get(0))
+        .unwrap_or_else(|_| "lb".to_string());
+    let sessions_logged: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE user_id = ?1 AND archived_at IS NULL
+               AND COALESCE(NULLIF(session_date, ''), substr(created_at, 1, 10)) >= ?2
+               AND COALESCE(NULLIF(session_date, ''), substr(created_at, 1, 10)) <= ?3",
+            (client_id, &start_date, &end_date),
+            |r| r.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let finished_sessions: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE user_id = ?1 AND archived_at IS NULL AND finished_at IS NOT NULL
+               AND COALESCE(NULLIF(session_date, ''), substr(created_at, 1, 10)) >= ?2
+               AND COALESCE(NULLIF(session_date, ''), substr(created_at, 1, 10)) <= ?3",
+            (client_id, &start_date, &end_date),
+            |r| r.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let reviewed_sessions: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE user_id = ?1 AND archived_at IS NULL AND reviewed_at IS NOT NULL
+               AND COALESCE(NULLIF(session_date, ''), substr(created_at, 1, 10)) >= ?2
+               AND COALESCE(NULLIF(session_date, ''), substr(created_at, 1, 10)) <= ?3",
+            (client_id, &start_date, &end_date),
+            |r| r.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let completed_sets: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sets st JOIN blocks b ON b.id = st.block_id JOIN sessions s ON s.id = b.session_id
+             WHERE s.user_id = ?1 AND s.archived_at IS NULL AND b.archived_at IS NULL AND st.completed = 1
+               AND COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) >= ?2
+               AND COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) <= ?3",
+            (client_id, &start_date, &end_date),
+            |r| r.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut total_volume = 0.0;
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT st.weight, st.reps, b.weight_unit FROM sets st
+                 JOIN blocks b ON b.id = st.block_id JOIN sessions s ON s.id = b.session_id
+                 WHERE s.user_id = ?1 AND s.archived_at IS NULL AND b.archived_at IS NULL
+                   AND st.completed = 1 AND COALESCE(st.set_type, 'working') != 'warmup'
+                   AND st.weight IS NOT NULL AND st.reps IS NOT NULL
+                   AND COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) >= ?2
+                   AND COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)) <= ?3",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((client_id, &start_date, &end_date), |r| {
+                Ok((r.get::<_, f64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        for row in rows.flatten() {
+            let w = convert_weight(row.0, &row.2, &volume_unit);
+            total_volume += w * row.1 as f64;
+        }
+        total_volume = round_1(total_volume);
+    }
+    let mut grade_map = serde_json::Map::new();
+    for grade in ["excellent", "good", "needs_improvement"] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE user_id = ?1 AND archived_at IS NULL AND grade = ?4
+                   AND COALESCE(NULLIF(session_date, ''), substr(created_at, 1, 10)) >= ?2
+                   AND COALESCE(NULLIF(session_date, ''), substr(created_at, 1, 10)) <= ?3",
+                (client_id, &start_date, &end_date, grade),
+                |r| r.get(0),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        grade_map.insert(grade.to_string(), serde_json::json!(count));
+    }
+    let assignments_total: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workout_assignments WHERE client_id = ?1 AND archived_at IS NULL AND (?2 IS NULL OR workspace_id = ?2)",
+            (client_id, workspace_id),
+            |r| r.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let assignments_completed: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM workout_assignments WHERE client_id = ?1 AND archived_at IS NULL AND completed_at IS NOT NULL AND (?2 IS NULL OR workspace_id = ?2)",
+            (client_id, workspace_id),
+            |r| r.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut metrics_stmt = conn
+        .prepare(
+            "SELECT id, recorded_on, weight, weight_unit, body_fat, notes, created_at
+             FROM body_metrics WHERE user_id = ?1 ORDER BY recorded_on DESC, id DESC LIMIT 5",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let recent_metrics = metrics_stmt
+        .query_map([client_id], |row| {
+            Ok(BodyMetricResponse {
+                id: row.get(0)?,
+                recorded_on: row.get(1)?,
+                weight: row.get(2)?,
+                weight_unit: row.get(3)?,
+                body_fat: row.get(4)?,
+                notes: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(ClientReportResponse {
+        client_name: profile.name,
+        client_email: profile.email,
+        start_date,
+        end_date,
+        goals: profile.goals,
+        sessions_logged,
+        finished_sessions,
+        reviewed_sessions,
+        completed_sets,
+        total_volume,
+        volume_unit,
+        grades: serde_json::Value::Object(grade_map),
+        assignments_completed,
+        assignments_total,
+        recent_metrics,
+    }))
+}
+
+#[derive(Serialize)]
+struct BillingSubscriptionRow {
+    id: i64,
+    plan_id: i64,
+    plan_name: String,
+    trainer_id: i64,
+    client_id: i64,
+    sessions_per_week: i64,
+    base_price_cents: i64,
+    discount_percent: f64,
+    discount_cents: i64,
+    final_price_cents: i64,
+    billing_interval: String,
+    status: String,
+    started_at: String,
+    ends_at: Option<String>,
+    sessions_used_this_week: i64,
+    sessions_remaining_this_week: i64,
+    stripe_customer_id: Option<String>,
+    stripe_subscription_id: Option<String>,
+    stripe_checkout_session_id: Option<String>,
+    cancel_at_period_end: bool,
+    current_period_end: Option<String>,
+    billing_method: String,
+    currency: String,
+    billing_period_start: Option<String>,
+    billing_period_end: Option<String>,
+    next_invoice_date: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BillingPaymentRow {
+    id: i64,
+    subscription_id: Option<i64>,
+    invoice_id: Option<i64>,
+    amount_cents: i64,
+    currency: String,
+    method: String,
+    note: Option<String>,
+    paid_at: String,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+struct BillingInvoiceRow {
+    id: i64,
+    subscription_id: Option<i64>,
+    stripe_invoice_id: String,
+    amount_cents: i64,
+    currency: String,
+    status: String,
+    hosted_invoice_url: Option<String>,
+    pdf_url: Option<String>,
+    period_start: Option<String>,
+    period_end: Option<String>,
+    paid_at: Option<String>,
+    created_at: String,
+    kind: String,
+    invoice_number: Option<String>,
+    due_date: Option<String>,
+    description: Option<String>,
+    notes: Option<String>,
+    amount_paid_cents: i64,
+    subtotal_cents: i64,
+    discount_cents: i64,
+    tax_rate_percent: f64,
+    tax_label: Option<String>,
+    tax_number: Option<String>,
+    tax_inclusive: bool,
+    tax_cents: i64,
+}
+
+#[derive(Serialize, Clone)]
+struct InvoiceLineItemRow {
+    id: i64,
+    description: String,
+    quantity: f64,
+    unit_amount_cents: i64,
+    amount_cents: i64,
+    kind: String,
+}
+
+#[derive(Serialize)]
+struct ClientBillingResponse {
+    subscriptions: Vec<BillingSubscriptionRow>,
+    invoices: Vec<BillingInvoiceRow>,
+    payments: Vec<BillingPaymentRow>,
+}
+
+async fn client_billing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+) -> Result<Json<ClientBillingResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let _ = roll_due_subscription_invoices(&conn);
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.id, s.plan_id, p.name, s.trainer_id, s.client_id, s.sessions_per_week,
+                    s.base_price_cents, s.discount_percent, s.discount_cents, s.final_price_cents,
+                    s.billing_interval, s.status, s.started_at, s.ends_at,
+                    (SELECT COUNT(*) FROM sessions w
+                      WHERE w.subscription_id = s.id AND w.archived_at IS NULL
+                        AND strftime('%Y-%W', w.created_at) = strftime('%Y-%W', 'now')),
+                    s.stripe_customer_id, s.stripe_subscription_id, s.stripe_checkout_session_id,
+                    s.cancel_at_period_end, s.current_period_end, s.billing_method, s.currency,
+                    s.billing_period_start, s.billing_period_end, s.next_invoice_date
+             FROM subscriptions s JOIN trainer_plans p ON p.id = s.plan_id
+             WHERE s.client_id = ?1 AND s.trainer_id = ?2
+             ORDER BY s.id DESC",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let subscriptions = stmt
+        .query_map((client_id, authed.id), |row| {
+            let sessions_per_week: i64 = row.get(5)?;
+            let used: i64 = row.get(14)?;
+            Ok(BillingSubscriptionRow {
+                id: row.get(0)?,
+                plan_id: row.get(1)?,
+                plan_name: row.get(2)?,
+                trainer_id: row.get(3)?,
+                client_id: row.get(4)?,
+                sessions_per_week,
+                base_price_cents: row.get(6)?,
+                discount_percent: row.get(7)?,
+                discount_cents: row.get(8)?,
+                final_price_cents: row.get(9)?,
+                billing_interval: row.get(10)?,
+                status: row.get(11)?,
+                started_at: row.get(12)?,
+                ends_at: row.get(13)?,
+                sessions_used_this_week: used,
+                sessions_remaining_this_week: (sessions_per_week - used).max(0),
+                stripe_customer_id: row.get(15)?,
+                stripe_subscription_id: row.get(16)?,
+                stripe_checkout_session_id: row.get(17)?,
+                cancel_at_period_end: row.get::<_, i64>(18)? != 0,
+                current_period_end: row.get(19)?,
+                billing_method: row.get(20)?,
+                currency: row.get(21)?,
+                billing_period_start: row.get(22)?,
+                billing_period_end: row.get(23)?,
+                next_invoice_date: row.get(24)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let invoices: Vec<BillingInvoiceRow> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, subscription_id, stripe_invoice_id, amount_cents, currency, status,
+                        hosted_invoice_url, pdf_url, period_start, period_end, paid_at, created_at,
+                        kind, invoice_number, due_date, description, notes, amount_paid_cents,
+                        subtotal_cents, discount_cents, tax_rate_percent, tax_label, tax_number,
+                        tax_inclusive, tax_cents
+                 FROM billing_invoices WHERE client_id = ?1 AND trainer_id = ?2
+                 ORDER BY id DESC LIMIT 100",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((client_id, authed.id), |row| {
+                Ok(BillingInvoiceRow {
+                    id: row.get(0)?,
+                    subscription_id: row.get(1)?,
+                    stripe_invoice_id: row.get(2)?,
+                    amount_cents: row.get(3)?,
+                    currency: row.get(4)?,
+                    status: row.get(5)?,
+                    hosted_invoice_url: row.get(6)?,
+                    pdf_url: row.get(7)?,
+                    period_start: row.get(8)?,
+                    period_end: row.get(9)?,
+                    paid_at: row.get(10)?,
+                    created_at: row.get(11)?,
+                    kind: row.get(12)?,
+                    invoice_number: row.get(13)?,
+                    due_date: row.get(14)?,
+                    description: row.get(15)?,
+                    notes: row.get(16)?,
+                    amount_paid_cents: row.get(17)?,
+                    subtotal_cents: row.get(18)?,
+                    discount_cents: row.get(19)?,
+                    tax_rate_percent: row.get(20)?,
+                    tax_label: row.get(21)?,
+                    tax_number: row.get(22)?,
+                    tax_inclusive: row.get::<_, i64>(23)? != 0,
+                    tax_cents: row.get(24)?,
+                })
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    let payments: Vec<BillingPaymentRow> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, subscription_id, invoice_id, amount_cents, currency, method, note, paid_at, created_at
+                 FROM billing_payments WHERE client_id = ?1 AND trainer_id = ?2
+                 ORDER BY id DESC LIMIT 100",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((client_id, authed.id), |row| {
+                Ok(BillingPaymentRow {
+                    id: row.get(0)?,
+                    subscription_id: row.get(1)?,
+                    invoice_id: row.get(2)?,
+                    amount_cents: row.get(3)?,
+                    currency: row.get(4)?,
+                    method: row.get(5)?,
+                    note: row.get(6)?,
+                    paid_at: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    Ok(Json(ClientBillingResponse {
+        subscriptions,
+        invoices,
+        payments,
+    }))
+}
+
+#[derive(Serialize)]
+struct TrainerBillingInvoiceRow {
+    id: i64,
+    subscription_id: Option<i64>,
+    client_id: i64,
+    client_name: String,
+    plan_name: Option<String>,
+    stripe_invoice_id: String,
+    amount_cents: i64,
+    currency: String,
+    status: String,
+    hosted_invoice_url: Option<String>,
+    pdf_url: Option<String>,
+    period_start: Option<String>,
+    period_end: Option<String>,
+    paid_at: Option<String>,
+    created_at: String,
+    kind: String,
+    invoice_number: Option<String>,
+    due_date: Option<String>,
+    description: Option<String>,
+    notes: Option<String>,
+    amount_paid_cents: i64,
+    subtotal_cents: i64,
+    discount_cents: i64,
+    tax_rate_percent: f64,
+    tax_label: Option<String>,
+    tax_number: Option<String>,
+    tax_inclusive: bool,
+    tax_cents: i64,
+}
+
+#[derive(Serialize)]
+struct TrainerBillingPaymentRow {
+    id: i64,
+    subscription_id: Option<i64>,
+    invoice_id: Option<i64>,
+    client_id: i64,
+    client_name: String,
+    amount_cents: i64,
+    currency: String,
+    method: String,
+    note: Option<String>,
+    paid_at: String,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+struct TrainerBillingResponse {
+    subscriptions: Vec<SubscriptionResponse>,
+    invoices: Vec<TrainerBillingInvoiceRow>,
+    payments: Vec<TrainerBillingPaymentRow>,
+}
+
+fn load_my_billing_rows(
+    conn: &rusqlite::Connection,
+    client_id: i64,
+) -> Result<ClientBillingResponse, StatusCode> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.id, s.plan_id, p.name, s.trainer_id, s.client_id, s.sessions_per_week,
+                    s.base_price_cents, s.discount_percent, s.discount_cents, s.final_price_cents,
+                    s.billing_interval, s.status, s.started_at, s.ends_at,
+                    (SELECT COUNT(*) FROM sessions w
+                      WHERE w.subscription_id = s.id AND w.archived_at IS NULL
+                        AND strftime('%Y-%W', w.created_at) = strftime('%Y-%W', 'now')),
+                    s.stripe_customer_id, s.stripe_subscription_id, s.stripe_checkout_session_id,
+                    s.cancel_at_period_end, s.current_period_end, s.billing_method, s.currency,
+                    s.billing_period_start, s.billing_period_end, s.next_invoice_date
+             FROM subscriptions s JOIN trainer_plans p ON p.id = s.plan_id
+             WHERE s.client_id = ?1
+             ORDER BY s.id DESC",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let subscriptions = stmt
+        .query_map([client_id], |row| {
+            let sessions_per_week: i64 = row.get(5)?;
+            let used: i64 = row.get(14)?;
+            Ok(BillingSubscriptionRow {
+                id: row.get(0)?,
+                plan_id: row.get(1)?,
+                plan_name: row.get(2)?,
+                trainer_id: row.get(3)?,
+                client_id: row.get(4)?,
+                sessions_per_week,
+                base_price_cents: row.get(6)?,
+                discount_percent: row.get(7)?,
+                discount_cents: row.get(8)?,
+                final_price_cents: row.get(9)?,
+                billing_interval: row.get(10)?,
+                status: row.get(11)?,
+                started_at: row.get(12)?,
+                ends_at: row.get(13)?,
+                sessions_used_this_week: used,
+                sessions_remaining_this_week: (sessions_per_week - used).max(0),
+                stripe_customer_id: row.get(15)?,
+                stripe_subscription_id: row.get(16)?,
+                stripe_checkout_session_id: row.get(17)?,
+                cancel_at_period_end: row.get::<_, i64>(18)? != 0,
+                current_period_end: row.get(19)?,
+                billing_method: row.get(20)?,
+                currency: row.get(21)?,
+                billing_period_start: row.get(22)?,
+                billing_period_end: row.get(23)?,
+                next_invoice_date: row.get(24)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let invoices: Vec<BillingInvoiceRow> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, subscription_id, stripe_invoice_id, amount_cents, currency, status,
+                        hosted_invoice_url, pdf_url, period_start, period_end, paid_at, created_at,
+                        kind, invoice_number, due_date, description, notes, amount_paid_cents,
+                        subtotal_cents, discount_cents, tax_rate_percent, tax_label, tax_number,
+                        tax_inclusive, tax_cents
+                 FROM billing_invoices WHERE client_id = ?1
+                 ORDER BY id DESC LIMIT 100",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([client_id], |row| {
+                Ok(BillingInvoiceRow {
+                    id: row.get(0)?,
+                    subscription_id: row.get(1)?,
+                    stripe_invoice_id: row.get(2)?,
+                    amount_cents: row.get(3)?,
+                    currency: row.get(4)?,
+                    status: row.get(5)?,
+                    hosted_invoice_url: row.get(6)?,
+                    pdf_url: row.get(7)?,
+                    period_start: row.get(8)?,
+                    period_end: row.get(9)?,
+                    paid_at: row.get(10)?,
+                    created_at: row.get(11)?,
+                    kind: row.get(12)?,
+                    invoice_number: row.get(13)?,
+                    due_date: row.get(14)?,
+                    description: row.get(15)?,
+                    notes: row.get(16)?,
+                    amount_paid_cents: row.get(17)?,
+                    subtotal_cents: row.get(18)?,
+                    discount_cents: row.get(19)?,
+                    tax_rate_percent: row.get(20)?,
+                    tax_label: row.get(21)?,
+                    tax_number: row.get(22)?,
+                    tax_inclusive: row.get::<_, i64>(23)? != 0,
+                    tax_cents: row.get(24)?,
+                })
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    let payments: Vec<BillingPaymentRow> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, subscription_id, invoice_id, amount_cents, currency, method, note, paid_at, created_at
+                 FROM billing_payments WHERE client_id = ?1 ORDER BY id DESC LIMIT 100",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([client_id], |row| {
+                Ok(BillingPaymentRow {
+                    id: row.get(0)?,
+                    subscription_id: row.get(1)?,
+                    invoice_id: row.get(2)?,
+                    amount_cents: row.get(3)?,
+                    currency: row.get(4)?,
+                    method: row.get(5)?,
+                    note: row.get(6)?,
+                    paid_at: row.get(7)?,
+                    created_at: row.get(8)?,
+                })
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    Ok(ClientBillingResponse {
+        subscriptions,
+        invoices,
+        payments,
+    })
+}
+
+async fn my_billing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ClientBillingResponse>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let _ = roll_due_subscription_invoices(&conn);
+    let billing = load_my_billing_rows(&conn, authed.id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    Ok(Json(billing))
+}
+
+async fn trainer_billing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<TrainerBillingResponse>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    if !user_is_coach(&conn, authed.id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+    {
+        return Err(api_error(StatusCode::FORBIDDEN, "Not a trainer account"));
+    }
+    let _ = roll_due_subscription_invoices(&conn);
+    let mut stmt = conn
+        .prepare(&format!(
+            "{SUBSCRIPTION_SELECT} WHERE s.trainer_id = ?1 ORDER BY s.id DESC"
+        ))
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let subscriptions = stmt
+        .query_map([authed.id], subscription_from_row)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT i.id, i.subscription_id, i.client_id, COALESCE(u.name, 'Client'),
+                    p.name, i.stripe_invoice_id, i.amount_cents, i.currency, i.status,
+                    i.hosted_invoice_url, i.pdf_url, i.period_start, i.period_end, i.paid_at, i.created_at,
+                    i.kind, i.invoice_number, i.due_date, i.description, i.notes, i.amount_paid_cents,
+                    i.subtotal_cents, i.discount_cents, i.tax_rate_percent, i.tax_label, i.tax_number,
+                    i.tax_inclusive, i.tax_cents
+             FROM billing_invoices i
+             LEFT JOIN users u ON u.id = i.client_id
+             LEFT JOIN subscriptions s ON s.id = i.subscription_id
+             LEFT JOIN trainer_plans p ON p.id = s.plan_id
+             WHERE i.trainer_id = ?1
+             ORDER BY i.id DESC LIMIT 200",
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let invoices = stmt
+        .query_map([authed.id], |row| {
+            Ok(TrainerBillingInvoiceRow {
+                id: row.get(0)?,
+                subscription_id: row.get(1)?,
+                client_id: row.get(2)?,
+                client_name: row.get(3)?,
+                plan_name: row.get(4)?,
+                stripe_invoice_id: row.get(5)?,
+                amount_cents: row.get(6)?,
+                currency: row.get(7)?,
+                status: row.get(8)?,
+                hosted_invoice_url: row.get(9)?,
+                pdf_url: row.get(10)?,
+                period_start: row.get(11)?,
+                period_end: row.get(12)?,
+                paid_at: row.get(13)?,
+                created_at: row.get(14)?,
+                kind: row.get(15)?,
+                invoice_number: row.get(16)?,
+                due_date: row.get(17)?,
+                description: row.get(18)?,
+                notes: row.get(19)?,
+                amount_paid_cents: row.get(20)?,
+                subtotal_cents: row.get(21)?,
+                discount_cents: row.get(22)?,
+                tax_rate_percent: row.get(23)?,
+                tax_label: row.get(24)?,
+                tax_number: row.get(25)?,
+                tax_inclusive: row.get::<_, i64>(26)? != 0,
+                tax_cents: row.get(27)?,
+            })
+        })
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id, p.subscription_id, p.invoice_id, p.client_id, COALESCE(u.name, 'Client'),
+                    p.amount_cents, p.currency, p.method, p.note, p.paid_at, p.created_at
+             FROM billing_payments p LEFT JOIN users u ON u.id = p.client_id
+             WHERE p.trainer_id = ?1 ORDER BY p.id DESC LIMIT 200",
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let payments = stmt
+        .query_map([authed.id], |row| {
+            Ok(TrainerBillingPaymentRow {
+                id: row.get(0)?,
+                subscription_id: row.get(1)?,
+                invoice_id: row.get(2)?,
+                client_id: row.get(3)?,
+                client_name: row.get(4)?,
+                amount_cents: row.get(5)?,
+                currency: row.get(6)?,
+                method: row.get(7)?,
+                note: row.get(8)?,
+                paid_at: row.get(9)?,
+                created_at: row.get(10)?,
+            })
+        })
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    Ok(Json(TrainerBillingResponse {
+        subscriptions,
+        invoices,
+        payments,
+    }))
+}
+
+#[derive(Deserialize)]
+struct InvoiceListQuery {
+    status: Option<String>,
+    kind: Option<String>,
+    client_id: Option<i64>,
+    from: Option<String>,
+    to: Option<String>,
+    q: Option<String>,
+    page: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct InvoiceListResponse<T> {
+    items: Vec<T>,
+    total: i64,
+    page: i64,
+    limit: i64,
+}
+
+#[derive(Serialize)]
+struct InvoiceDetailResponse {
+    id: i64,
+    invoice_number: Option<String>,
+    kind: String,
+    status: String,
+    description: Option<String>,
+    notes: Option<String>,
+    due_date: Option<String>,
+    period_start: Option<String>,
+    period_end: Option<String>,
+    created_at: String,
+    paid_at: Option<String>,
+    amount_cents: i64,
+    amount_paid_cents: i64,
+    currency: String,
+    trainer_id: i64,
+    trainer_name: String,
+    trainer_email: String,
+    trainer_phone: String,
+    trainer_address: String,
+    client_id: i64,
+    client_name: String,
+    client_email: String,
+    client_phone: String,
+    client_address: String,
+    plan_name: Option<String>,
+    subscription_id: Option<i64>,
+    subtotal_cents: i64,
+    discount_cents: i64,
+    tax_rate_percent: f64,
+    tax_label: Option<String>,
+    tax_number: Option<String>,
+    tax_inclusive: bool,
+    tax_cents: i64,
+    line_items: Vec<InvoiceLineItemRow>,
+    payments: Vec<BillingPaymentRow>,
+}
+
+fn invoice_status_clause(status: Option<&str>) -> Option<&'static str> {
+    match status.unwrap_or("open") {
+        "open" => Some("status IN ('unpaid', 'partial', 'overdue', 'open')"),
+        "history" => Some("status IN ('paid', 'void')"),
+        "all" => None,
+        _ => Some("status IN ('unpaid', 'partial', 'overdue', 'open')"),
+    }
+}
+
+async fn my_invoices_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<InvoiceListQuery>,
+) -> Result<Json<InvoiceListResponse<BillingInvoiceRow>>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let _ = roll_due_subscription_invoices(&conn);
+    let page = query.page.unwrap_or(1).max(1);
+    let limit = query.limit.unwrap_or(25).clamp(1, 100);
+    let offset = (page - 1) * limit;
+    let mut where_parts: Vec<String> = vec!["i.client_id = ?".to_string()];
+    if let Some(clause) = invoice_status_clause(query.status.as_deref()) {
+        where_parts.push(clause.to_string());
+    }
+    let kind_filter = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && *k != "all")
+        .map(str::to_string);
+    let where_sql = format!("WHERE {}", where_parts.join(" AND "));
+    let total: i64 = conn
+        .query_row(
+            &format!("SELECT COUNT(*) FROM billing_invoices i {where_sql}"),
+            [authed.id],
+            |r| r.get(0),
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT i.id, i.subscription_id, i.stripe_invoice_id, i.amount_cents, i.currency, i.status,
+                    i.hosted_invoice_url, i.pdf_url, i.period_start, i.period_end, i.paid_at, i.created_at,
+                    i.kind, i.invoice_number, i.due_date, i.description, i.notes, i.amount_paid_cents,
+                    i.subtotal_cents, i.discount_cents, i.tax_rate_percent, i.tax_label, i.tax_number,
+                    i.tax_inclusive, i.tax_cents
+             FROM billing_invoices i {where_sql}
+               AND (?2 IS NULL OR i.kind = ?2)
+             ORDER BY i.created_at DESC, i.id DESC LIMIT ?3 OFFSET ?4"
+        ))
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let items = stmt
+        .query_map(rusqlite::params![authed.id, kind_filter, limit, offset], |row| {
+            Ok(BillingInvoiceRow {
+                id: row.get(0)?,
+                subscription_id: row.get(1)?,
+                stripe_invoice_id: row.get(2)?,
+                amount_cents: row.get(3)?,
+                currency: row.get(4)?,
+                status: row.get(5)?,
+                hosted_invoice_url: row.get(6)?,
+                pdf_url: row.get(7)?,
+                period_start: row.get(8)?,
+                period_end: row.get(9)?,
+                paid_at: row.get(10)?,
+                created_at: row.get(11)?,
+                kind: row.get(12)?,
+                invoice_number: row.get(13)?,
+                due_date: row.get(14)?,
+                description: row.get(15)?,
+                notes: row.get(16)?,
+                amount_paid_cents: row.get(17)?,
+                subtotal_cents: row.get(18)?,
+                discount_cents: row.get(19)?,
+                tax_rate_percent: row.get(20)?,
+                tax_label: row.get(21)?,
+                tax_number: row.get(22)?,
+                tax_inclusive: row.get::<_, i64>(23)? != 0,
+                tax_cents: row.get(24)?,
+            })
+        })
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    Ok(Json(InvoiceListResponse { items, total, page, limit }))
+}
+
+async fn trainer_invoices_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<InvoiceListQuery>,
+) -> Result<Json<InvoiceListResponse<TrainerBillingInvoiceRow>>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    if !user_is_coach(&conn, authed.id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+    {
+        return Err(api_error(StatusCode::FORBIDDEN, "Not a trainer account"));
+    }
+    let _ = roll_due_subscription_invoices(&conn);
+    let page = query.page.unwrap_or(1).max(1);
+    let limit = query.limit.unwrap_or(25).clamp(1, 100);
+    let offset = (page - 1) * limit;
+    let mut where_parts: Vec<String> = vec!["i.trainer_id = ?1".to_string()];
+    if let Some(clause) = invoice_status_clause(query.status.as_deref()) {
+        where_parts.push(clause.replacen("status", "i.status", 1));
+    }
+    let kind_filter = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && *k != "all")
+        .map(str::to_string);
+    let from = query
+        .from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_valid_date(s))
+        .map(str::to_string);
+    let to = query
+        .to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_valid_date(s))
+        .map(str::to_string);
+    let q_text = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s.to_lowercase()));
+    let where_sql = format!(
+        "WHERE {} AND (?2 IS NULL OR i.kind = ?2) AND (?3 IS NULL OR substr(i.created_at, 1, 10) >= ?3)
+           AND (?4 IS NULL OR substr(i.created_at, 1, 10) <= ?4) AND (?5 IS NULL OR ?6 IS NULL)
+           AND (?5 IS NULL OR ?5 = '')",
+        where_parts.join(" AND ")
+    );
+    // Simpler dynamic approach for q with separate params: build query inline with optional client/q handled via SQL.
+    let _ = where_sql;
+    let base_where = where_parts.join(" AND ");
+    let total: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM billing_invoices i LEFT JOIN users u ON u.id = i.client_id
+                 WHERE {base_where}
+                   AND (?2 IS NULL OR i.kind = ?2)
+                   AND (?3 IS NULL OR substr(i.created_at, 1, 10) >= ?3)
+                   AND (?4 IS NULL OR substr(i.created_at, 1, 10) <= ?4)
+                   AND (?5 IS NULL OR u.name LIKE ?5 OR i.invoice_number LIKE ?5 OR i.description LIKE ?5)
+                   AND (?6 IS NULL OR i.client_id = ?6)"
+            ),
+            rusqlite::params![authed.id, kind_filter, from, to, q_text, query.client_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT i.id, i.subscription_id, i.client_id, COALESCE(u.name, 'Client'),
+                    p.name, i.stripe_invoice_id, i.amount_cents, i.currency, i.status,
+                    i.hosted_invoice_url, i.pdf_url, i.period_start, i.period_end, i.paid_at, i.created_at,
+                    i.kind, i.invoice_number, i.due_date, i.description, i.notes, i.amount_paid_cents,
+                    i.subtotal_cents, i.discount_cents, i.tax_rate_percent, i.tax_label, i.tax_number,
+                    i.tax_inclusive, i.tax_cents
+             FROM billing_invoices i
+             LEFT JOIN users u ON u.id = i.client_id
+             LEFT JOIN subscriptions s ON s.id = i.subscription_id
+             LEFT JOIN trainer_plans p ON p.id = s.plan_id
+             WHERE {base_where}
+               AND (?2 IS NULL OR i.kind = ?2)
+               AND (?3 IS NULL OR substr(i.created_at, 1, 10) >= ?3)
+               AND (?4 IS NULL OR substr(i.created_at, 1, 10) <= ?4)
+               AND (?5 IS NULL OR u.name LIKE ?5 OR i.invoice_number LIKE ?5 OR i.description LIKE ?5)
+               AND (?6 IS NULL OR i.client_id = ?6)
+             ORDER BY i.created_at DESC, i.id DESC LIMIT ?7 OFFSET ?8"
+        ))
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let items = stmt
+        .query_map(
+            rusqlite::params![authed.id, kind_filter, from, to, q_text, query.client_id, limit, offset],
+            |row| {
+                Ok(TrainerBillingInvoiceRow {
+                    id: row.get(0)?,
+                    subscription_id: row.get(1)?,
+                    client_id: row.get(2)?,
+                    client_name: row.get(3)?,
+                    plan_name: row.get(4)?,
+                    stripe_invoice_id: row.get(5)?,
+                    amount_cents: row.get(6)?,
+                    currency: row.get(7)?,
+                    status: row.get(8)?,
+                    hosted_invoice_url: row.get(9)?,
+                    pdf_url: row.get(10)?,
+                    period_start: row.get(11)?,
+                    period_end: row.get(12)?,
+                    paid_at: row.get(13)?,
+                    created_at: row.get(14)?,
+                    kind: row.get(15)?,
+                    invoice_number: row.get(16)?,
+                    due_date: row.get(17)?,
+                    description: row.get(18)?,
+                    notes: row.get(19)?,
+                    amount_paid_cents: row.get(20)?,
+                    subtotal_cents: row.get(21)?,
+                    discount_cents: row.get(22)?,
+                    tax_rate_percent: row.get(23)?,
+                    tax_label: row.get(24)?,
+                    tax_number: row.get(25)?,
+                    tax_inclusive: row.get::<_, i64>(26)? != 0,
+                    tax_cents: row.get(27)?,
+                })
+            },
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    Ok(Json(InvoiceListResponse { items, total, page, limit }))
+}
+
+fn load_invoice_detail(
+    conn: &rusqlite::Connection,
+    invoice_id: i64,
+    authed_id: i64,
+) -> Result<InvoiceDetailResponse, ApiError> {
+    let detail: Option<(i64, Option<String>, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, Option<String>, i64, i64, String, i64, String, String, String, String, i64, String, String, String, String, Option<String>, Option<i64>, i64, i64, f64, Option<String>, Option<String>, i64, i64)> = conn
+        .query_row(
+            "SELECT i.id, i.invoice_number, i.kind, i.status, i.description, i.notes, i.due_date,
+                    i.period_start, i.period_end, i.created_at, i.paid_at, i.amount_cents, i.amount_paid_cents,
+                    i.currency, i.trainer_id, COALESCE(NULLIF(i.seller_name, ''), t.name, 'Trainer'),
+                    COALESCE(NULLIF(i.seller_email, ''), t.email, ''),
+                    COALESCE(NULLIF(i.seller_phone, ''), COALESCE(t.phone, ''), ''),
+                    COALESCE(i.seller_address, ''),
+                    i.client_id, COALESCE(c.name, 'Client'),
+                    COALESCE(c.email, ''), COALESCE(cp.address, ''), COALESCE(c.phone, ''),
+                    p.name, i.subscription_id,
+                    i.subtotal_cents, i.discount_cents, i.tax_rate_percent, i.tax_label, i.tax_number,
+                    i.tax_inclusive, i.tax_cents
+             FROM billing_invoices i
+             LEFT JOIN users t ON t.id = i.trainer_id
+             LEFT JOIN users c ON c.id = i.client_id
+             LEFT JOIN client_profiles cp ON cp.user_id = i.client_id
+             LEFT JOIN subscriptions s ON s.id = i.subscription_id
+             LEFT JOIN trainer_plans p ON p.id = s.plan_id
+             WHERE i.id = ?1",
+            [invoice_id],
+            |r| {
+                Ok((
+                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?,
+                    r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?, r.get(13)?,
+                    r.get(14)?, r.get(15)?, r.get(16)?, r.get(17)?, r.get(18)?, r.get(19)?, r.get(20)?,
+                    r.get(21)?, r.get(22)?, r.get(23)?, r.get(24)?, r.get(25)?, r.get(26)?, r.get(27)?,
+                    r.get(28)?, r.get(29)?, r.get(30)?, r.get(31)?, r.get(32)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let Some((id, invoice_number, kind, status, description, notes, due_date, period_start, period_end, created_at, paid_at, amount_cents, amount_paid_cents, currency, trainer_id, trainer_name, trainer_email, trainer_phone, trainer_address, client_id, client_name, client_email, client_address, client_phone, plan_name, subscription_id, subtotal_cents, discount_cents, tax_rate_percent, tax_label, tax_number, tax_inclusive, tax_cents)) = detail else {
+        return Err(api_error(StatusCode::NOT_FOUND, "Invoice not found"));
+    };
+    if authed_id != trainer_id && authed_id != client_id {
+        return Err(api_error(StatusCode::FORBIDDEN, "Not allowed"));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, description, quantity, unit_amount_cents, amount_cents, kind
+             FROM invoice_line_items WHERE invoice_id = ?1 ORDER BY id",
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let line_items = stmt
+        .query_map([invoice_id], |row| {
+            Ok(InvoiceLineItemRow {
+                id: row.get(0)?,
+                description: row.get(1)?,
+                quantity: row.get(2)?,
+                unit_amount_cents: row.get(3)?,
+                amount_cents: row.get(4)?,
+                kind: row.get(5)?,
+            })
+        })
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, subscription_id, invoice_id, amount_cents, currency, method, note, paid_at, created_at
+             FROM billing_payments WHERE invoice_id = ?1 ORDER BY id",
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let payments = stmt
+        .query_map([invoice_id], |row| {
+            Ok(BillingPaymentRow {
+                id: row.get(0)?,
+                subscription_id: row.get(1)?,
+                invoice_id: row.get(2)?,
+                amount_cents: row.get(3)?,
+                currency: row.get(4)?,
+                method: row.get(5)?,
+                note: row.get(6)?,
+                paid_at: row.get(7)?,
+                created_at: row.get(8)?,
+            })
+        })
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    Ok(InvoiceDetailResponse {
+        id,
+        invoice_number,
+        kind,
+        status,
+        description,
+        notes,
+        due_date,
+        period_start,
+        period_end,
+        created_at,
+        paid_at,
+        amount_cents,
+        amount_paid_cents,
+        currency,
+        trainer_id,
+        trainer_name,
+        trainer_email,
+        trainer_phone,
+        trainer_address,
+        client_id,
+        client_name,
+        client_email,
+        client_phone,
+        client_address,
+        plan_name,
+        subscription_id,
+        subtotal_cents,
+        discount_cents,
+        tax_rate_percent,
+        tax_label,
+        tax_number,
+        tax_inclusive: tax_inclusive != 0,
+        tax_cents,
+        line_items,
+        payments,
+    })
+}
+
+async fn invoice_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(invoice_id): Path<i64>,
+) -> Result<Json<InvoiceDetailResponse>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let _ = roll_due_subscription_invoices(&conn);
+    Ok(Json(load_invoice_detail(&conn, invoice_id, authed.id)?))
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+async fn invoice_html(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(invoice_id): Path<i64>,
+) -> Result<Html<String>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let detail = load_invoice_detail(&conn, invoice_id, authed.id)?;
+    let paid = detail.amount_paid_cents;
+    let balance = (detail.amount_cents - paid).max(0);
+    let number = detail
+        .invoice_number
+        .clone()
+        .unwrap_or_else(|| format!("INV-{:04}", detail.id));
+    let money = |cents: i64| format!("{} {:.2}", detail.currency.to_uppercase(), cents as f64 / 100.0);
+    let format_rate = |rate: f64| {
+        if (rate - rate.round()).abs() < 0.0001 {
+            format!("{}", rate.round() as i64)
+        } else {
+            format!("{}", rate)
+        }
+    };
+    let multiline = |value: &str| {
+        html_escape(value)
+            .replace("\r\n", "\n")
+            .replace('\n', "<br/>")
+    };
+    let tax_configured = detail.tax_cents != 0
+        || detail.tax_rate_percent > 0.0
+        || detail
+            .tax_label
+            .as_deref()
+            .map(|l| !l.trim().is_empty())
+            .unwrap_or(false);
+    let tax_label = detail
+        .tax_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .unwrap_or("Tax");
+    let rate_text = format_rate(detail.tax_rate_percent);
+
+    let line_items = if detail.line_items.is_empty() {
+        vec![InvoiceLineItemRow {
+            id: 0,
+            description: detail
+                .description
+                .clone()
+                .or_else(|| detail.plan_name.clone())
+                .unwrap_or_else(|| "Coaching".to_string()),
+            quantity: 1.0,
+            unit_amount_cents: detail.subtotal_cents,
+            amount_cents: detail.subtotal_cents,
+            kind: "ad_hoc".to_string(),
+        }]
+    } else {
+        detail.line_items.clone()
+    };
+    let item_rows = line_items
+        .iter()
+        .map(|li| {
+            let qty = if (li.quantity - li.quantity.round()).abs() < 0.0001 {
+                format!("{}", li.quantity.round() as i64)
+            } else {
+                format!("{:.2}", li.quantity)
+            };
+            let line_tax = if detail.tax_rate_percent > 0.0 && li.kind != "discount" && li.amount_cents > 0 {
+                format!("{rate_text}%")
+            } else {
+                "—".to_string()
+            };
+            format!(
+                "<tr><td>{}</td><td class='num'>{}</td><td class='num'>{}</td><td class='num'>{}</td><td class='num'>{}</td></tr>",
+                html_escape(&li.description),
+                html_escape(&qty),
+                html_escape(&money(li.unit_amount_cents)),
+                html_escape(&line_tax),
+                html_escape(&money(li.amount_cents))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let payment_rows = detail
+        .payments
+        .iter()
+        .map(|p| {
+            format!(
+                "<tr><td>{}</td><td>{}</td><td class='num'>{}</td><td>{}</td></tr>",
+                html_escape(&format_datetime_display(&p.paid_at)),
+                html_escape(&p.method),
+                html_escape(&money(p.amount_cents)),
+                html_escape(p.note.as_deref().unwrap_or(""))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let tax_line = if tax_configured {
+        format!(
+            "<tr><td>{} ({}%, {})</td><td class='num'>{}</td></tr>",
+            html_escape(tax_label),
+            html_escape(&rate_text),
+            if detail.tax_inclusive { "included" } else { "added" },
+            html_escape(&money(detail.tax_cents))
+        )
+    } else {
+        String::new()
+    };
+    let discount_line = if detail.discount_cents != 0 {
+        format!(
+            "<tr><td>Discount</td><td class='num'>-{}</td></tr>",
+            html_escape(&money(detail.discount_cents))
+        )
+    } else {
+        String::new()
+    };
+    let paid_line = if paid > 0 {
+        format!(
+            "<tr><td>Amount paid</td><td class='num'>{}</td></tr>",
+            html_escape(&money(paid))
+        )
+    } else {
+        String::new()
+    };
+    let seller_contact = [
+        detail.trainer_email.clone(),
+        detail.trainer_phone.clone(),
+    ]
+    .into_iter()
+    .filter(|s| !s.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let seller_lines = [
+        (!detail.trainer_address.trim().is_empty())
+            .then(|| format!("<div class='small'>{}</div>", multiline(detail.trainer_address.trim()))),
+        (!seller_contact.is_empty())
+            .then(|| format!("<div class='small'>{}</div>", html_escape(&seller_contact))),
+        detail
+            .tax_number
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| format!("<div class='small muted'>Tax no. {}</div>", html_escape(t))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<String>();
+    let client_contact = [
+        (!detail.client_email.trim().is_empty()).then(|| html_escape(detail.client_email.trim())),
+        (!detail.client_phone.trim().is_empty()).then(|| html_escape(detail.client_phone.trim())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let client_lines = [
+        (!client_contact.is_empty()).then(|| format!("<div class='small'>{client_contact}</div>")),
+        (!detail.client_address.trim().is_empty())
+            .then(|| format!("<div class='small'>{}</div>", multiline(detail.client_address.trim()))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<String>();
+    let status_class = detail.status.to_lowercase().replace(' ', "-");
+    let period_line = match (&detail.period_start, &detail.period_end) {
+        (Some(start), Some(end)) => format!(
+            "<div class='meta-row'><span>Service period</span><span>{} – {}</span></div>",
+            html_escape(start),
+            html_escape(end)
+        ),
+        (Some(start), None) => format!(
+            "<div class='meta-row'><span>Service period</span><span>from {}</span></div>",
+            html_escape(start)
+        ),
+        _ => String::new(),
+    };
+    let notes_section = detail
+        .notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| {
+            format!(
+                "<div class='notes'><div class='label'>Notes</div><div>{}</div></div>",
+                multiline(n)
+            )
+        })
+        .unwrap_or_default();
+    let payments_section = if payment_rows.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<div class='payments'><div class='label'>Payments applied</div><table class='items'><thead><tr><th>Date</th><th>Method</th><th class='num'>Amount</th><th>Note</th></tr></thead><tbody>{payment_rows}</tbody></table></div>"
+        )
+    };
+    let description_line = detail
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("<div class='desc'>{}</div>", multiline(d)))
+        .unwrap_or_default();
+
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Invoice {number}</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #0f172a; background: #f1f5f9; margin: 0; padding: 24px; }}
+  .sheet {{ max-width: 820px; margin: 0 auto; background: #fff; padding: 40px 44px; border-radius: 8px; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12); }}
+  .top {{ display: flex; justify-content: space-between; gap: 24px; align-items: flex-start; padding-bottom: 24px; border-bottom: 2px solid #0f172a; }}
+  .seller-name {{ font-size: 20px; font-weight: 700; margin-bottom: 4px; }}
+  .doc-title {{ text-align: right; }}
+  .doc-title h1 {{ margin: 0; font-size: 32px; letter-spacing: 0.08em; text-transform: uppercase; color: #0f172a; }}
+  .badge {{ display: inline-block; margin-top: 8px; padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; border: 1px solid #cbd5e1; color: #334155; }}
+  .badge.paid {{ background: #dcfce7; border-color: #86efac; color: #166534; }}
+  .badge.overdue {{ background: #fee2e2; border-color: #fca5a5; color: #991b1b; }}
+  .badge.partial {{ background: #fef3c7; border-color: #fcd34d; color: #92400e; }}
+  .parties {{ display: flex; justify-content: space-between; gap: 32px; margin-top: 24px; flex-wrap: wrap; }}
+  .party {{ min-width: 220px; }}
+  .party.meta {{ margin-left: auto; min-width: 260px; }}
+  .label {{ font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: #64748b; margin-bottom: 6px; }}
+  .party-name {{ font-size: 16px; font-weight: 700; margin-bottom: 2px; }}
+  .small {{ font-size: 13px; color: #334155; line-height: 1.45; }}
+  .muted {{ color: #64748b; }}
+  .meta-row {{ display: flex; justify-content: space-between; gap: 16px; font-size: 13px; padding: 4px 0; border-bottom: 1px solid #e2e8f0; }}
+  .meta-row span:first-child {{ color: #64748b; }}
+  .meta-row span:last-child {{ font-weight: 600; text-align: right; }}
+  .desc {{ margin-top: 20px; font-size: 13px; color: #334155; }}
+  table.items {{ width: 100%; border-collapse: collapse; margin-top: 20px; font-size: 13px; }}
+  table.items th {{ background: #f8fafc; border-bottom: 2px solid #0f172a; padding: 9px 8px; text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: #475569; }}
+  table.items td {{ border-bottom: 1px solid #e2e8f0; padding: 9px 8px; vertical-align: top; }}
+  table.items .num {{ text-align: right; white-space: nowrap; }}
+  .summary-wrap {{ display: flex; justify-content: flex-end; margin-top: 16px; }}
+  .summary {{ width: 320px; max-width: 100%; font-size: 13px; }}
+  .summary tr td {{ padding: 6px 4px; }}
+  .summary tr td:last-child {{ text-align: right; white-space: nowrap; }}
+  .summary .total td {{ border-top: 2px solid #0f172a; font-weight: 700; font-size: 15px; padding-top: 10px; }}
+  .summary .balance td {{ border-top: 1px solid #cbd5e1; font-weight: 700; color: #1d4ed8; }}
+  .notes, .payments {{ margin-top: 28px; font-size: 13px; color: #334155; }}
+  .footer {{ margin-top: 36px; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #64748b; text-align: center; }}
+  @page {{ size: auto; margin: 14mm; }}
+  @media print {{
+    body {{ background: #fff; padding: 0; }}
+    .sheet {{ box-shadow: none; max-width: none; padding: 0; border-radius: 0; }}
+  }}
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="top">
+    <div>
+      <div class="seller-name">{seller_name}</div>
+      {seller_lines}
+    </div>
+    <div class="doc-title">
+      <h1>Invoice</h1>
+      <span class="badge {status_class}">{status}</span>
+    </div>
+  </div>
+
+  <div class="parties">
+    <div class="party">
+      <div class="label">Bill to</div>
+      <div class="party-name">{client_name}</div>
+      {client_lines}
+    </div>
+    <div class="party meta">
+      <div class="meta-row"><span>Invoice number</span><span>{number}</span></div>
+      <div class="meta-row"><span>Issue date</span><span>{issued}</span></div>
+      <div class="meta-row"><span>Due date</span><span>{due}</span></div>
+      {period_line}
+      {paid_line_meta}
+    </div>
+  </div>
+
+  {description}
+  <table class="items">
+    <thead>
+      <tr><th>Description</th><th class="num">Qty</th><th class="num">Unit price</th><th class="num">Tax</th><th class="num">Amount</th></tr>
+    </thead>
+    <tbody>{item_rows}</tbody>
+  </table>
+
+  <div class="summary-wrap">
+    <table class="summary">
+      <tbody>
+        <tr><td>Subtotal</td><td>{subtotal}</td></tr>
+        {discount_line}
+        {tax_line}
+        <tr class="total"><td>Total</td><td>{total}</td></tr>
+        {paid_line}
+        <tr class="balance"><td>Amount due</td><td>{balance}</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  {notes_section}
+  {payments_section}
+
+  <div class="footer">
+    Thank you for your business{seller_footer}
+  </div>
+</div>
+</body>
+</html>"#,
+        number = html_escape(&number),
+        seller_name = html_escape(&detail.trainer_name),
+        seller_lines = seller_lines,
+        status_class = html_escape(&status_class),
+        status = html_escape(&detail.status),
+        client_name = html_escape(&detail.client_name),
+        client_lines = client_lines,
+        issued = html_escape(&format_datetime_display(&detail.created_at)),
+        due = html_escape(detail.due_date.as_deref().unwrap_or("—")),
+        period_line = period_line,
+        paid_line_meta = detail
+            .paid_at
+            .as_ref()
+            .map(|p| format!(
+                "<div class='meta-row'><span>Paid on</span><span>{}</span></div>",
+                html_escape(&format_datetime_display(p))
+            ))
+            .unwrap_or_default(),
+        description = description_line,
+        item_rows = item_rows,
+        subtotal = html_escape(&money(detail.subtotal_cents)),
+        discount_line = discount_line,
+        tax_line = tax_line,
+        total = html_escape(&money(detail.amount_cents)),
+        paid_line = paid_line,
+        balance = html_escape(&money(balance)),
+        notes_section = notes_section,
+        payments_section = payments_section,
+        seller_footer = if seller_contact.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", html_escape(&seller_contact))
+        },
+    );
+    Ok(Html(html))
+}
+
+fn format_datetime_display(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() >= 16 {
+        format!("{} {}", &trimmed[..10], &trimmed[11..16])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client goals
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct ClientGoalResponse {
+    id: i64,
+    workspace_id: i64,
+    client_id: i64,
+    created_by: Option<i64>,
+    title: String,
+    category: String,
+    metric_type: String,
+    exercise_id: Option<i64>,
+    exercise_name: Option<String>,
+    rep_target: Option<i64>,
+    start_value: Option<f64>,
+    target_value: Option<f64>,
+    unit: Option<String>,
+    start_date: Option<String>,
+    target_date: Option<String>,
+    status: String,
+    completed_at: Option<String>,
+    achieved_value: Option<f64>,
+    notes: Option<String>,
+    created_at: String,
+    updated_at: String,
+    current_value: Option<f64>,
+    progress_percent: Option<f64>,
+    remaining: Option<f64>,
+    milestones_reached: Vec<i64>,
+    days_left: Option<i64>,
+    overdue: bool,
+    at_risk: bool,
+}
+
+struct GoalRow {
+    id: i64,
+    workspace_id: i64,
+    client_id: i64,
+    created_by: Option<i64>,
+    title: String,
+    category: String,
+    metric_type: String,
+    exercise_id: Option<i64>,
+    exercise_name: Option<String>,
+    rep_target: Option<i64>,
+    start_value: Option<f64>,
+    target_value: Option<f64>,
+    unit: Option<String>,
+    start_date: Option<String>,
+    target_date: Option<String>,
+    status: String,
+    completed_at: Option<String>,
+    achieved_value: Option<f64>,
+    notes: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+const GOAL_COLUMNS: &str = "id, workspace_id, client_id, created_by, title, category, metric_type, exercise_id, exercise_name, rep_target, start_value, target_value, unit, start_date, target_date, status, completed_at, achieved_value, notes, created_at, updated_at";
+
+fn goal_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRow> {
+    Ok(GoalRow {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        client_id: row.get(2)?,
+        created_by: row.get(3)?,
+        title: row.get(4)?,
+        category: row.get(5)?,
+        metric_type: row.get(6)?,
+        exercise_id: row.get(7)?,
+        exercise_name: row.get(8)?,
+        rep_target: row.get(9)?,
+        start_value: row.get(10)?,
+        target_value: row.get(11)?,
+        unit: row.get(12)?,
+        start_date: row.get(13)?,
+        target_date: row.get(14)?,
+        status: row.get(15)?,
+        completed_at: row.get(16)?,
+        achieved_value: row.get(17)?,
+        notes: row.get(18)?,
+        created_at: row.get(19)?,
+        updated_at: row.get(20)?,
+    })
+}
+
+fn is_exercise_metric(metric_type: &str) -> bool {
+    matches!(
+        metric_type,
+        "exercise_max_weight"
+            | "exercise_e1rm"
+            | "exercise_1rm"
+            | "exercise_nrm"
+            | "exercise_volume"
+            | "exercise_reps"
+    )
+}
+
+fn valid_goal_metric(metric_type: &str) -> bool {
+    matches!(
+        metric_type,
+        "exercise_max_weight"
+            | "exercise_e1rm"
+            | "exercise_1rm"
+            | "exercise_nrm"
+            | "exercise_volume"
+            | "exercise_reps"
+            | "body_weight"
+            | "body_fat"
+            | "custom"
+    )
+}
+
+fn compute_goal_current_value(
+    conn: &rusqlite::Connection,
+    goal: &GoalRow,
+) -> Result<Option<f64>, StatusCode> {
+    let unit = goal.unit.as_deref().unwrap_or("lb");
+    match goal.metric_type.as_str() {
+        "exercise_max_weight"
+        | "exercise_e1rm"
+        | "exercise_1rm"
+        | "exercise_nrm"
+        | "exercise_volume"
+        | "exercise_reps" => {
+            let ex_name = goal.exercise_name.clone().unwrap_or_default();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT st.weight, st.reps, b.weight_unit, s.id FROM sets st
+                     JOIN blocks b ON b.id = st.block_id
+                     JOIN sessions s ON s.id = b.session_id
+                     WHERE s.user_id = ?1 AND s.archived_at IS NULL AND b.archived_at IS NULL
+                       AND st.completed = 1 AND COALESCE(st.set_type, 'working') != 'warmup'
+                       AND st.weight IS NOT NULL
+                       AND ((?2 IS NOT NULL AND b.exercise_id = ?2)
+                            OR (?2 IS NULL AND lower(b.exercise_name) = lower(?3)))",
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let rows = stmt
+                .query_map((goal.client_id, goal.exercise_id, &ex_name), |r| {
+                    Ok((
+                        r.get::<_, f64>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let mut best: Option<f64> = None;
+            let mut per_session: std::collections::HashMap<i64, f64> = std::collections::HashMap::new();
+            for row in rows.flatten() {
+                let (raw_w, reps, row_unit, session_id) = row;
+                let w = convert_weight(raw_w, &row_unit, unit);
+                let reps_n = reps.unwrap_or(0).max(0) as f64;
+                match goal.metric_type.as_str() {
+                    "exercise_max_weight" => {
+                        best = Some(best.map_or(w, |b| b.max(w)));
+                    }
+                    "exercise_1rm" => {
+                        if reps == Some(1) {
+                            best = Some(best.map_or(w, |b| b.max(w)));
+                        }
+                    }
+                    "exercise_nrm" => {
+                        let target_reps = goal.rep_target.unwrap_or(0);
+                        if target_reps > 0 && (reps.unwrap_or(0) as i64) >= target_reps {
+                            best = Some(best.map_or(w, |b| b.max(w)));
+                        }
+                    }
+                    "exercise_e1rm" => {
+                        if reps_n > 0.0 {
+                            let e1rm = round_1(w * (1.0 + reps_n / 30.0));
+                            best = Some(best.map_or(e1rm, |b| b.max(e1rm)));
+                        }
+                    }
+                    "exercise_reps" => {
+                        best = Some(best.map_or(reps_n, |b| b.max(reps_n)));
+                    }
+                    "exercise_volume" => {
+                        if reps_n > 0.0 {
+                            *per_session.entry(session_id).or_insert(0.0) += w * reps_n;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if goal.metric_type == "exercise_volume" {
+                best = per_session.values().cloned().reduce(f64::max);
+                best = best.map(round_1);
+            }
+            Ok(best.map(round_1))
+        }
+        "body_weight" | "body_fat" => {
+            let value: Option<f64> = conn
+                .query_row(
+                    "SELECT CASE WHEN ?2 = 'body_fat' THEN body_fat ELSE weight END
+                     FROM body_metrics WHERE user_id = ?1 ORDER BY recorded_on DESC, id DESC LIMIT 1",
+                    (goal.client_id, &goal.metric_type),
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .flatten();
+            if goal.metric_type == "body_weight" {
+                if let Some(w) = value {
+                    let row_unit: Option<String> = conn
+                        .query_row(
+                            "SELECT weight_unit FROM body_metrics WHERE user_id = ?1 ORDER BY recorded_on DESC, id DESC LIMIT 1",
+                            [goal.client_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    let from = row_unit.as_deref().unwrap_or("lb");
+                    return Ok(Some(round_1(convert_weight(w, from, unit))));
+                }
+            }
+            Ok(value.map(round_1))
+        }
+        _ => Ok(goal.achieved_value),
+    }
+}
+
+fn goal_to_response(
+    conn: &rusqlite::Connection,
+    row: GoalRow,
+) -> Result<ClientGoalResponse, StatusCode> {
+    let current_value = compute_goal_current_value(conn, &row)?;
+    let mut progress_percent = None;
+    let mut remaining = None;
+    let mut milestones_reached = Vec::new();
+    if let (Some(current), Some(target)) = (current_value, row.target_value) {
+        remaining = Some(round_1(target - current));
+        let start = row.start_value.unwrap_or(0.0);
+        let span = target - start;
+        let pct = if span.abs() < 0.0001 {
+            if (current - target).abs() < 0.0001 || row.status == "completed" {
+                100.0
+            } else {
+                0.0
+            }
+        } else {
+            (((current - start) / span) * 100.0).clamp(0.0, 100.0)
+        };
+        let pct = round_1(pct);
+        progress_percent = Some(pct);
+        for threshold in [50, 75, 90, 100] {
+            if pct >= threshold as f64 {
+                milestones_reached.push(threshold);
+            }
+        }
+    }
+    let days_left: Option<i64> = match row.target_date.as_deref() {
+        Some(date) => conn
+            .query_row(
+                "SELECT CAST(julianday(?1) - julianday(date('now')) AS INTEGER)",
+                [date],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        None => None,
+    };
+    let overdue = row.status == "active" && days_left.is_some_and(|d| d < 0);
+    let at_risk = row.status == "active"
+        && !overdue
+        && days_left.is_some_and(|d| d <= 7)
+        && progress_percent.unwrap_or(0.0) < 75.0;
+    Ok(ClientGoalResponse {
+        id: row.id,
+        workspace_id: row.workspace_id,
+        client_id: row.client_id,
+        created_by: row.created_by,
+        title: row.title,
+        category: row.category,
+        metric_type: row.metric_type,
+        exercise_id: row.exercise_id,
+        exercise_name: row.exercise_name,
+        rep_target: row.rep_target,
+        start_value: row.start_value,
+        target_value: row.target_value,
+        unit: row.unit,
+        start_date: row.start_date,
+        target_date: row.target_date,
+        status: row.status,
+        completed_at: row.completed_at,
+        achieved_value: row.achieved_value,
+        notes: row.notes,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        current_value,
+        progress_percent,
+        remaining,
+        milestones_reached,
+        days_left,
+        overdue,
+        at_risk,
+    })
+}
+
+fn load_goal(
+    conn: &rusqlite::Connection,
+    workspace_id: Option<i64>,
+    client_id: i64,
+    goal_id: i64,
+) -> Result<Option<GoalRow>, StatusCode> {
+    let sql = if workspace_id.is_some() {
+        format!("SELECT {GOAL_COLUMNS} FROM client_goals WHERE id = ?1 AND workspace_id = ?2 AND client_id = ?3")
+    } else {
+        format!("SELECT {GOAL_COLUMNS} FROM client_goals WHERE id = ?1 AND client_id = ?2")
+    };
+    let row = if let Some(ws) = workspace_id {
+        conn.query_row(&sql, (goal_id, ws, client_id), goal_row_from_row)
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    } else {
+        conn.query_row(&sql, (goal_id, client_id), goal_row_from_row)
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    };
+    Ok(row)
+}
+
+fn goal_recipients(goal: &GoalRow) -> Vec<i64> {
+    let mut out = vec![goal.client_id];
+    if let Some(creator) = goal.created_by {
+        if creator != goal.client_id {
+            out.push(creator);
+        }
+    }
+    out
+}
+
+/// Recompute active client goals affected by a set/body-metric change; record
+/// newly reached milestones (50/75/90/100), auto-complete at 100%, and notify.
+fn check_goal_events(
+    state: &AppState,
+    conn: &rusqlite::Connection,
+    client_id: i64,
+    _actor_id: Option<i64>,
+    exercise_id: Option<i64>,
+    exercise_name: Option<&str>,
+    body_only: bool,
+) -> Result<(), StatusCode> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {GOAL_COLUMNS} FROM client_goals WHERE client_id = ?1 AND status = 'active'"
+        ))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let goals = stmt
+        .query_map([client_id], goal_row_from_row)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    drop(stmt);
+    for goal in goals {
+        let metric_type = goal.metric_type.clone();
+        if body_only {
+            if !matches!(metric_type.as_str(), "body_weight" | "body_fat") {
+                continue;
+            }
+        } else if is_exercise_metric(&metric_type) {
+            let matches_id = goal.exercise_id.is_some() && goal.exercise_id == exercise_id;
+            let matches_name = match (goal.exercise_name.as_deref(), exercise_name) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            };
+            if !matches_id && !matches_name {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        let Some(current) = compute_goal_current_value(conn, &goal)? else {
+            continue;
+        };
+        let Some(target) = goal.target_value else {
+            continue;
+        };
+        let start = goal.start_value.unwrap_or(0.0);
+        let span = target - start;
+        let pct = if span.abs() < 0.0001 {
+            if (current - target).abs() < 0.0001 { 100.0 } else { 0.0 }
+        } else {
+            (((current - start) / span) * 100.0).clamp(0.0, 100.0)
+        };
+        let pct = round_1(pct);
+        let mut reached: Vec<i64> = Vec::new();
+        {
+            let mut mstmt = conn
+                .prepare("SELECT milestone FROM goal_milestones WHERE goal_id = ?1")
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let existing = mstmt
+                .query_map([goal.id], |r| r.get::<_, i64>(0))
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            for threshold in [50_i64, 75, 90, 100] {
+                if pct >= threshold as f64 && !existing.contains(&threshold) {
+                    reached.push(threshold);
+                }
+            }
+        }
+        if reached.is_empty() {
+            continue;
+        }
+        let unit = goal.unit.as_deref().unwrap_or("");
+        let mut completed_now = false;
+        if pct >= 100.0 {
+            completed_now = true;
+            conn.execute(
+                "UPDATE client_goals SET status = 'completed', completed_at = datetime('now'), achieved_value = ?1, updated_at = datetime('now') WHERE id = ?2",
+                (current, goal.id),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+        for threshold in reached {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO goal_milestones (goal_id, milestone) VALUES (?1, ?2)",
+                (goal.id, threshold),
+            );
+            if completed_now && threshold == 100 {
+                continue;
+            }
+            let client_name = user_name(conn, goal.client_id);
+            for recipient in goal_recipients(&goal) {
+                let (title, body) = if recipient == goal.client_id {
+                    (
+                        format!("You reached {}% on \"{}\"", threshold, goal.title),
+                        format!("Current {} {unit} / target {} {unit}", current, target),
+                    )
+                } else {
+                    (
+                        format!("{} reached {}% on \"{}\"", client_name, threshold, goal.title),
+                        format!("{}: current {} {unit} / target {} {unit}", client_name, current, target),
+                    )
+                };
+                notify_user(
+                    state,
+                    conn,
+                    recipient,
+                    None,
+                    Some(goal.workspace_id),
+                    None,
+                    "goal_milestone",
+                    &title,
+                    &body,
+                );
+            }
+        }
+        if completed_now {
+            let client_name = user_name(conn, goal.client_id);
+            for recipient in goal_recipients(&goal) {
+                let (title, body) = if recipient == goal.client_id {
+                    (
+                        format!("You achieved your goal: \"{}\"", goal.title),
+                        format!("Reached {} {unit} / target {} {unit}", current, target),
+                    )
+                } else {
+                    (
+                        format!("{} achieved goal: \"{}\"", client_name, goal.title),
+                        format!("{} reached {} {unit} / target {} {unit}", client_name, current, target),
+                    )
+                };
+                notify_user(
+                    state,
+                    conn,
+                    recipient,
+                    None,
+                    Some(goal.workspace_id),
+                    None,
+                    "goal_completed",
+                    &title,
+                    &body,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn list_client_goals(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+) -> Result<Json<Vec<ClientGoalResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {GOAL_COLUMNS} FROM client_goals
+             WHERE workspace_id = ?1 AND client_id = ?2
+             ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END, id DESC"
+        ))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map((workspace_id, client_id), goal_row_from_row)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(goal_to_response(&conn, row)?);
+    }
+    Ok(Json(out))
+}
+
+#[derive(Serialize)]
+struct WorkspaceGoalResponse {
+    client_id: i64,
+    client_name: String,
+    client_email: String,
+    goal: ClientGoalResponse,
+}
+
+async fn workspace_goals(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(workspace_id): Path<i64>,
+) -> Result<Json<Vec<WorkspaceGoalResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if !can_manage_workspace(&conn, workspace_id, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT g.id, g.workspace_id, g.client_id, g.created_by, g.title, g.category, g.metric_type,
+                    g.exercise_id, g.exercise_name, g.rep_target, g.start_value, g.target_value, g.unit, g.start_date,
+                    g.target_date, g.status, g.completed_at, g.achieved_value, g.notes, g.created_at,
+                    g.updated_at, u.name, u.email
+             FROM client_goals g
+             JOIN users u ON u.id = g.client_id
+             JOIN workspace_members m ON m.workspace_id = g.workspace_id AND m.user_id = g.client_id
+                  AND m.role = 'client' AND m.status = 'active'
+             WHERE g.workspace_id = ?1 AND g.status = 'active'
+             ORDER BY g.client_id, g.id DESC",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows: Vec<(GoalRow, String, String)> = stmt
+        .query_map([workspace_id], |row| {
+            Ok((
+                GoalRow {
+                    id: row.get(0)?,
+                    workspace_id: row.get(1)?,
+                    client_id: row.get(2)?,
+                    created_by: row.get(3)?,
+                    title: row.get(4)?,
+                    category: row.get(5)?,
+                    metric_type: row.get(6)?,
+                    exercise_id: row.get(7)?,
+                    exercise_name: row.get(8)?,
+                    rep_target: row.get(9)?,
+                    start_value: row.get(10)?,
+                    target_value: row.get(11)?,
+                    unit: row.get(12)?,
+                    start_date: row.get(13)?,
+                    target_date: row.get(14)?,
+                    status: row.get(15)?,
+                    completed_at: row.get(16)?,
+                    achieved_value: row.get(17)?,
+                    notes: row.get(18)?,
+                    created_at: row.get(19)?,
+                    updated_at: row.get(20)?,
+                },
+                row.get::<_, String>(21)?,
+                row.get::<_, String>(22)?,
+            ))
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (goal_row, client_name, client_email) in rows {
+        let goal = goal_to_response(&conn, goal_row)?;
+        out.push(WorkspaceGoalResponse {
+            client_id: goal.client_id,
+            client_name,
+            client_email,
+            goal,
+        });
+    }
+    Ok(Json(out))
+}
+
+async fn list_my_goals(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ClientGoalResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {GOAL_COLUMNS} FROM client_goals
+             WHERE client_id = ?1 AND status != 'archived'
+             ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END, id DESC"
+        ))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([authed.id], goal_row_from_row)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(goal_to_response(&conn, row)?);
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct GoalCurrentQuery {
+    metric_type: String,
+    exercise_id: Option<i64>,
+    exercise_name: Option<String>,
+    unit: Option<String>,
+    rep_target: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct GoalCurrentResponse {
+    current_value: Option<f64>,
+}
+
+async fn client_goal_current(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+    Query(query): Query<GoalCurrentQuery>,
+) -> Result<Json<GoalCurrentResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let metric_type = query.metric_type.trim();
+    if !valid_goal_metric(metric_type) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let unit = query.unit.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("lb");
+    let probe = GoalRow {
+        id: 0,
+        workspace_id,
+        client_id,
+        created_by: Some(authed.id),
+        title: String::new(),
+        category: "custom".to_string(),
+        metric_type: metric_type.to_string(),
+        exercise_id: query.exercise_id,
+        exercise_name: clean_opt(query.exercise_name.clone()),
+        rep_target: query.rep_target,
+        start_value: None,
+        target_value: None,
+        unit: Some(unit.to_string()),
+        start_date: None,
+        target_date: None,
+        status: "active".to_string(),
+        completed_at: None,
+        achieved_value: None,
+        notes: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let current_value = compute_goal_current_value(&conn, &probe)?;
+    Ok(Json(GoalCurrentResponse { current_value }))
+}
+
+#[derive(Deserialize)]
+struct CreateClientGoalRequest {
+    title: String,
+    category: Option<String>,
+    metric_type: String,
+    exercise_id: Option<i64>,
+    exercise_name: Option<String>,
+    rep_target: Option<i64>,
+    start_value: Option<f64>,
+    target_value: Option<f64>,
+    unit: Option<String>,
+    start_date: Option<String>,
+    target_date: Option<String>,
+    notes: Option<String>,
+}
+
+async fn create_client_goal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+    Json(payload): Json<CreateClientGoalRequest>,
+) -> Result<(StatusCode, Json<ClientGoalResponse>), StatusCode> {
+    let title = payload.title.trim();
+    if title.is_empty() || title.len() > 200 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let category = payload.category.as_deref().unwrap_or("custom");
+    if !matches!(category, "strength" | "body" | "habit" | "custom") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let metric_type = payload.metric_type.trim();
+    if !valid_goal_metric(metric_type) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut exercise_name = clean_opt(payload.exercise_name.clone());
+    if is_exercise_metric(metric_type) {
+        if let Some(ex_id) = payload.exercise_id {
+            let name: Option<String> = conn_exercise_name(&state, ex_id).await;
+            if name.is_none() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            if exercise_name.is_none() {
+                exercise_name = name;
+            }
+        } else if exercise_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let start_date = payload.start_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let target_date = payload.target_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(d) = start_date {
+        if !is_valid_date(d) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let Some(d) = target_date {
+        if !is_valid_date(d) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let (Some(s), Some(t)) = (start_date, target_date) {
+        if s > t {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let Some(v) = payload.start_value {
+        if !v.is_finite() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let Some(v) = payload.target_value {
+        if !v.is_finite() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if payload.target_value.is_none() && metric_type != "custom" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if metric_type == "exercise_nrm" {
+        let rt = payload.rep_target.unwrap_or(0);
+        if !(1..=20).contains(&rt) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let unit = clean_opt(payload.unit.clone());
+    let notes = clean_opt(payload.notes.clone());
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let exercise_id = if payload.exercise_id.is_some() {
+        payload.exercise_id
+    } else if is_exercise_metric(metric_type) {
+        exercise_name.as_deref().and_then(|name| {
+            conn.query_row(
+                "SELECT id FROM exercises WHERE lower(name) = lower(?1) LIMIT 1",
+                [name],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+    } else {
+        None
+    };
+    let mut start_value = payload.start_value;
+    if start_value.is_none() && metric_type != "custom" {
+        let probe = GoalRow {
+            id: 0,
+            workspace_id,
+            client_id,
+            created_by: Some(authed.id),
+            title: title.to_string(),
+            category: category.to_string(),
+            metric_type: metric_type.to_string(),
+            exercise_id,
+            exercise_name: exercise_name.clone(),
+            rep_target: payload.rep_target,
+            start_value: None,
+            target_value: payload.target_value,
+            unit: unit.clone(),
+            start_date: start_date.map(str::to_string),
+            target_date: target_date.map(str::to_string),
+            status: "active".to_string(),
+            completed_at: None,
+            achieved_value: None,
+            notes: notes.clone(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let current = compute_goal_current_value(&conn, &probe)?;
+        match current {
+            Some(v) => start_value = Some(v),
+            None => return Err(StatusCode::BAD_REQUEST),
+        }
+    }
+    conn.execute(
+        "INSERT INTO client_goals (workspace_id, client_id, created_by, title, category, metric_type, exercise_id, exercise_name, rep_target, start_value, target_value, unit, start_date, target_date, notes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        (
+            workspace_id,
+            client_id,
+            authed.id,
+            title,
+            category,
+            metric_type,
+            exercise_id,
+            &exercise_name,
+            payload.rep_target,
+            start_value,
+            payload.target_value,
+            &unit,
+            start_date,
+            target_date,
+            &notes,
+        ),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let id = conn.last_insert_rowid();
+    let row = load_goal(&conn, Some(workspace_id), client_id, id)?
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::CREATED, Json(goal_to_response(&conn, row)?)))
+}
+
+async fn conn_exercise_name(state: &AppState, exercise_id: i64) -> Option<String> {
+    let conn = state.db.lock().await;
+    conn.query_row("SELECT name FROM exercises WHERE id = ?1", [exercise_id], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+}
+
+#[derive(Deserialize)]
+struct UpdateClientGoalRequest {
+    title: Option<String>,
+    start_value: Option<f64>,
+    target_value: Option<f64>,
+    unit: Option<String>,
+    target_date: Option<String>,
+    status: Option<String>,
+    notes: Option<String>,
+}
+
+async fn update_client_goal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id, goal_id)): Path<(i64, i64, i64)>,
+    Json(payload): Json<UpdateClientGoalRequest>,
+) -> Result<Json<ClientGoalResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let Some(mut row) = load_goal(&conn, Some(workspace_id), client_id, goal_id)? else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if let Some(title) = payload.title.as_deref() {
+        let title = title.trim();
+        if title.is_empty() || title.len() > 200 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.title = title.to_string();
+    }
+    if let Some(v) = payload.start_value {
+        if !v.is_finite() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.start_value = Some(v);
+    }
+    if let Some(v) = payload.target_value {
+        if !v.is_finite() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.target_value = Some(v);
+    }
+    if let Some(unit) = payload.unit {
+        row.unit = clean_opt(Some(unit));
+    }
+    if let Some(date) = payload.target_date {
+        let trimmed = date.trim();
+        if !trimmed.is_empty() && !is_valid_date(trimmed) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.target_date = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+    }
+    if let Some(notes) = payload.notes {
+        row.notes = clean_opt(Some(notes));
+    }
+    if let Some(status) = payload.status.as_deref() {
+        if !matches!(status, "active" | "completed" | "abandoned" | "archived") {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.status = status.to_string();
+        if status == "completed" {
+            let current = compute_goal_current_value(&conn, &row)?;
+            row.achieved_value = current;
+            row.completed_at = Some(
+                conn.query_row("SELECT datetime('now')", [], |r| r.get::<_, String>(0))
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            );
+        } else if status == "active" {
+            row.completed_at = None;
+            row.achieved_value = None;
+        }
+    }
+    conn.execute(
+        "UPDATE client_goals SET title=?1, start_value=?2, target_value=?3, unit=?4, target_date=?5, status=?6, completed_at=?7, achieved_value=?8, notes=?9, updated_at=datetime('now') WHERE id=?10",
+        (
+            &row.title,
+            row.start_value,
+            row.target_value,
+            &row.unit,
+            &row.target_date,
+            &row.status,
+            &row.completed_at,
+            row.achieved_value,
+            &row.notes,
+            row.id,
+        ),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let updated = load_goal(&conn, Some(workspace_id), client_id, goal_id)?
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(goal_to_response(&conn, updated)?))
+}
+
+async fn delete_client_goal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id, goal_id)): Path<(i64, i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    let changed = conn
+        .execute(
+            "DELETE FROM client_goals WHERE id = ?1 AND workspace_id = ?2 AND client_id = ?3",
+            (goal_id, workspace_id, client_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if changed == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------
@@ -2508,6 +8362,9 @@ struct TrainerPlanResponse {
     billing_interval: String,
     active: bool,
     created_at: String,
+    session_type: String,
+    group_size: i64,
+    currency: String,
 }
 
 #[derive(Deserialize)]
@@ -2516,6 +8373,19 @@ struct CreateTrainerPlanRequest {
     sessions_per_week: i64,
     price_cents: i64,
     billing_interval: Option<String>,
+    session_type: Option<String>,
+    group_size: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct UpdateTrainerPlanRequest {
+    name: Option<String>,
+    sessions_per_week: Option<i64>,
+    price_cents: Option<i64>,
+    billing_interval: Option<String>,
+    session_type: Option<String>,
+    group_size: Option<i64>,
+    active: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -2535,6 +8405,16 @@ struct SubscriptionResponse {
     ends_at: Option<String>,
     sessions_used_this_week: i64,
     sessions_remaining_this_week: i64,
+    stripe_customer_id: Option<String>,
+    stripe_subscription_id: Option<String>,
+    stripe_checkout_session_id: Option<String>,
+    cancel_at_period_end: bool,
+    current_period_end: Option<String>,
+    billing_method: String,
+    currency: String,
+    billing_period_start: Option<String>,
+    billing_period_end: Option<String>,
+    next_invoice_date: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2544,6 +8424,7 @@ struct CreateSubscriptionRequest {
     discount_percent: Option<f64>,
     discount_cents: Option<i64>,
     ends_at: Option<String>,
+    billing_method: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2578,6 +8459,525 @@ fn compute_final_price_cents(
     Ok((after_pct - discount_cents).max(0))
 }
 
+fn add_billing_period(date: NaiveDate, interval: &str) -> NaiveDate {
+    if interval == "weekly" {
+        date + chrono::Duration::days(7)
+    } else {
+        date.checked_add_months(chrono::Months::new(1))
+            .unwrap_or_else(|| date + chrono::Duration::days(30))
+    }
+}
+
+#[derive(Serialize, Clone)]
+struct TaxSettingsResponse {
+    tax_label: String,
+    tax_rate_percent: f64,
+    tax_inclusive: bool,
+    tax_number: String,
+    business_name: String,
+    business_email: String,
+    business_phone: String,
+    business_address: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateTaxSettingsRequest {
+    tax_label: Option<String>,
+    tax_rate_percent: Option<f64>,
+    tax_inclusive: Option<bool>,
+    tax_number: Option<String>,
+    business_name: Option<String>,
+    business_email: Option<String>,
+    business_phone: Option<String>,
+    business_address: Option<String>,
+}
+
+fn load_tax_settings(conn: &rusqlite::Connection, trainer_id: i64) -> TaxSettingsResponse {
+    conn.query_row(
+        "SELECT COALESCE(ts.tax_label, ''), COALESCE(ts.tax_rate_percent, 0),
+                COALESCE(ts.tax_inclusive, 0), COALESCE(ts.tax_number, ''),
+                COALESCE(NULLIF(ts.business_name, ''), u.name, ''),
+                COALESCE(NULLIF(ts.business_email, ''), u.email, ''),
+                COALESCE(NULLIF(ts.business_phone, ''), COALESCE(u.phone, ''), ''),
+                COALESCE(ts.business_address, '')
+         FROM users u LEFT JOIN trainer_tax_settings ts ON ts.trainer_id = u.id
+         WHERE u.id = ?1",
+        [trainer_id],
+        |r| {
+            Ok(TaxSettingsResponse {
+                tax_label: r.get(0)?,
+                tax_rate_percent: r.get(1)?,
+                tax_inclusive: r.get::<_, i64>(2)? != 0,
+                tax_number: r.get(3)?,
+                business_name: r.get(4)?,
+                business_email: r.get(5)?,
+                business_phone: r.get(6)?,
+                business_address: r.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or(TaxSettingsResponse {
+        tax_label: String::new(),
+        tax_rate_percent: 0.0,
+        tax_inclusive: false,
+        tax_number: String::new(),
+        business_name: String::new(),
+        business_email: String::new(),
+        business_phone: String::new(),
+        business_address: String::new(),
+    })
+}
+
+async fn get_tax_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<TaxSettingsResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if !user_is_coach(&conn, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(Json(load_tax_settings(&conn, authed.id)))
+}
+
+async fn update_tax_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpdateTaxSettingsRequest>,
+) -> Result<Json<TaxSettingsResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if !user_is_coach(&conn, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut current = load_tax_settings(&conn, authed.id);
+    if let Some(v) = payload.tax_label {
+        current.tax_label = v.trim().to_string();
+    }
+    if let Some(v) = payload.tax_rate_percent {
+        if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        current.tax_rate_percent = v;
+    }
+    if let Some(v) = payload.tax_inclusive {
+        current.tax_inclusive = v;
+    }
+    if let Some(v) = payload.tax_number {
+        current.tax_number = v.trim().to_string();
+    }
+    if let Some(v) = payload.business_name {
+        current.business_name = v.trim().to_string();
+    }
+    if let Some(v) = payload.business_email {
+        current.business_email = v.trim().to_string();
+    }
+    if let Some(v) = payload.business_phone {
+        current.business_phone = v.trim().to_string();
+    }
+    if let Some(v) = payload.business_address {
+        current.business_address = v.trim().to_string();
+    }
+    conn.execute(
+        "INSERT INTO trainer_tax_settings
+            (trainer_id, tax_label, tax_rate_percent, tax_inclusive, tax_number,
+             business_name, business_email, business_phone, business_address, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))
+         ON CONFLICT(trainer_id) DO UPDATE SET
+            tax_label = excluded.tax_label,
+            tax_rate_percent = excluded.tax_rate_percent,
+            tax_inclusive = excluded.tax_inclusive,
+            tax_number = excluded.tax_number,
+            business_name = excluded.business_name,
+            business_email = excluded.business_email,
+            business_phone = excluded.business_phone,
+            business_address = excluded.business_address,
+            updated_at = datetime('now')",
+        rusqlite::params![
+            authed.id,
+            &current.tax_label,
+            current.tax_rate_percent,
+            if current.tax_inclusive { 1 } else { 0 },
+            &current.tax_number,
+            &current.business_name,
+            &current.business_email,
+            &current.business_phone,
+            &current.business_address,
+        ],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(load_tax_settings(&conn, authed.id)))
+}
+
+#[derive(Serialize)]
+struct ApplyTaxResponse {
+    updated: i64,
+    tax_cents_added: i64,
+}
+
+async fn apply_tax_to_open_invoices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ApplyTaxResponse>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    if !user_is_coach(&conn, authed.id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+    {
+        return Err(api_error(StatusCode::FORBIDDEN, "Only trainers can update invoices"));
+    }
+    let tax = load_tax_settings(&conn, authed.id);
+    if !tax.tax_rate_percent.is_finite() || !(0.0..=100.0).contains(&tax.tax_rate_percent) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Tax rate must be 0-100%"));
+    }
+    let rows: Vec<(i64, i64, i64, i64, Option<String>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, subtotal_cents, discount_cents, amount_paid_cents, due_date
+                 FROM billing_invoices
+                 WHERE trainer_id = ?1 AND status IN ('unpaid', 'partial', 'overdue', 'open')
+                 ORDER BY id",
+            )
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        let rows = stmt
+            .query_map([authed.id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        rows
+    };
+    let mut updated = 0i64;
+    let mut tax_cents_added = 0i64;
+    for (id, subtotal, discount, paid, due_date) in rows {
+        let taxable = (subtotal - discount).max(0);
+        if taxable <= 0 {
+            continue;
+        }
+        let (tax_cents, total) =
+            compute_tax_cents(taxable, tax.tax_rate_percent, tax.tax_inclusive);
+        let status = manual_invoice_status(total, paid, due_date.as_deref());
+        conn.execute(
+            "UPDATE billing_invoices
+             SET amount_cents = ?1, tax_rate_percent = ?2, tax_label = ?3, tax_number = ?4,
+                 tax_inclusive = ?5, tax_cents = ?6, status = ?7,
+                 seller_name = ?8, seller_email = ?9, seller_phone = ?10, seller_address = ?11
+             WHERE id = ?12",
+            rusqlite::params![
+                total,
+                tax.tax_rate_percent,
+                if tax.tax_label.is_empty() { None } else { Some(tax.tax_label.as_str()) },
+                if tax.tax_number.is_empty() { None } else { Some(tax.tax_number.as_str()) },
+                if tax.tax_inclusive { 1 } else { 0 },
+                tax_cents,
+                status,
+                if tax.business_name.is_empty() { None } else { Some(tax.business_name.as_str()) },
+                if tax.business_email.is_empty() { None } else { Some(tax.business_email.as_str()) },
+                if tax.business_phone.is_empty() { None } else { Some(tax.business_phone.as_str()) },
+                if tax.business_address.is_empty() { None } else { Some(tax.business_address.as_str()) },
+                id,
+            ],
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        updated += 1;
+        tax_cents_added += tax_cents;
+    }
+    Ok(Json(ApplyTaxResponse {
+        updated,
+        tax_cents_added,
+    }))
+}
+
+fn compute_tax_cents(taxable_cents: i64, rate_percent: f64, inclusive: bool) -> (i64, i64) {
+    if rate_percent <= 0.0 {
+        return (0, taxable_cents);
+    }
+    if inclusive {
+        let tax = ((taxable_cents as f64) * rate_percent / (100.0 + rate_percent)).round() as i64;
+        (tax, taxable_cents)
+    } else {
+        let tax = ((taxable_cents as f64) * rate_percent / 100.0).round() as i64;
+        (tax, taxable_cents + tax)
+    }
+}
+
+fn insert_invoice_line_item(
+    conn: &rusqlite::Connection,
+    invoice_id: i64,
+    description: &str,
+    quantity: f64,
+    unit_amount_cents: i64,
+    amount_cents: i64,
+    kind: &str,
+) -> Result<(), StatusCode> {
+    conn.execute(
+        "INSERT INTO invoice_line_items
+            (invoice_id, description, quantity, unit_amount_cents, amount_cents, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        (
+            invoice_id,
+            description,
+            quantity,
+            unit_amount_cents,
+            amount_cents,
+            kind,
+        ),
+    )
+    .map(|_| ())
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn create_cycle_invoice(
+    conn: &rusqlite::Connection,
+    subscription_id: i64,
+    plan_name: &str,
+    period_start: &str,
+    period_end: &str,
+    currency: &str,
+    due_date: &str,
+) -> Result<Option<i64>, StatusCode> {
+    let reference = format!("sub-{subscription_id}-{period_start}");
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM billing_invoices WHERE stripe_invoice_id = ?1",
+            [&reference],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if existing.is_some() {
+        return Ok(None);
+    }
+    let sub_row: Option<(i64, i64, i64, i64, f64)> = conn
+        .query_row(
+            "SELECT trainer_id, client_id, base_price_cents, final_price_cents, discount_percent
+             FROM subscriptions WHERE id = ?1",
+            [subscription_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some((trainer_id, client_id, base_price_cents, final_price_cents, discount_percent)) = sub_row
+    else {
+        return Ok(None);
+    };
+    let subtotal_cents = base_price_cents.max(final_price_cents);
+    let discount_cents = (subtotal_cents - final_price_cents).max(0);
+    let taxable_cents = final_price_cents;
+    let tax = load_tax_settings(conn, trainer_id);
+    let (tax_cents, total_cents) =
+        compute_tax_cents(taxable_cents, tax.tax_rate_percent, tax.tax_inclusive);
+    let description = format!("{plan_name} ({period_start} to {period_end})");
+    conn.execute(
+        "INSERT INTO billing_invoices
+            (trainer_id, client_id, subscription_id, stripe_invoice_id, amount_cents, currency,
+             status, due_date, description, kind, period_start, period_end, amount_paid_cents,
+             subtotal_cents, discount_cents, tax_rate_percent, tax_label, tax_number, tax_inclusive, tax_cents,
+             seller_name, seller_email, seller_phone, seller_address)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'unpaid', ?7, ?8, 'subscription', ?9, ?10, 0,
+                 ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        rusqlite::params![
+            trainer_id,
+            client_id,
+            subscription_id,
+            &reference,
+            total_cents,
+            currency,
+            due_date,
+            &description,
+            period_start,
+            period_end,
+            subtotal_cents,
+            discount_cents,
+            tax.tax_rate_percent,
+            if tax.tax_label.is_empty() { None } else { Some(tax.tax_label.as_str()) },
+            if tax.tax_number.is_empty() { None } else { Some(tax.tax_number.as_str()) },
+            if tax.tax_inclusive { 1 } else { 0 },
+            tax_cents,
+            if tax.business_name.is_empty() { None } else { Some(tax.business_name.as_str()) },
+            if tax.business_email.is_empty() { None } else { Some(tax.business_email.as_str()) },
+            if tax.business_phone.is_empty() { None } else { Some(tax.business_phone.as_str()) },
+            if tax.business_address.is_empty() { None } else { Some(tax.business_address.as_str()) },
+        ],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let invoice_id = conn.last_insert_rowid();
+    let number = format!("INV-{invoice_id:04}");
+    conn.execute(
+        "UPDATE billing_invoices SET invoice_number = ?1 WHERE id = ?2",
+        (&number, invoice_id),
+    )
+    .ok();
+    insert_invoice_line_item(
+        conn,
+        invoice_id,
+        &description,
+        1.0,
+        subtotal_cents,
+        subtotal_cents,
+        "plan",
+    )?;
+    if discount_cents > 0 {
+        let label = if discount_percent > 0.0 {
+            format!("Discount ({}%)", discount_percent)
+        } else {
+            "Discount".to_string()
+        };
+        insert_invoice_line_item(
+            conn,
+            invoice_id,
+            &label,
+            1.0,
+            -discount_cents,
+            -discount_cents,
+            "discount",
+        )?;
+    }
+    let _ = apply_client_credit(conn, trainer_id, client_id);
+    Ok(Some(invoice_id))
+}
+
+fn roll_due_subscription_invoices(conn: &rusqlite::Connection) -> Result<(), StatusCode> {
+    let rows: Vec<(
+        i64,
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+        String,
+        String,
+        Option<String>,
+    )> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, s.trainer_id, s.billing_interval, s.started_at,
+                        s.billing_period_start, s.billing_period_end, s.next_invoice_date,
+                        s.final_price_cents, s.currency, p.name, s.ends_at
+                 FROM subscriptions s JOIN trainer_plans p ON p.id = s.plan_id
+                 WHERE s.status IN ('active', 'paused') ORDER BY s.id",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    for (
+        sub_id,
+        trainer_id,
+        interval,
+        started_at,
+        cur_start,
+        cur_end,
+        next_invoice,
+        amount,
+        currency,
+        plan_name,
+        ends_at,
+    ) in rows
+    {
+        let tz = user_timezone(conn, trainer_id);
+        let today = local_today_for_tz(tz);
+        let parse_opt_date = |value: Option<String>| {
+            value.and_then(|s| {
+                let slice = s.get(..10).unwrap_or(s.as_str());
+                NaiveDate::parse_from_str(slice, "%Y-%m-%d").ok()
+            })
+        };
+        let _ = &started_at;
+        let mut period_start = parse_opt_date(cur_start).unwrap_or(today);
+        let mut period_end = parse_opt_date(cur_end)
+            .unwrap_or_else(|| add_billing_period(period_start, &interval));
+        let mut next_date = next_invoice
+            .unwrap_or_else(|| period_end.format("%Y-%m-%d").to_string());
+        let _ = conn.execute(
+            "UPDATE subscriptions SET billing_period_start = ?1, billing_period_end = ?2,
+                    next_invoice_date = ?3
+             WHERE id = ?4 AND (billing_period_start IS NULL OR billing_period_end IS NULL OR next_invoice_date IS NULL)",
+            (
+                period_start.format("%Y-%m-%d").to_string(),
+                period_end.format("%Y-%m-%d").to_string(),
+                &next_date,
+                sub_id,
+            ),
+        );
+        let active: String = conn
+            .query_row("SELECT status FROM subscriptions WHERE id = ?1", [sub_id], |r| r.get(0))
+            .unwrap_or_else(|_| "active".to_string());
+        if active != "active" {
+            continue;
+        }
+        let _ = create_cycle_invoice(
+            conn,
+            sub_id,
+            &plan_name,
+            &period_start.format("%Y-%m-%d").to_string(),
+            &period_end.format("%Y-%m-%d").to_string(),
+            &currency,
+            &period_start.format("%Y-%m-%d").to_string(),
+        );
+        let end_limit = ends_at
+            .as_deref()
+            .and_then(|d| NaiveDate::parse_from_str(d.get(..10).unwrap_or(d), "%Y-%m-%d").ok());
+        let mut guard = 0;
+        while next_date.as_str() <= today.format("%Y-%m-%d").to_string().as_str() && guard < 24 {
+            guard += 1;
+            if let Some(limit) = end_limit {
+                if next_date.as_str() > limit.format("%Y-%m-%d").to_string().as_str() {
+                    break;
+                }
+            }
+            period_start = add_billing_period(period_start, &interval);
+            period_end = add_billing_period(period_end, &interval);
+            next_date = period_end.format("%Y-%m-%d").to_string();
+            let _ = conn.execute(
+                "UPDATE subscriptions SET billing_period_start = ?1, billing_period_end = ?2,
+                        next_invoice_date = ?3 WHERE id = ?4",
+                (
+                    period_start.format("%Y-%m-%d").to_string(),
+                    period_end.format("%Y-%m-%d").to_string(),
+                    &next_date,
+                    sub_id,
+                ),
+            );
+            let _ = create_cycle_invoice(
+                conn,
+                sub_id,
+                &plan_name,
+                &period_start.format("%Y-%m-%d").to_string(),
+                &period_end.format("%Y-%m-%d").to_string(),
+                &currency,
+                &period_start.format("%Y-%m-%d").to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn trainer_plan_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrainerPlanResponse> {
     Ok(TrainerPlanResponse {
         id: row.get(0)?,
@@ -2588,11 +8988,14 @@ fn trainer_plan_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrainerPla
         billing_interval: row.get(5)?,
         active: row.get::<_, i64>(6)? != 0,
         created_at: row.get(7)?,
+        session_type: row.get(8)?,
+        group_size: row.get(9)?,
+        currency: row.get(10)?,
     })
 }
 
 const TRAINER_PLAN_COLUMNS: &str =
-    "id, trainer_id, name, sessions_per_week, price_cents, billing_interval, active, created_at";
+    "id, trainer_id, name, sessions_per_week, price_cents, billing_interval, active, created_at, session_type, group_size, currency";
 
 async fn create_trainer_plan(
     State(state): State<AppState>,
@@ -2601,11 +9004,15 @@ async fn create_trainer_plan(
 ) -> Result<(StatusCode, Json<TrainerPlanResponse>), StatusCode> {
     let name = payload.name.trim();
     let billing_interval = payload.billing_interval.as_deref().unwrap_or("monthly");
+    let session_type = payload.session_type.as_deref().unwrap_or("one_on_one");
+    let group_size = payload.group_size.unwrap_or(1);
 
     if name.is_empty()
         || payload.sessions_per_week <= 0
         || payload.price_cents < 0
         || (billing_interval != "weekly" && billing_interval != "monthly")
+        || (session_type != "one_on_one" && session_type != "group")
+        || !(1..=50).contains(&group_size)
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -2613,9 +9020,10 @@ async fn create_trainer_plan(
     let conn = state.db.lock().await;
     require_role(&conn, trainer_id, "trainer")?;
 
+    let currency = user_currency(&conn, trainer_id).to_lowercase();
     conn.execute(
-        "INSERT INTO trainer_plans (trainer_id, name, sessions_per_week, price_cents, billing_interval) VALUES (?1, ?2, ?3, ?4, ?5)",
-        (trainer_id, name, payload.sessions_per_week, payload.price_cents, billing_interval),
+        "INSERT INTO trainer_plans (trainer_id, name, sessions_per_week, price_cents, billing_interval, session_type, group_size, currency) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        (trainer_id, name, payload.sessions_per_week, payload.price_cents, billing_interval, session_type, group_size, &currency),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -2652,6 +9060,63 @@ async fn list_trainer_plans(
     Ok(Json(plans))
 }
 
+async fn update_trainer_plan(
+    State(state): State<AppState>,
+    Path(plan_id): Path<i64>,
+    Json(payload): Json<UpdateTrainerPlanRequest>,
+) -> Result<Json<TrainerPlanResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let existing = conn
+        .query_row(
+            &format!("SELECT {TRAINER_PLAN_COLUMNS} FROM trainer_plans WHERE id = ?1"),
+            [plan_id],
+            trainer_plan_from_row,
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let name = payload.name.unwrap_or(existing.name);
+    let sessions_per_week = payload.sessions_per_week.unwrap_or(existing.sessions_per_week);
+    let price_cents = payload.price_cents.unwrap_or(existing.price_cents);
+    let billing_interval = payload.billing_interval.unwrap_or(existing.billing_interval);
+    let session_type = payload.session_type.unwrap_or(existing.session_type);
+    let group_size = payload.group_size.unwrap_or(existing.group_size);
+    let active = payload.active.unwrap_or(existing.active);
+    if name.trim().is_empty()
+        || sessions_per_week <= 0
+        || price_cents < 0
+        || (billing_interval != "weekly" && billing_interval != "monthly")
+        || (session_type != "one_on_one" && session_type != "group")
+        || !(1..=50).contains(&group_size)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    conn.execute(
+        "UPDATE trainer_plans SET name = ?1, sessions_per_week = ?2, price_cents = ?3,
+                billing_interval = ?4, session_type = ?5, group_size = ?6, active = ?7
+         WHERE id = ?8",
+        (
+            name.trim(),
+            sessions_per_week,
+            price_cents,
+            &billing_interval,
+            &session_type,
+            group_size,
+            if active { 1 } else { 0 },
+            plan_id,
+        ),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let updated = conn
+        .query_row(
+            &format!("SELECT {TRAINER_PLAN_COLUMNS} FROM trainer_plans WHERE id = ?1"),
+            [plan_id],
+            trainer_plan_from_row,
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(updated))
+}
+
 /// Subscription columns plus live usage for the current Monday-based calendar
 /// week (UTC): sessions logged against this subscription whose created_at falls
 /// in the same strftime('%Y-%W') week as now.
@@ -2662,7 +9127,10 @@ const SUBSCRIPTION_SELECT: &str = "
            (SELECT COUNT(*) FROM sessions w
              WHERE w.subscription_id = s.id
                AND w.archived_at IS NULL
-               AND strftime('%Y-%W', w.created_at) = strftime('%Y-%W', 'now')) AS used_this_week
+               AND strftime('%Y-%W', w.created_at) = strftime('%Y-%W', 'now')) AS used_this_week,
+           s.stripe_customer_id, s.stripe_subscription_id, s.stripe_checkout_session_id,
+           s.cancel_at_period_end, s.current_period_end, s.billing_method, s.currency,
+           s.billing_period_start, s.billing_period_end, s.next_invoice_date
     FROM subscriptions s";
 
 fn subscription_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubscriptionResponse> {
@@ -2684,6 +9152,16 @@ fn subscription_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Subscripti
         ends_at: row.get(12)?,
         sessions_used_this_week: used,
         sessions_remaining_this_week: (sessions_per_week - used).max(0),
+        stripe_customer_id: row.get(14)?,
+        stripe_subscription_id: row.get(15)?,
+        stripe_checkout_session_id: row.get(16)?,
+        cancel_at_period_end: row.get::<_, i64>(17)? != 0,
+        current_period_end: row.get(18)?,
+        billing_method: row.get(19)?,
+        currency: row.get(20)?,
+        billing_period_start: row.get(21)?,
+        billing_period_end: row.get(22)?,
+        next_invoice_date: row.get(23)?,
     })
 }
 
@@ -2710,15 +9188,15 @@ async fn create_subscription(
     let conn = state.db.lock().await;
 
     // Plan must exist and be active.
-    let plan: Option<(i64, i64, i64, String, i64)> = conn
+    let plan: Option<(i64, i64, i64, String, i64, String)> = conn
         .query_row(
-            "SELECT trainer_id, sessions_per_week, price_cents, billing_interval, active FROM trainer_plans WHERE id = ?1",
+            "SELECT trainer_id, sessions_per_week, price_cents, billing_interval, active, currency FROM trainer_plans WHERE id = ?1",
             [payload.plan_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         )
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let Some((trainer_id, sessions_per_week, base_price_cents, billing_interval, active)) = plan
+    let Some((trainer_id, sessions_per_week, base_price_cents, billing_interval, active, plan_currency)) = plan
     else {
         return Err(StatusCode::NOT_FOUND);
     };
@@ -2726,23 +9204,26 @@ async fn create_subscription(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    // Client must exist and be a client.
-    match user_role(&conn, payload.client_id)? {
-        None => return Err(StatusCode::NOT_FOUND),
-        Some(role) if role != "client" => return Err(StatusCode::BAD_REQUEST),
-        Some(_) => {}
+    // Client must exist and be actively coached by the plan's trainer.
+    if !user_exists(&conn, payload.client_id)? {
+        return Err(StatusCode::NOT_FOUND);
     }
-
-    // Client must be actively linked to the plan's trainer.
-    let active_link: Option<()> = conn
-        .query_row(
-            "SELECT 1 FROM trainer_clients WHERE trainer_id = ?1 AND client_id = ?2 AND status = 'active'",
-            (trainer_id, payload.client_id),
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if active_link.is_none() {
+    let can_assign = can_coach_user(&conn, trainer_id, payload.client_id)?
+        || conn
+            .query_row(
+                "SELECT 1 FROM workspace_members c
+                 JOIN workspace_members t ON t.workspace_id = c.workspace_id
+                 JOIN workspaces w ON w.id = c.workspace_id
+                 WHERE c.user_id = ?2 AND c.role = 'client' AND c.status IN ('pending', 'active')
+                   AND t.user_id = ?1 AND t.role IN ('owner', 'coach') AND t.status = 'active'
+                   AND w.kind IN ('coaching', 'gym') LIMIT 1",
+                (trainer_id, payload.client_id),
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .is_some();
+    if !can_assign {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -2754,10 +9235,14 @@ async fn create_subscription(
         .as_deref()
         .map(str::trim)
         .filter(|e| !e.is_empty());
+    let billing_method = payload.billing_method.as_deref().unwrap_or("cash");
+    if !matches!(billing_method, "stripe" | "cash" | "etransfer" | "other") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
     conn.execute(
-        "INSERT INTO subscriptions (plan_id, trainer_id, client_id, sessions_per_week, base_price_cents, discount_percent, discount_cents, final_price_cents, billing_interval, status, ends_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', ?10)",
+        "INSERT INTO subscriptions (plan_id, trainer_id, client_id, sessions_per_week, base_price_cents, discount_percent, discount_cents, final_price_cents, billing_interval, status, ends_at, billing_method, currency)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', ?10, ?11, ?12)",
         (
             payload.plan_id,
             trainer_id,
@@ -2769,11 +9254,40 @@ async fn create_subscription(
             final_price_cents,
             &billing_interval,
             ends_at,
+            billing_method,
+            &plan_currency,
         ),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let subscription_id = conn.last_insert_rowid();
+    let trainer_tz = user_timezone(&conn, trainer_id);
+    let cycle_start = local_today_for_tz(trainer_tz);
+    let cycle_end = add_billing_period(cycle_start, &billing_interval);
+    let cycle_start_str = cycle_start.format("%Y-%m-%d").to_string();
+    let cycle_end_str = cycle_end.format("%Y-%m-%d").to_string();
+    conn.execute(
+        "UPDATE subscriptions SET billing_period_start = ?1, billing_period_end = ?2,
+                next_invoice_date = ?3 WHERE id = ?4",
+        (&cycle_start_str, &cycle_end_str, &cycle_end_str, subscription_id),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let plan_name: String = conn
+        .query_row(
+            "SELECT name FROM trainer_plans WHERE id = ?1",
+            [payload.plan_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = create_cycle_invoice(
+        &conn,
+        subscription_id,
+        &plan_name,
+        &cycle_start_str,
+        &cycle_end_str,
+        &plan_currency,
+        &cycle_start_str,
+    )?;
     let created = load_subscription(&conn, subscription_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok((StatusCode::CREATED, Json(created)))
@@ -2784,6 +9298,7 @@ async fn list_subscriptions(
     Query(query): Query<ListSubscriptionsQuery>,
 ) -> Result<Json<Vec<SubscriptionResponse>>, StatusCode> {
     let conn = state.db.lock().await;
+    let _ = roll_due_subscription_invoices(&conn);
 
     let mut stmt = conn
         .prepare(&format!(
@@ -2858,6 +9373,1305 @@ async fn update_subscription(
     Ok(Json(updated))
 }
 
+// --- Trainer-connected Stripe billing (Trainerize-style) --------------------
+
+#[derive(Serialize)]
+struct PaymentSettingsResponse {
+    configured: bool,
+    publishable_key: String,
+    secret_key_last4: String,
+    webhook_configured: bool,
+}
+
+#[derive(Deserialize)]
+struct UpdatePaymentSettingsRequest {
+    stripe_secret_key: Option<String>,
+    stripe_publishable_key: Option<String>,
+    stripe_webhook_secret: Option<String>,
+}
+
+fn load_payment_settings(
+    conn: &rusqlite::Connection,
+    trainer_id: i64,
+) -> (String, String, String) {
+    conn.query_row(
+        "SELECT stripe_secret_key, stripe_publishable_key, stripe_webhook_secret
+         FROM trainer_payment_settings WHERE trainer_id = ?1",
+        [trainer_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+fn payment_settings_response(secret: &str, publishable: &str, webhook: &str) -> PaymentSettingsResponse {
+    let last4 = if secret.len() > 4 {
+        secret[secret.len() - 4..].to_string()
+    } else if secret.is_empty() {
+        String::new()
+    } else {
+        secret.to_string()
+    };
+    PaymentSettingsResponse {
+        configured: !secret.trim().is_empty(),
+        publishable_key: publishable.to_string(),
+        secret_key_last4: last4,
+        webhook_configured: !webhook.trim().is_empty(),
+    }
+}
+
+async fn get_payment_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<PaymentSettingsResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if !user_is_coach(&conn, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let (secret, publishable, webhook) = load_payment_settings(&conn, authed.id);
+    Ok(Json(payment_settings_response(&secret, &publishable, &webhook)))
+}
+
+async fn update_payment_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpdatePaymentSettingsRequest>,
+) -> Result<Json<PaymentSettingsResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if !user_is_coach(&conn, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let (mut secret, mut publishable, mut webhook) = load_payment_settings(&conn, authed.id);
+    if let Some(v) = payload.stripe_secret_key {
+        secret = v.trim().to_string();
+    }
+    if let Some(v) = payload.stripe_publishable_key {
+        publishable = v.trim().to_string();
+    }
+    if let Some(v) = payload.stripe_webhook_secret {
+        webhook = v.trim().to_string();
+    }
+    conn.execute(
+        "INSERT INTO trainer_payment_settings
+            (trainer_id, stripe_secret_key, stripe_publishable_key, stripe_webhook_secret, updated_at)
+         VALUES (?1, ?2, ?3, ?4, datetime('now'))
+         ON CONFLICT(trainer_id) DO UPDATE SET
+            stripe_secret_key = excluded.stripe_secret_key,
+            stripe_publishable_key = excluded.stripe_publishable_key,
+            stripe_webhook_secret = excluded.stripe_webhook_secret,
+            updated_at = datetime('now')",
+        (authed.id, &secret, &publishable, &webhook),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(payment_settings_response(&secret, &publishable, &webhook)))
+}
+
+fn stripe_encode(params: &[(&str, String)]) -> String {
+    let mut serializer = form_urlencoded::Serializer::new(String::new());
+    for (key, value) in params {
+        serializer.append_pair(key, value);
+    }
+    serializer.finish()
+}
+
+async fn stripe_request(
+    method: reqwest::Method,
+    secret_key: &str,
+    path: &str,
+    params: Option<&[(&str, String)]>,
+) -> Result<serde_json::Value, String> {
+    let client = reqwest::Client::new();
+    let url = format!("https://api.stripe.com/v1{path}");
+    let mut req = client.request(method, url).basic_auth(secret_key, Some(""));
+    if let Some(params) = params {
+        let body = stripe_encode(params);
+        req = req
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let json: serde_json::Value =
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    if !status.is_success() {
+        let msg = json
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(&text)
+            .to_string();
+        return Err(msg);
+    }
+    Ok(json)
+}
+
+fn unix_to_stored_datetime(value: i64) -> Option<String> {
+    Utc.timestamp_opt(value, 0)
+        .single()
+        .map(|dt| dt.naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string())
+}
+
+#[derive(Deserialize)]
+struct BillingRedirectRequest {
+    success_url: Option<String>,
+    cancel_url: Option<String>,
+    return_url: Option<String>,
+    session_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CheckoutSessionResponse {
+    url: String,
+    session_id: String,
+}
+
+async fn create_subscription_checkout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(subscription_id): Path<i64>,
+    Json(payload): Json<BillingRedirectRequest>,
+) -> Result<Json<CheckoutSessionResponse>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn).map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let sub: Option<(i64, i64, i64, i64, String, String)> = conn
+        .query_row(
+            "SELECT s.trainer_id, s.client_id, s.final_price_cents, s.id, s.billing_interval, p.name
+             FROM subscriptions s JOIN trainer_plans p ON p.id = s.plan_id WHERE s.id = ?1",
+            [subscription_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let Some((trainer_id, client_id, final_price_cents, _, billing_interval, plan_name)) = sub else {
+        return Err(api_error(StatusCode::NOT_FOUND, "Subscription not found"));
+    };
+    if authed.id != trainer_id && authed.id != client_id {
+        return Err(api_error(StatusCode::FORBIDDEN, "Not allowed"));
+    }
+    let (secret, _, _) = load_payment_settings(&conn, trainer_id);
+    if secret.trim().is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Trainer has not connected Stripe yet (Settings → Payments).",
+        ));
+    }
+    let client_email: String = conn
+        .query_row("SELECT email FROM users WHERE id = ?1", [client_id], |r| r.get(0))
+        .unwrap_or_default();
+    let base = std::env::var("GYM_NOTE_PUBLIC_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
+    let success_url = payload.success_url.unwrap_or_else(|| base.clone());
+    let cancel_url = payload.cancel_url.unwrap_or_else(|| base.clone());
+    let plan_name_for_stripe = plan_name.clone();
+    let base_url = "";
+    let _ = base_url;
+    let params = vec![
+        ("mode", "subscription".to_string()),
+        ("success_url", success_url),
+        ("cancel_url", cancel_url),
+        ("client_reference_id", subscription_id.to_string()),
+        ("customer_email", client_email),
+        ("metadata[subscription_id]", subscription_id.to_string()),
+        ("subscription_data[metadata][subscription_id]", subscription_id.to_string()),
+        ("line_items[0][quantity]", "1".to_string()),
+        ("line_items[0][price_data][currency]", user_currency(&conn, trainer_id).to_lowercase()),
+        ("line_items[0][price_data][unit_amount]", final_price_cents.to_string()),
+        ("line_items[0][price_data][product_data][name]", plan_name_for_stripe),
+        (
+            "line_items[0][price_data][recurring][interval]",
+            if billing_interval == "weekly" { "week".to_string() } else { "month".to_string() },
+        ),
+    ];
+    let created = stripe_request(reqwest::Method::POST, &secret, "/checkout/sessions", Some(&params))
+        .await
+        .map_err(|msg| api_error(StatusCode::BAD_REQUEST, &format!("Stripe error: {msg}")))?;
+    let session_id = created
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let url = created
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if url.is_empty() || session_id.is_empty() {
+        return Err(api_error(StatusCode::BAD_GATEWAY, "Stripe did not return a checkout URL"));
+    }
+    conn.execute(
+        "UPDATE subscriptions SET stripe_checkout_session_id = ?1 WHERE id = ?2",
+        (&session_id, subscription_id),
+    )
+    .ok();
+    Ok(Json(CheckoutSessionResponse { url, session_id }))
+}
+
+async fn create_subscription_portal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(subscription_id): Path<i64>,
+    Json(payload): Json<BillingRedirectRequest>,
+) -> Result<Json<CheckoutSessionResponse>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn).map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let sub: Option<(i64, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT trainer_id, client_id, stripe_customer_id FROM subscriptions WHERE id = ?1",
+            [subscription_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let Some((trainer_id, client_id, customer_id)) = sub else {
+        return Err(api_error(StatusCode::NOT_FOUND, "Subscription not found"));
+    };
+    if authed.id != trainer_id && authed.id != client_id {
+        return Err(api_error(StatusCode::FORBIDDEN, "Not allowed"));
+    }
+    let Some(customer_id) = customer_id.filter(|c| !c.is_empty()) else {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Client has not completed Stripe checkout yet."));
+    };
+    let (secret, _, _) = load_payment_settings(&conn, trainer_id);
+    if secret.trim().is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Trainer has not connected Stripe yet."));
+    }
+    let base = std::env::var("GYM_NOTE_PUBLIC_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
+    let return_url = payload.return_url.unwrap_or(base);
+    let params = vec![("customer", customer_id), ("return_url", return_url)];
+    let created = stripe_request(reqwest::Method::POST, &secret, "/billing_portal/sessions", Some(&params))
+        .await
+        .map_err(|msg| api_error(StatusCode::BAD_REQUEST, &format!("Stripe error: {msg}")))?;
+    let url = created.get("url").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    Ok(Json(CheckoutSessionResponse { url, session_id: String::new() }))
+}
+
+fn apply_stripe_subscription_object(
+    conn: &rusqlite::Connection,
+    subscription_id: i64,
+    object: &serde_json::Value,
+) {
+    let stripe_status = object.get("status").and_then(|v| v.as_str()).unwrap_or("active");
+    let mapped = match stripe_status {
+        "active" | "trialing" => "active",
+        "canceled" | "incomplete_expired" => "canceled",
+        _ => "paused",
+    };
+    let cancel_at_period_end = object
+        .get("cancel_at_period_end")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let period_end = object
+        .get("current_period_end")
+        .and_then(|v| v.as_i64())
+        .and_then(unix_to_stored_datetime);
+    let customer = object.get("customer").and_then(|v| v.as_str()).map(str::to_string);
+    let stripe_sub = object.get("id").and_then(|v| v.as_str()).map(str::to_string);
+    let _ = conn.execute(
+        "UPDATE subscriptions SET status = ?1, cancel_at_period_end = ?2,
+                current_period_end = COALESCE(?3, current_period_end),
+                stripe_customer_id = COALESCE(?4, stripe_customer_id),
+                stripe_subscription_id = COALESCE(?5, stripe_subscription_id)
+         WHERE id = ?6",
+        (
+            mapped,
+            if cancel_at_period_end { 1 } else { 0 },
+            period_end,
+            customer,
+            stripe_sub,
+            subscription_id,
+        ),
+    );
+}
+
+fn manual_invoice_status(amount: i64, paid: i64, due_date: Option<&str>) -> &'static str {
+    if paid >= amount {
+        "paid"
+    } else {
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let overdue = due_date.is_some_and(|d| !d.is_empty() && d < today.as_str());
+        if overdue {
+            "overdue"
+        } else if paid > 0 {
+            "partial"
+        } else {
+            "unpaid"
+        }
+    }
+}
+
+fn load_billing_invoice_row(
+    conn: &rusqlite::Connection,
+    invoice_id: i64,
+) -> Result<Option<BillingInvoiceRow>, StatusCode> {
+    conn.query_row(
+        "SELECT id, subscription_id, stripe_invoice_id, amount_cents, currency, status,
+                hosted_invoice_url, pdf_url, period_start, period_end, paid_at, created_at,
+                kind, invoice_number, due_date, description, notes, amount_paid_cents,
+                subtotal_cents, discount_cents, tax_rate_percent, tax_label, tax_number,
+                tax_inclusive, tax_cents
+         FROM billing_invoices WHERE id = ?1",
+        [invoice_id],
+        |row| {
+            Ok(BillingInvoiceRow {
+                id: row.get(0)?,
+                subscription_id: row.get(1)?,
+                stripe_invoice_id: row.get(2)?,
+                amount_cents: row.get(3)?,
+                currency: row.get(4)?,
+                status: row.get(5)?,
+                hosted_invoice_url: row.get(6)?,
+                pdf_url: row.get(7)?,
+                period_start: row.get(8)?,
+                period_end: row.get(9)?,
+                paid_at: row.get(10)?,
+                created_at: row.get(11)?,
+                kind: row.get(12)?,
+                invoice_number: row.get(13)?,
+                due_date: row.get(14)?,
+                description: row.get(15)?,
+                notes: row.get(16)?,
+                amount_paid_cents: row.get(17)?,
+                subtotal_cents: row.get(18)?,
+                discount_cents: row.get(19)?,
+                tax_rate_percent: row.get(20)?,
+                tax_label: row.get(21)?,
+                tax_number: row.get(22)?,
+                tax_inclusive: row.get::<_, i64>(23)? != 0,
+                tax_cents: row.get(24)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn can_assign_plan_to_client(
+    conn: &rusqlite::Connection,
+    trainer_id: i64,
+    client_id: i64,
+) -> Result<bool, StatusCode> {
+    Ok(can_coach_user(conn, trainer_id, client_id)?
+        || conn
+            .query_row(
+                "SELECT 1 FROM workspace_members c
+                 JOIN workspace_members t ON t.workspace_id = c.workspace_id
+                 JOIN workspaces w ON w.id = c.workspace_id
+                 WHERE c.user_id = ?2 AND c.role = 'client' AND c.status IN ('pending', 'active')
+                   AND t.user_id = ?1 AND t.role IN ('owner', 'coach') AND t.status = 'active'
+                   AND w.kind IN ('coaching', 'gym') LIMIT 1",
+                (trainer_id, client_id),
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .is_some())
+}
+
+#[derive(Deserialize)]
+struct CreateInvoiceLineInput {
+    description: String,
+    quantity: Option<f64>,
+    unit_amount_cents: Option<i64>,
+    amount_cents: Option<i64>,
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateManualInvoiceRequest {
+    client_id: i64,
+    subscription_id: Option<i64>,
+    amount_cents: Option<i64>,
+    description: Option<String>,
+    notes: Option<String>,
+    due_date: Option<String>,
+    line_items: Option<Vec<CreateInvoiceLineInput>>,
+    tax_rate_percent: Option<f64>,
+    tax_label: Option<String>,
+    tax_inclusive: Option<bool>,
+}
+
+async fn create_manual_invoice(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateManualInvoiceRequest>,
+) -> Result<Json<BillingInvoiceRow>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    if !user_is_coach(&conn, authed.id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+    {
+        return Err(api_error(StatusCode::FORBIDDEN, "Only trainers can create invoices"));
+    }
+    if !user_exists(&conn, payload.client_id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+    {
+        return Err(api_error(StatusCode::NOT_FOUND, "Client not found"));
+    }
+    let assignable = can_assign_plan_to_client(&conn, authed.id, payload.client_id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    if !assignable {
+        return Err(api_error(StatusCode::FORBIDDEN, "Client is not connected to this trainer"));
+    }
+    if let Some(sub_id) = payload.subscription_id {
+        let ok: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM subscriptions WHERE id = ?1 AND trainer_id = ?2 AND client_id = ?3",
+                (sub_id, authed.id, payload.client_id),
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        if ok.is_none() {
+            return Err(api_error(StatusCode::BAD_REQUEST, "Subscription does not belong to this client/trainer"));
+        }
+    }
+    let due_date = payload
+        .due_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(d) = due_date.as_deref() {
+        if !is_valid_date(d) {
+            return Err(api_error(StatusCode::BAD_REQUEST, "due_date must be YYYY-MM-DD"));
+        }
+    }
+    let due_date = due_date.or_else(|| {
+        conn.query_row("SELECT date('now', '+7 days')", [], |r| r.get::<_, String>(0))
+            .ok()
+    });
+    let description = payload
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let notes = payload
+        .notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut lines: Vec<(String, f64, i64, i64, String)> = Vec::new();
+    if let Some(input_lines) = payload.line_items.as_ref().filter(|l| !l.is_empty()) {
+        for line in input_lines {
+            let desc = line.description.trim();
+            if desc.is_empty() {
+                return Err(api_error(StatusCode::BAD_REQUEST, "Line item description is required"));
+            }
+            let qty = line.quantity.unwrap_or(1.0);
+            if !qty.is_finite() || qty <= 0.0 {
+                return Err(api_error(StatusCode::BAD_REQUEST, "Line item quantity must be positive"));
+            }
+            let (unit, amount) = match (line.unit_amount_cents, line.amount_cents) {
+                (Some(unit), _) => (unit, (qty * unit as f64).round() as i64),
+                (None, Some(amount)) => ( ((amount as f64) / qty).round() as i64, amount),
+                (None, None) => {
+                    return Err(api_error(StatusCode::BAD_REQUEST, "Line item needs a unit price or amount"));
+                }
+            };
+            let kind = line
+                .kind
+                .as_deref()
+                .filter(|k| !k.trim().is_empty())
+                .unwrap_or(if amount < 0 { "discount" } else { "ad_hoc" })
+                .trim()
+                .to_string();
+            lines.push((desc.to_string(), qty, unit, amount, kind));
+        }
+    } else {
+        let Some(amount) = payload.amount_cents else {
+            return Err(api_error(StatusCode::BAD_REQUEST, "Amount or line items required"));
+        };
+        if amount <= 0 {
+            return Err(api_error(StatusCode::BAD_REQUEST, "Amount must be positive"));
+        }
+        lines.push((
+            description.clone().unwrap_or_else(|| "Coaching".to_string()),
+            1.0,
+            amount,
+            amount,
+            "ad_hoc".to_string(),
+        ));
+    }
+    let subtotal_cents: i64 = lines.iter().map(|l| l.3.max(0)).sum();
+    let discount_cents: i64 = lines.iter().map(|l| (-l.3).max(0)).sum();
+    let taxable_cents = subtotal_cents - discount_cents;
+    if taxable_cents <= 0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Invoice total must be positive"));
+    }
+    let mut tax = load_tax_settings(&conn, authed.id);
+    if let Some(v) = payload.tax_rate_percent {
+        if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+            return Err(api_error(StatusCode::BAD_REQUEST, "tax_rate_percent must be 0-100"));
+        }
+        tax.tax_rate_percent = v;
+    }
+    if let Some(v) = payload.tax_label {
+        tax.tax_label = v.trim().to_string();
+    }
+    if let Some(v) = payload.tax_inclusive {
+        tax.tax_inclusive = v;
+    }
+    let (tax_cents, total_cents) =
+        compute_tax_cents(taxable_cents, tax.tax_rate_percent, tax.tax_inclusive);
+    let manual_ref = format!("manual-{}", &generate_token()[..16]);
+    let currency = user_currency(&conn, authed.id).to_lowercase();
+    let invoice_description = description.or_else(|| Some(
+        lines
+            .iter()
+            .map(|l| l.0.clone())
+            .collect::<Vec<_>>()
+            .join(", "),
+    ));
+    conn.execute(
+        "INSERT INTO billing_invoices
+            (trainer_id, client_id, subscription_id, stripe_invoice_id, amount_cents, currency,
+             status, due_date, description, notes, kind, amount_paid_cents,
+             subtotal_cents, discount_cents, tax_rate_percent, tax_label, tax_number, tax_inclusive, tax_cents,
+             seller_name, seller_email, seller_phone, seller_address)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'unpaid', ?7, ?8, ?9, 'manual', 0,
+                 ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+        rusqlite::params![
+            authed.id,
+            payload.client_id,
+            payload.subscription_id,
+            &manual_ref,
+            total_cents,
+            &currency,
+            due_date.as_deref(),
+            invoice_description.as_deref(),
+            notes.as_deref(),
+            subtotal_cents,
+            discount_cents,
+            tax.tax_rate_percent,
+            if tax.tax_label.is_empty() { None } else { Some(tax.tax_label.as_str()) },
+            if tax.tax_number.is_empty() { None } else { Some(tax.tax_number.as_str()) },
+            if tax.tax_inclusive { 1 } else { 0 },
+            tax_cents,
+            if tax.business_name.is_empty() { None } else { Some(tax.business_name.as_str()) },
+            if tax.business_email.is_empty() { None } else { Some(tax.business_email.as_str()) },
+            if tax.business_phone.is_empty() { None } else { Some(tax.business_phone.as_str()) },
+            if tax.business_address.is_empty() { None } else { Some(tax.business_address.as_str()) },
+        ],
+    )
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let invoice_id = conn.last_insert_rowid();
+    let number = format!("INV-{invoice_id:04}");
+    conn.execute(
+        "UPDATE billing_invoices SET invoice_number = ?1 WHERE id = ?2",
+        (&number, invoice_id),
+    )
+    .ok();
+    for (desc, qty, unit, amount, kind) in lines {
+        insert_invoice_line_item(&conn, invoice_id, &desc, qty, unit, amount, &kind)
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    }
+    apply_client_credit(&conn, authed.id, payload.client_id)?;
+    let created = load_billing_invoice_row(&conn, invoice_id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    Ok(Json(created))
+}
+
+#[derive(Deserialize)]
+struct RecordManualPaymentRequest {
+    client_id: i64,
+    subscription_id: Option<i64>,
+    invoice_id: Option<i64>,
+    amount_cents: i64,
+    method: String,
+    note: Option<String>,
+    paid_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ManualPaymentResult {
+    allocated_cents: i64,
+    unallocated_cents: i64,
+}
+
+fn normalize_billing_datetime(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(dt) = parse_stored_datetime(trimmed) {
+        return Some(dt.format("%Y-%m-%d %H:%M:%S").to_string());
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return Some(format!("{} 12:00:00", date.format("%Y-%m-%d")));
+    }
+    None
+}
+
+fn apply_client_credit(
+    conn: &rusqlite::Connection,
+    trainer_id: i64,
+    client_id: i64,
+) -> Result<i64, ApiError> {
+    let mut total_allocated = 0i64;
+    loop {
+        let pay: Option<(i64, i64, Option<i64>, String, String, Option<String>, String)> = conn
+            .query_row(
+                "SELECT id, amount_cents, subscription_id, currency, method, note, paid_at
+                 FROM billing_payments
+                 WHERE trainer_id = ?1 AND client_id = ?2 AND invoice_id IS NULL AND amount_cents > 0
+                 ORDER BY id LIMIT 1",
+                (trainer_id, client_id),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        let Some((pay_id, pay_amount, pay_sub, currency, method, note, pay_paid_at)) = pay else {
+            break;
+        };
+        let inv: Option<(i64, i64, i64, Option<String>, Option<i64>)> = conn
+            .query_row(
+                "SELECT id, amount_cents, amount_paid_cents, due_date, subscription_id
+                 FROM billing_invoices
+                 WHERE trainer_id = ?1 AND client_id = ?2
+                   AND kind IN ('manual', 'subscription')
+                   AND amount_paid_cents < amount_cents AND status != 'void'
+                 ORDER BY COALESCE(due_date, '9999-12-31'), id LIMIT 1",
+                (trainer_id, client_id),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        let Some((inv_id, inv_amount, inv_paid, due_date, inv_sub)) = inv else {
+            break;
+        };
+        let due_remaining = (inv_amount - inv_paid).max(0);
+        if due_remaining == 0 {
+            break;
+        }
+        let alloc = pay_amount.min(due_remaining);
+        if pay_amount > alloc {
+            conn.execute(
+                "UPDATE billing_payments SET amount_cents = amount_cents - ?1 WHERE id = ?2",
+                (alloc, pay_id),
+            )
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+            conn.execute(
+                "INSERT INTO billing_payments
+                    (trainer_id, client_id, subscription_id, invoice_id, amount_cents, currency, method, note, paid_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                rusqlite::params![
+                    trainer_id,
+                    client_id,
+                    inv_sub.or(pay_sub),
+                    inv_id,
+                    alloc,
+                    &currency,
+                    &method,
+                    note.as_deref(),
+                    &pay_paid_at,
+                ],
+            )
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        } else {
+            conn.execute(
+                "UPDATE billing_payments
+                 SET invoice_id = ?1, subscription_id = COALESCE(?2, subscription_id)
+                 WHERE id = ?3",
+                (inv_id, inv_sub, pay_id),
+            )
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        }
+        let new_paid = inv_paid + alloc;
+        let status = manual_invoice_status(inv_amount, new_paid, due_date.as_deref());
+        let paid_at = if status == "paid" {
+            Some(pay_paid_at.clone())
+        } else {
+            None
+        };
+        conn.execute(
+            "UPDATE billing_invoices
+             SET amount_paid_cents = ?1, status = ?2, paid_at = COALESCE(?3, paid_at)
+             WHERE id = ?4",
+            (new_paid, status, paid_at, inv_id),
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        if let Some(sub_id) = inv_sub.or(pay_sub) {
+            conn.execute(
+                "UPDATE subscriptions SET status = 'active' WHERE id = ?1 AND trainer_id = ?2",
+                (sub_id, trainer_id),
+            )
+            .ok();
+        }
+        total_allocated += alloc;
+    }
+    Ok(total_allocated)
+}
+
+#[derive(Deserialize)]
+struct ApplyCreditRequest {
+    client_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct ApplyCreditResponse {
+    allocated_cents: i64,
+}
+
+async fn apply_credit_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<ApplyCreditRequest>,
+) -> Result<Json<ApplyCreditResponse>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    if !user_is_coach(&conn, authed.id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+    {
+        return Err(api_error(StatusCode::FORBIDDEN, "Only trainers can apply credit"));
+    }
+    if let Some(client_id) = payload.client_id {
+        let allowed = can_assign_plan_to_client(&conn, authed.id, client_id)
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        if !allowed {
+            return Err(api_error(StatusCode::FORBIDDEN, "Client is not connected to this trainer"));
+        }
+        let allocated_cents = apply_client_credit(&conn, authed.id, client_id)?;
+        return Ok(Json(ApplyCreditResponse { allocated_cents }));
+    }
+    let clients: Vec<i64> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT client_id FROM billing_payments
+                 WHERE trainer_id = ?1 AND invoice_id IS NULL AND amount_cents > 0
+                 ORDER BY client_id",
+            )
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        let rows = stmt
+            .query_map([authed.id], |r| r.get::<_, i64>(0))
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        rows
+    };
+    let mut allocated_cents = 0i64;
+    for client_id in clients {
+        allocated_cents += apply_client_credit(&conn, authed.id, client_id)?;
+    }
+    Ok(Json(ApplyCreditResponse { allocated_cents }))
+}
+
+fn allocate_manual_payment(
+    conn: &rusqlite::Connection,
+    trainer_id: i64,
+    client_id: i64,
+    subscription_id: Option<i64>,
+    invoice_id: Option<i64>,
+    amount_cents: i64,
+    method: &str,
+    note: Option<&str>,
+    paid_at: Option<&str>,
+) -> Result<(i64, i64), ApiError> {
+    let currency = user_currency(conn, trainer_id).to_lowercase();
+    let payment_time = paid_at
+        .filter(|s| !s.trim().is_empty())
+        .and_then(normalize_billing_datetime)
+        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d %H:%M:%S").to_string());
+    let mut remaining = amount_cents;
+    let mut allocated = 0i64;
+    let mut subscription_to_activate = subscription_id;
+    let mut targets: Vec<i64> = Vec::new();
+    if let Some(inv_id) = invoice_id {
+        let inv: Option<(i64, i64, Option<i64>, String)> = conn
+            .query_row(
+                "SELECT trainer_id, client_id, subscription_id, kind FROM billing_invoices WHERE id = ?1",
+                [inv_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        let Some((t_id, c_id, sub_id, kind)) = inv else {
+            return Err(api_error(StatusCode::NOT_FOUND, "Invoice not found"));
+        };
+        if t_id != trainer_id || c_id != client_id {
+            return Err(api_error(StatusCode::FORBIDDEN, "Invoice does not belong to this client"));
+        }
+        if kind != "manual" && kind != "subscription" {
+            return Err(api_error(StatusCode::BAD_REQUEST, "This invoice does not accept offline payments"));
+        }
+        if subscription_to_activate.is_none() {
+            subscription_to_activate = sub_id;
+        }
+        targets.push(inv_id);
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, subscription_id FROM billing_invoices
+                 WHERE trainer_id = ?1 AND client_id = ?2 AND kind IN ('manual', 'subscription')
+                   AND amount_paid_cents < amount_cents AND status != 'void'
+                 ORDER BY COALESCE(due_date, '9999-12-31'), id",
+            )
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        let rows = stmt
+            .query_map((trainer_id, client_id), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        for (inv_id, sub_id) in rows {
+            if subscription_to_activate.is_none() {
+                subscription_to_activate = sub_id;
+            }
+            targets.push(inv_id);
+        }
+    }
+    for inv_id in targets {
+        if remaining <= 0 {
+            break;
+        }
+        let (amount, paid, due): (i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT amount_cents, amount_paid_cents, due_date FROM billing_invoices WHERE id = ?1",
+                [inv_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Invoice not found"))?;
+        let due_remaining = (amount - paid).max(0);
+        if due_remaining == 0 {
+            continue;
+        }
+        let alloc = remaining.min(due_remaining);
+        conn.execute(
+            "INSERT INTO billing_payments
+                (trainer_id, client_id, subscription_id, invoice_id, amount_cents, currency, method, note, paid_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (
+                trainer_id,
+                client_id,
+                subscription_id,
+                inv_id,
+                alloc,
+                &currency,
+                method,
+                note,
+                &payment_time,
+            ),
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        let new_paid = paid + alloc;
+        let status = manual_invoice_status(amount, new_paid, due.as_deref());
+        let paid_at = if status == "paid" {
+            Some(payment_time.clone())
+        } else {
+            None
+        };
+        conn.execute(
+            "UPDATE billing_invoices SET amount_paid_cents = ?1, status = ?2,
+                    paid_at = COALESCE(?3, paid_at) WHERE id = ?4",
+            (new_paid, status, paid_at, inv_id),
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        remaining -= alloc;
+        allocated += alloc;
+    }
+    if remaining > 0 {
+        conn.execute(
+            "INSERT INTO billing_payments
+                (trainer_id, client_id, subscription_id, invoice_id, amount_cents, currency, method, note, paid_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
+            (
+                trainer_id,
+                client_id,
+                subscription_id,
+                remaining,
+                &currency,
+                method,
+                note,
+                &payment_time,
+            ),
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    }
+    if let Some(sub_id) = subscription_to_activate {
+        conn.execute(
+            "UPDATE subscriptions SET status = 'active' WHERE id = ?1 AND trainer_id = ?2",
+            (sub_id, trainer_id),
+        )
+        .ok();
+    }
+    let _ = apply_client_credit(conn, trainer_id, client_id);
+    Ok((allocated, remaining))
+}
+
+async fn record_tracked_manual_payment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<RecordManualPaymentRequest>,
+) -> Result<Json<ManualPaymentResult>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    if !user_is_coach(&conn, authed.id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+    {
+        return Err(api_error(StatusCode::FORBIDDEN, "Only trainers can record payments"));
+    }
+    let method = payload.method.trim().to_lowercase();
+    if !matches!(method.as_str(), "cash" | "etransfer" | "other") {
+        return Err(api_error(StatusCode::BAD_REQUEST, "method must be cash, etransfer, or other"));
+    }
+    if payload.amount_cents <= 0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Amount must be positive"));
+    }
+    if !user_exists(&conn, payload.client_id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+    {
+        return Err(api_error(StatusCode::NOT_FOUND, "Client not found"));
+    }
+    let assignable = can_assign_plan_to_client(&conn, authed.id, payload.client_id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    if !assignable {
+        return Err(api_error(StatusCode::FORBIDDEN, "Client is not connected to this trainer"));
+    }
+    let note = payload
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(paid_at) = payload.paid_at.as_deref() {
+        if !paid_at.trim().is_empty() && normalize_billing_datetime(paid_at).is_none() {
+            return Err(api_error(StatusCode::BAD_REQUEST, "paid_at must be a valid date/time"));
+        }
+    }
+    let (allocated, unallocated) = allocate_manual_payment(
+        &conn,
+        authed.id,
+        payload.client_id,
+        payload.subscription_id,
+        payload.invoice_id,
+        payload.amount_cents,
+        &method,
+        note,
+        payload.paid_at.as_deref(),
+    )?;
+    Ok(Json(ManualPaymentResult {
+        allocated_cents: allocated,
+        unallocated_cents: unallocated,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ManualPaymentRequest {
+    method: String,
+    amount_cents: Option<i64>,
+    note: Option<String>,
+    invoice_id: Option<i64>,
+    paid_at: Option<String>,
+}
+
+async fn record_manual_payment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(subscription_id): Path<i64>,
+    Json(payload): Json<ManualPaymentRequest>,
+) -> Result<Json<SubscriptionResponse>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let method = payload.method.trim().to_lowercase();
+    if !matches!(method.as_str(), "cash" | "etransfer" | "other") {
+        return Err(api_error(StatusCode::BAD_REQUEST, "method must be cash, etransfer, or other"));
+    }
+    let sub = load_subscription(&conn, subscription_id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Subscription not found"))?;
+    if authed.id != sub.trainer_id {
+        return Err(api_error(StatusCode::FORBIDDEN, "Only the trainer can record payments"));
+    }
+    let amount = payload.amount_cents.unwrap_or(sub.final_price_cents);
+    if amount < 0 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Amount must be non-negative"));
+    }
+    let note = payload
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    allocate_manual_payment(
+        &conn,
+        sub.trainer_id,
+        sub.client_id,
+        Some(subscription_id),
+        payload.invoice_id,
+        amount,
+        &method,
+        note.as_deref(),
+        payload.paid_at.as_deref(),
+    )?;
+    let updated = load_subscription(&conn, subscription_id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    Ok(Json(updated))
+}
+
+async fn confirm_subscription_checkout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(subscription_id): Path<i64>,
+    Json(payload): Json<BillingRedirectRequest>,
+) -> Result<Json<SubscriptionResponse>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn).map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let sub = load_subscription(&conn, subscription_id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Subscription not found"))?;
+    if authed.id != sub.trainer_id && authed.id != sub.client_id {
+        return Err(api_error(StatusCode::FORBIDDEN, "Not allowed"));
+    }
+    let (secret, _, _) = load_payment_settings(&conn, sub.trainer_id);
+    if secret.trim().is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Stripe not configured"));
+    }
+    let session_id = payload
+        .session_id
+        .or(sub.stripe_checkout_session_id.clone())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Missing checkout session id"))?;
+    let session = stripe_request(
+        reqwest::Method::GET,
+        &secret,
+        &format!("/checkout/sessions/{session_id}"),
+        None,
+    )
+    .await
+    .map_err(|msg| api_error(StatusCode::BAD_REQUEST, &format!("Stripe error: {msg}")))?;
+    let paid = session.get("payment_status").and_then(|v| v.as_str()) == Some("paid")
+        || session.get("status").and_then(|v| v.as_str()) == Some("complete");
+    if !paid {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Checkout is not completed yet"));
+    }
+    let customer = session.get("customer").and_then(|v| v.as_str()).map(str::to_string);
+    let stripe_sub_id = session.get("subscription").and_then(|v| v.as_str()).map(str::to_string);
+    conn.execute(
+        "UPDATE subscriptions SET status = 'active',
+                stripe_customer_id = COALESCE(?1, stripe_customer_id),
+                stripe_subscription_id = COALESCE(?2, stripe_subscription_id)
+         WHERE id = ?3",
+        (&customer, &stripe_sub_id, subscription_id),
+    )
+    .ok();
+    if let Some(stripe_sub_id) = stripe_sub_id {
+        if let Ok(obj) = stripe_request(
+            reqwest::Method::GET,
+            &secret,
+            &format!("/subscriptions/{stripe_sub_id}"),
+            None,
+        )
+        .await
+        {
+            apply_stripe_subscription_object(&conn, subscription_id, &obj);
+        }
+    }
+    let updated = load_subscription(&conn, subscription_id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    Ok(Json(updated))
+}
+
+async fn stripe_webhook(
+    State(state): State<AppState>,
+    Path(trainer_id): Path<i64>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let conn = state.db.lock().await;
+    let (secret_key, _, webhook_secret) = load_payment_settings(&conn, trainer_id);
+    if webhook_secret.trim().is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Webhook secret not configured"));
+    }
+    let sig_header = headers
+        .get("stripe-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let mut timestamp = "";
+    let mut signatures: Vec<String> = Vec::new();
+    for part in sig_header.split(',') {
+        if let Some(v) = part.strip_prefix("t=") {
+            timestamp = v;
+        } else if let Some(v) = part.strip_prefix("v1=") {
+            signatures.push(v.to_string());
+        }
+    }
+    if timestamp.is_empty() || signatures.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Missing Stripe signature"));
+    }
+    use hmac::{Hmac, Mac};
+    type HmacSha256 = Hmac<sha2::Sha256>;
+    let mut mac = HmacSha256::new_from_slice(webhook_secret.as_bytes())
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Invalid webhook secret"))?;
+    mac.update(timestamp.as_bytes());
+    mac.update(b".");
+    mac.update(&body);
+    let expected = hex::encode(mac.finalize().into_bytes());
+    if !signatures.iter().any(|s| s == &expected) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Invalid Stripe signature"));
+    }
+    let event: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid JSON"))?;
+    let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let object = event.get("data").and_then(|d| d.get("object")).unwrap_or(&event);
+    let metadata_sub_id = object
+        .get("metadata")
+        .and_then(|m| m.get("subscription_id"))
+        .and_then(|v| v.as_str())
+        .and_then(|v| v.parse::<i64>().ok());
+
+    match event_type {
+        "checkout.session.completed" => {
+            let sub_id = metadata_sub_id.or_else(|| {
+                object
+                    .get("client_reference_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| v.parse::<i64>().ok())
+            });
+            if let Some(sub_id) = sub_id {
+                let customer = object.get("customer").and_then(|v| v.as_str()).map(str::to_string);
+                let stripe_sub_id = object.get("subscription").and_then(|v| v.as_str()).map(str::to_string);
+                let _ = conn.execute(
+                    "UPDATE subscriptions SET status = 'active',
+                            stripe_customer_id = COALESCE(?1, stripe_customer_id),
+                            stripe_subscription_id = COALESCE(?2, stripe_subscription_id)
+                     WHERE id = ?3",
+                    (customer, &stripe_sub_id, sub_id),
+                );
+                if let (Some(stripe_sub_id), false) = (stripe_sub_id, secret_key.trim().is_empty()) {
+                    if let Ok(obj) = stripe_request(
+                        reqwest::Method::GET,
+                        &secret_key,
+                        &format!("/subscriptions/{stripe_sub_id}"),
+                        None,
+                    )
+                    .await
+                    {
+                        apply_stripe_subscription_object(&conn, sub_id, &obj);
+                    }
+                }
+            }
+        }
+        "customer.subscription.created" | "customer.subscription.updated" | "customer.subscription.deleted" => {
+            let stripe_sub_id = object.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let sub_id = metadata_sub_id.or_else(|| {
+                conn.query_row(
+                    "SELECT id FROM subscriptions WHERE stripe_subscription_id = ?1 LIMIT 1",
+                    [stripe_sub_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
+            if let Some(sub_id) = sub_id {
+                apply_stripe_subscription_object(&conn, sub_id, object);
+                if event_type == "customer.subscription.deleted" {
+                    let _ = conn.execute(
+                        "UPDATE subscriptions SET status = 'canceled' WHERE id = ?1",
+                        [sub_id],
+                    );
+                }
+            }
+        }
+        "invoice.paid" | "invoice.payment_failed" => {
+            let stripe_sub_id = object.get("subscription").and_then(|v| v.as_str()).map(str::to_string);
+            let sub_id = metadata_sub_id.or_else(|| {
+                stripe_sub_id.as_ref().and_then(|sid| {
+                    conn.query_row(
+                        "SELECT id FROM subscriptions WHERE stripe_subscription_id = ?1 LIMIT 1",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                })
+            });
+            let stripe_invoice_id = object.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(sub_id) = sub_id {
+                let sub: Option<(i64, i64, String)> = conn
+                    .query_row(
+                        "SELECT trainer_id, client_id, billing_interval FROM subscriptions WHERE id = ?1",
+                        [sub_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                if let Some((trainer_id, client_id, _)) = sub {
+                    let amount = object
+                        .get("amount_paid")
+                        .and_then(|v| v.as_i64())
+                        .or_else(|| object.get("amount_due").and_then(|v| v.as_i64()))
+                        .unwrap_or(0);
+                    let currency = object.get("currency").and_then(|v| v.as_str()).unwrap_or("usd");
+                    let status = if event_type == "invoice.paid" { "paid" } else { "failed" };
+                    let hosted_url = object.get("hosted_invoice_url").and_then(|v| v.as_str());
+                    let pdf_url = object.get("invoice_pdf").and_then(|v| v.as_str());
+                    let period_start = object.get("period_start").and_then(|v| v.as_i64()).and_then(unix_to_stored_datetime);
+                    let period_end = object.get("period_end").and_then(|v| v.as_i64()).and_then(unix_to_stored_datetime);
+                    let paid_at = if event_type == "invoice.paid" {
+                        object.get("status_transitions").and_then(|t| t.get("paid_at")).and_then(|v| v.as_i64()).and_then(unix_to_stored_datetime).or_else(|| Some(now_utc_naive_string()))
+                    } else { None };
+                    let _ = conn.execute(
+                        "INSERT INTO billing_invoices
+                            (trainer_id, client_id, subscription_id, stripe_invoice_id, amount_cents,
+                             currency, status, hosted_invoice_url, pdf_url, period_start, period_end, paid_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                         ON CONFLICT(stripe_invoice_id) DO UPDATE SET
+                            status = excluded.status, amount_cents = excluded.amount_cents,
+                            hosted_invoice_url = excluded.hosted_invoice_url,
+                            pdf_url = excluded.pdf_url, paid_at = excluded.paid_at",
+                        (
+                            trainer_id,
+                            client_id,
+                            sub_id,
+                            stripe_invoice_id,
+                            amount,
+                            currency,
+                            status,
+                            hosted_url,
+                            pdf_url,
+                            period_start,
+                            period_end,
+                            paid_at,
+                        ),
+                    );
+                    let new_status = if event_type == "invoice.paid" { "active" } else { "paused" };
+                    let _ = conn.execute(
+                        "UPDATE subscriptions SET status = ?1 WHERE id = ?2",
+                        (new_status, sub_id),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(Json(serde_json::json!({ "received": true })))
+}
+
 async fn update_session(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2920,7 +10734,7 @@ async fn update_session(
 
     let existing = conn
         .query_row(
-            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at FROM sessions WHERE id = ?1",
+            "SELECT id, user_id, created_by, subscription_id, title, notes, created_at, session_date, weight_unit, readiness_sleep, readiness_energy, readiness_stress, readiness_mood, goal, post_rpe, post_feeling, duration_seconds, finished_at, reviewed_at FROM sessions WHERE id = ?1",
             [session_id],
             session_summary_from_row,
         )
@@ -3029,13 +10843,62 @@ fn find_exercise_by_name(
     conn: &rusqlite::Connection,
     name: &str,
 ) -> Result<Option<(i64, String, String)>, StatusCode> {
-    conn.query_row(
-        "SELECT id, name, muscle_group FROM exercises WHERE name = ?1 COLLATE NOCASE",
-        [name],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )
-    .optional()
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    let exact = conn
+        .query_row(
+            "SELECT id, name, muscle_group FROM exercises WHERE name = ?1 COLLATE NOCASE",
+            [name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if exact.is_some() {
+        return Ok(exact);
+    }
+    let norm = db::normalize_exercise_key(name);
+    let alias = conn
+        .query_row(
+            "SELECT e.id, e.name, e.muscle_group
+             FROM exercise_aliases a JOIN exercises e ON e.id = a.exercise_id
+             WHERE a.alias = ?1 COLLATE NOCASE OR a.alias_norm = ?2
+             LIMIT 1",
+            (name, &norm),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if alias.is_some() {
+        return Ok(alias);
+    }
+    // Fallback: compare compact alphanumeric keys (handles "Kettle Bell Swing" vs
+    // "Kettlebell Swing" without applying name mappings).
+    let compact = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let qkey = compact(name);
+    if qkey.len() >= 4 {
+        let mut stmt = conn
+            .prepare("SELECT id, name, muscle_group FROM exercises")
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        for row in rows {
+            let (id, ex_name, mg) = row.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if compact(&ex_name) == qkey {
+                return Ok(Some((id, ex_name, mg)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 async fn create_block(
@@ -3563,6 +11426,20 @@ async fn create_set(
     if notes.is_some() {
         sync_block_notes(&conn, block_id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
+    if completed {
+        if let Some((session_id, owner_id, exercise_id, exercise_name)) = conn
+            .query_row(
+                "SELECT b.session_id, s.user_id, b.exercise_id, b.exercise_name FROM blocks b JOIN sessions s ON s.id = b.session_id WHERE b.id = ?1",
+                [block_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, String>(3)?)),
+            )
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            let _ = session_id;
+            check_goal_events(&state, &conn, owner_id, Some(authed.id), exercise_id, Some(&exercise_name), false)?;
+        }
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -3657,6 +11534,19 @@ async fn update_set(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         sync_block_notes(&conn, block_id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
+    if set.completed {
+        if let Some((owner_id, exercise_id, exercise_name)) = conn
+            .query_row(
+                "SELECT s.user_id, b.exercise_id, b.exercise_name FROM sets st JOIN blocks b ON b.id = st.block_id JOIN sessions s ON s.id = b.session_id WHERE st.id = ?1",
+                [set_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, String>(2)?)),
+            )
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            check_goal_events(&state, &conn, owner_id, Some(authed.id), exercise_id, Some(&exercise_name), false)?;
+        }
+    }
 
     Ok(Json(set))
 }
@@ -3706,6 +11596,17 @@ async fn delete_set(
     }
 
     sync_block_notes(&conn, block_id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some((owner_id, exercise_id, exercise_name)) = conn
+        .query_row(
+            "SELECT s.user_id, b.exercise_id, b.exercise_name FROM blocks b JOIN sessions s ON s.id = b.session_id WHERE b.id = ?1",
+            [block_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, String>(2)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        let _ = check_goal_events(&state, &conn, owner_id, Some(authed.id), exercise_id, Some(&exercise_name), false);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3721,6 +11622,13 @@ struct SlotBookingResponse {
     subscription_id: Option<i64>,
     status: String,
     reschedule_from_booking_id: Option<i64>,
+    reschedule_scope: String,
+    recurring_booking_id: Option<i64>,
+    cancel_reason: Option<String>,
+    canceled_by: Option<i64>,
+    late_cancel: bool,
+    cancel_scope: String,
+    reschedule_from_starts_at: Option<String>,
     created_at: String,
 }
 
@@ -3800,12 +11708,15 @@ struct CreateSlotBookingRequest {
     subscription_id: Option<i64>,
     booked_by: Option<i64>,
     reschedule_from_booking_id: Option<i64>,
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct BookingActionRequest {
     action: String,
     actor_id: i64,
+    reason: Option<String>,
+    scope: Option<String>,
 }
 
 // --- small date/time helpers (no extra crates) ------------------------------
@@ -3905,12 +11816,19 @@ fn slot_booking_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SlotBookin
         subscription_id: row.get(3)?,
         status: row.get(4)?,
         reschedule_from_booking_id: row.get(5)?,
-        created_at: row.get(6)?,
+        reschedule_scope: row.get(6)?,
+        recurring_booking_id: row.get(7)?,
+        cancel_reason: row.get(8)?,
+        canceled_by: row.get(9)?,
+        late_cancel: row.get::<_, i64>(10)? != 0,
+        cancel_scope: row.get(11)?,
+        reschedule_from_starts_at: row.get(12)?,
+        created_at: row.get(13)?,
     })
 }
 
 const SLOT_BOOKING_COLUMNS: &str =
-    "id, slot_id, client_id, subscription_id, status, reschedule_from_booking_id, created_at";
+    "id, slot_id, client_id, subscription_id, status, reschedule_from_booking_id, reschedule_scope, recurring_booking_id, cancel_reason, canceled_by, late_cancel, cancel_scope, (SELECT ts.starts_at FROM slot_bookings rb JOIN trainer_slots ts ON ts.id = rb.slot_id WHERE rb.id = slot_bookings.reschedule_from_booking_id), created_at";
 
 fn load_slot_booking(
     conn: &rusqlite::Connection,
@@ -3988,10 +11906,17 @@ fn load_slot(conn: &rusqlite::Connection, slot_id: i64) -> Result<Option<SlotRow
 
 /// Builds the calendar representation of a slot.
 /// viewer_client: None for the trainer view, Some(client_id) for a client view.
+fn localize_booking(mut booking: SlotBookingResponse, tz: Tz) -> SlotBookingResponse {
+    booking.reschedule_from_starts_at =
+        convert_utc_opt_to_local(booking.reschedule_from_starts_at, tz);
+    booking
+}
+
 fn slot_view(
     conn: &rusqlite::Connection,
     slot: SlotRow,
     viewer_client: Option<i64>,
+    viewer_tz: Tz,
 ) -> Result<TrainerSlotResponse, StatusCode> {
     let confirmed_count = count_bookings(conn, slot.id, "confirmed")?;
     let spots_remaining = (slot.capacity - confirmed_count).max(0);
@@ -4002,19 +11927,23 @@ fn slot_view(
             let pending = count_bookings(conn, slot.id, "pending_approval")?;
             let bookings = slot_bookings_where(
                 conn,
-                "WHERE slot_id = ?1 AND status IN ('pending_approval', 'confirmed') ORDER BY id",
+                "WHERE slot_id = ?1 AND status IN ('pending_approval', 'confirmed', 'cancel_requested') ORDER BY id",
                 [slot.id],
-            )?;
+            )?
+            .into_iter()
+            .map(|b| localize_booking(b, viewer_tz))
+            .collect();
             (Some(pending), Some(bookings), None)
         }
         Some(client_id) => {
             let mine = slot_bookings_where(
                 conn,
-                "WHERE slot_id = ?1 AND client_id = ?2 AND status IN ('pending_approval', 'confirmed') ORDER BY id DESC LIMIT 1",
+                "WHERE slot_id = ?1 AND client_id = ?2 AND status IN ('pending_approval', 'confirmed', 'cancel_requested') ORDER BY id DESC LIMIT 1",
                 (slot.id, client_id),
             )?
             .into_iter()
-            .next();
+            .next()
+            .map(|b| localize_booking(b, viewer_tz));
             (None, None, mine)
         }
     };
@@ -4022,8 +11951,8 @@ fn slot_view(
     Ok(TrainerSlotResponse {
         id: slot.id,
         trainer_id: slot.trainer_id,
-        starts_at: slot.starts_at,
-        ends_at: slot.ends_at,
+        starts_at: utc_naive_to_local_string(&slot.starts_at, viewer_tz),
+        ends_at: utc_naive_to_local_string(&slot.ends_at, viewer_tz),
         capacity: slot.capacity,
         status: slot.status,
         confirmed_count,
@@ -4042,7 +11971,13 @@ fn trainer_client_link(
     client_id: i64,
 ) -> Result<Option<(String, bool)>, StatusCode> {
     conn.query_row(
-        "SELECT status, calendar_shared FROM trainer_clients WHERE trainer_id = ?1 AND client_id = ?2",
+        "SELECT cm.status, cm.calendar_shared
+         FROM workspace_members cm
+         JOIN workspace_members tm ON tm.workspace_id = cm.workspace_id
+              AND tm.user_id = ?1 AND tm.role IN ('owner', 'coach') AND tm.status = 'active'
+         JOIN workspaces w ON w.id = cm.workspace_id
+         WHERE cm.user_id = ?2 AND cm.role = 'client' AND w.kind IN ('coaching', 'gym')
+         ORDER BY cm.id LIMIT 1",
         (trainer_id, client_id),
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0)),
     )
@@ -4104,16 +12039,27 @@ async fn create_trainer_slot(
 
     let conn = state.db.lock().await;
     require_role(&conn, trainer_id, "trainer")?;
+    let tz = user_timezone(&conn, trainer_id);
+    let date_part = starts_at.get(..10).unwrap_or(starts_at);
+    let start_time_part = starts_at.get(11..).unwrap_or("");
+    let end_date_part = ends_at.get(..10).unwrap_or(ends_at);
+    let end_time_part = ends_at.get(11..).unwrap_or("");
+    let Some(starts_utc) = local_wall_to_utc_naive(date_part, start_time_part, tz) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Some(ends_utc) = local_wall_to_utc_naive(end_date_part, end_time_part, tz) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
 
     conn.execute(
         "INSERT INTO trainer_slots (trainer_id, starts_at, ends_at, capacity) VALUES (?1, ?2, ?3, ?4)",
-        (trainer_id, starts_at, ends_at, capacity),
+        (trainer_id, &starts_utc, &ends_utc, capacity),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let slot_id = conn.last_insert_rowid();
     let slot = load_slot(&conn, slot_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok((StatusCode::CREATED, Json(slot_view(&conn, slot, None)?)))
+    Ok((StatusCode::CREATED, Json(slot_view(&conn, slot, None, user_timezone(&conn, trainer_id))?)))
 }
 
 async fn get_trainer_calendar(
@@ -4156,12 +12102,144 @@ async fn get_trainer_calendar(
 
     let mut out = Vec::with_capacity(slots.len());
     for slot in slots {
-        out.push(slot_view(&conn, slot, viewer_client)?);
+        let tz = match viewer_client {
+            Some(client_id) => user_timezone(&conn, client_id),
+            None => user_timezone(&conn, trainer_id),
+        };
+        out.push(slot_view(&conn, slot, viewer_client, tz)?);
     }
     Ok(Json(out))
 }
 
 // --- recurring usual times & week generation --------------------------------
+
+fn recurring_booking_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecurringBookingResponse> {
+    Ok(RecurringBookingResponse {
+        id: row.get(0)?,
+        trainer_id: row.get(1)?,
+        client_id: row.get(2)?,
+        subscription_id: row.get(3)?,
+        day_of_week: row.get(4)?,
+        start_time: row.get(5)?,
+        duration_min: row.get(6)?,
+        active: row.get::<_, i64>(7)? != 0,
+        created_at: row.get(8)?,
+    })
+}
+
+async fn list_recurring_bookings(
+    State(state): State<AppState>,
+    Path(trainer_id): Path<i64>,
+) -> Result<Json<Vec<RecurringBookingResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    require_role(&conn, trainer_id, "trainer")?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, trainer_id, client_id, subscription_id, day_of_week, start_time, duration_min, active, created_at
+             FROM recurring_bookings
+             WHERE trainer_id = ?1 AND active = 1
+             ORDER BY day_of_week, start_time, id",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([trainer_id], recurring_booking_from_row)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows))
+}
+
+async fn delete_recurring_booking(
+    State(state): State<AppState>,
+    Path((trainer_id, recurring_id)): Path<(i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    require_role(&conn, trainer_id, "trainer")?;
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM recurring_bookings WHERE id = ?1 AND trainer_id = ?2 AND active = 1",
+            (recurring_id, trainer_id),
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if existing.is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    conn.execute(
+        "UPDATE recurring_bookings SET active = 0 WHERE id = ?1",
+        [recurring_id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cancel_trainer_slot(
+    State(state): State<AppState>,
+    Path((trainer_id, slot_id)): Path<(i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    let mut conn = state.db.lock().await;
+    require_role(&conn, trainer_id, "trainer")?;
+    let slot = load_slot(&conn, slot_id)?.ok_or(StatusCode::NOT_FOUND)?;
+    if slot.trainer_id != trainer_id {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.execute(
+        "UPDATE trainer_slots SET status = 'canceled' WHERE id = ?1",
+        [slot_id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.execute(
+        "UPDATE slot_bookings SET status = 'canceled'
+         WHERE slot_id = ?1 AND status IN ('pending_approval', 'confirmed', 'cancel_requested')",
+        [slot_id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct UpdateSlotRequest {
+    capacity: i64,
+}
+
+async fn update_trainer_slot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((trainer_id, slot_id)): Path<(i64, i64)>,
+    Json(payload): Json<UpdateSlotRequest>,
+) -> Result<Json<TrainerSlotResponse>, StatusCode> {
+    if !(1..=50).contains(&payload.capacity) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let conn = state.db.lock().await;
+    require_self_trainer(&conn, &headers, trainer_id)?;
+    let slot = load_slot(&conn, slot_id)?.ok_or(StatusCode::NOT_FOUND)?;
+    if slot.trainer_id != trainer_id {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let confirmed: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM slot_bookings WHERE slot_id = ?1 AND status = 'confirmed'",
+            [slot_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if payload.capacity < confirmed {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    conn.execute(
+        "UPDATE trainer_slots SET capacity = ?1 WHERE id = ?2",
+        (payload.capacity, slot_id),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let updated = load_slot(&conn, slot_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(slot_view(&conn, updated, None, user_timezone(&conn, trainer_id))?))
+}
 
 async fn create_recurring_booking(
     State(state): State<AppState>,
@@ -4198,19 +12276,7 @@ async fn create_recurring_booking(
         .query_row(
             "SELECT id, trainer_id, client_id, subscription_id, day_of_week, start_time, duration_min, active, created_at FROM recurring_bookings WHERE id = ?1",
             [id],
-            |row| {
-                Ok(RecurringBookingResponse {
-                    id: row.get(0)?,
-                    trainer_id: row.get(1)?,
-                    client_id: row.get(2)?,
-                    subscription_id: row.get(3)?,
-                    day_of_week: row.get(4)?,
-                    start_time: row.get(5)?,
-                    duration_min: row.get(6)?,
-                    active: row.get::<_, i64>(7)? != 0,
-                    created_at: row.get(8)?,
-                })
-            },
+            recurring_booking_from_row,
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -4233,25 +12299,32 @@ async fn generate_schedule(
 
     let mut conn = state.db.lock().await;
     require_role(&conn, trainer_id, "trainer")?;
+    let trainer_tz = user_timezone(&conn, trainer_id);
 
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let recurring: Vec<(i64, Option<i64>, i64, String, i64)> = {
+    let recurring: Vec<(i64, i64, Option<i64>, i64, String, i64)> = {
         let mut stmt = tx
             .prepare(
-                "SELECT rb.client_id, rb.subscription_id, rb.day_of_week, rb.start_time, rb.duration_min
+                "SELECT rb.id, rb.client_id, rb.subscription_id, rb.day_of_week, rb.start_time, rb.duration_min
                  FROM recurring_bookings rb
-                 JOIN trainer_clients tc
-                   ON tc.trainer_id = rb.trainer_id AND tc.client_id = rb.client_id AND tc.status = 'active'
                  WHERE rb.trainer_id = ?1 AND rb.active = 1
+                   AND EXISTS (
+                       SELECT 1 FROM workspace_members cm
+                       JOIN workspace_members tm ON tm.workspace_id = cm.workspace_id
+                            AND tm.user_id = rb.trainer_id AND tm.role IN ('owner', 'coach') AND tm.status = 'active'
+                       JOIN workspaces w ON w.id = cm.workspace_id
+                       WHERE cm.user_id = rb.client_id AND cm.role = 'client' AND cm.status = 'active'
+                         AND w.kind IN ('coaching', 'gym')
+                   )
                  ORDER BY rb.day_of_week, rb.start_time, rb.id",
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let rows = stmt
             .query_map([trainer_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
             })
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .collect::<Result<Vec<_>, _>>()
@@ -4263,13 +12336,37 @@ async fn generate_schedule(
     let mut bookings_created = 0;
     let mut slot_ids: Vec<i64> = Vec::new();
 
-    for (client_id, subscription_id, day_of_week, start_time, duration_min) in recurring {
+    for (recurring_id, client_id, subscription_id, day_of_week, start_time, duration_min) in recurring {
         let Some(start_min) = parse_hhmm(&start_time) else {
             continue;
         };
         let day = week_start_day + day_of_week;
-        let starts_at = format_datetime(day, start_min);
-        let ends_at = format_datetime(day, start_min + duration_min);
+        let local_start = format_datetime(day, start_min);
+        let local_end = format_datetime(day, start_min + duration_min);
+        let Some(starts_at) =
+            local_wall_to_utc_naive(&local_start[..10], &local_start[11..], trainer_tz)
+        else {
+            continue;
+        };
+        let Some(ends_at) =
+            local_wall_to_utc_naive(&local_end[..10], &local_end[11..], trainer_tz)
+        else {
+            continue;
+        };
+
+        let blocked: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM trainer_time_off
+                 WHERE trainer_id = ?1
+                   AND replace(starts_at, 'T', ' ') < replace(?3, 'T', ' ')
+                   AND replace(ends_at, 'T', ' ') > replace(?2, 'T', ' ')",
+                (trainer_id, &starts_at, &ends_at),
+                |row| row.get(0),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if blocked > 0 {
+            continue;
+        }
 
         let existing: Option<i64> = tx
             .query_row(
@@ -4328,17 +12425,22 @@ async fn generate_schedule(
         }
 
         tx.execute(
-            "INSERT INTO slot_bookings (slot_id, client_id, subscription_id, status) VALUES (?1, ?2, ?3, 'confirmed')",
-            (slot_id, client_id, subscription_id),
+            "INSERT INTO slot_bookings (slot_id, client_id, subscription_id, status, recurring_booking_id) VALUES (?1, ?2, ?3, 'confirmed', ?4)",
+            (slot_id, client_id, subscription_id, recurring_id),
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         bookings_created += 1;
     }
 
+    let (series_slots, series_bookings) =
+        generate_series_for_range(&tx, trainer_id, week_start_day, week_start_day + 6)?;
+    slots_created += series_slots;
+    bookings_created += series_bookings;
+
     let mut slots = Vec::with_capacity(slot_ids.len());
     for slot_id in slot_ids {
         let slot = load_slot(&tx, slot_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-        slots.push(slot_view(&tx, slot, None)?);
+        slots.push(slot_view(&tx, slot, None, trainer_tz)?);
     }
     slots.sort_by(|a, b| a.starts_at.cmp(&b.starts_at).then(a.id.cmp(&b.id)));
 
@@ -4351,13 +12453,1745 @@ async fn generate_schedule(
     }))
 }
 
+// --- trainer availability (working hours, breaks, time off) -----------------
+
+#[derive(Serialize)]
+struct AvailabilityRuleResponse {
+    id: i64,
+    trainer_id: i64,
+    day_of_week: i64,
+    start_time: String,
+    end_time: String,
+    slot_minutes: i64,
+    capacity: i64,
+}
+
+fn availability_rule_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AvailabilityRuleResponse> {
+    Ok(AvailabilityRuleResponse {
+        id: row.get(0)?,
+        trainer_id: row.get(1)?,
+        day_of_week: row.get(2)?,
+        start_time: row.get(3)?,
+        end_time: row.get(4)?,
+        slot_minutes: row.get(5)?,
+        capacity: row.get(6)?,
+    })
+}
+
+fn require_self_trainer(
+    conn: &rusqlite::Connection,
+    headers: &HeaderMap,
+    trainer_id: i64,
+) -> Result<i64, StatusCode> {
+    let authed = require_auth(headers, conn)?;
+    if authed.id != trainer_id || !user_is_coach(conn, trainer_id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(authed.id)
+}
+
+fn normalize_hhmm(s: &str) -> Option<String> {
+    let minutes = parse_hhmm(s.trim())?;
+    Some(format!("{:02}:{:02}", minutes / 60, minutes % 60))
+}
+
+fn normalize_local_datetime(conn: &rusqlite::Connection, s: &str) -> Option<String> {
+    let s = s.trim();
+    if !s.contains('T') {
+        return None;
+    }
+    conn.query_row(
+        "SELECT CASE WHEN datetime(replace(?1, 'T', ' ')) IS NOT NULL
+                THEN strftime('%Y-%m-%dT%H:%M:00', replace(?1, 'T', ' ')) END",
+        [s],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .flatten()
+}
+
+async fn list_trainer_availability(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(trainer_id): Path<i64>,
+) -> Result<Json<Vec<AvailabilityRuleResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    require_self_trainer(&conn, &headers, trainer_id)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, trainer_id, day_of_week, start_time, end_time, slot_minutes, capacity
+             FROM trainer_availability WHERE trainer_id = ?1
+             ORDER BY day_of_week, start_time, id",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rules = stmt
+        .query_map([trainer_id], availability_rule_from_row)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rules))
+}
+
+#[derive(Deserialize)]
+struct CreateAvailabilityRequest {
+    day_of_week: i64,
+    start_time: String,
+    end_time: String,
+    slot_minutes: Option<i64>,
+    capacity: Option<i64>,
+}
+
+async fn create_trainer_availability(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(trainer_id): Path<i64>,
+    Json(payload): Json<CreateAvailabilityRequest>,
+) -> Result<(StatusCode, Json<AvailabilityRuleResponse>), StatusCode> {
+    if !(0..=6).contains(&payload.day_of_week) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Some(start_time) = normalize_hhmm(&payload.start_time) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Some(end_time) = normalize_hhmm(&payload.end_time) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Some(start_min) = parse_hhmm(&start_time) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Some(end_min) = parse_hhmm(&end_time) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if end_min <= start_min {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let slot_minutes = payload.slot_minutes.unwrap_or(60);
+    if !(5..=480).contains(&slot_minutes) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let capacity = payload.capacity.unwrap_or(4);
+    if !(1..=50).contains(&capacity) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let conn = state.db.lock().await;
+    require_self_trainer(&conn, &headers, trainer_id)?;
+    conn.execute(
+        "INSERT INTO trainer_availability
+            (trainer_id, day_of_week, start_time, end_time, slot_minutes, capacity)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        (
+            trainer_id,
+            payload.day_of_week,
+            &start_time,
+            &end_time,
+            slot_minutes,
+            capacity,
+        ),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let id = conn.last_insert_rowid();
+    let rule = conn
+        .query_row(
+            "SELECT id, trainer_id, day_of_week, start_time, end_time, slot_minutes, capacity
+             FROM trainer_availability WHERE id = ?1",
+            [id],
+            availability_rule_from_row,
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::CREATED, Json(rule)))
+}
+
+async fn delete_trainer_availability(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((trainer_id, rule_id)): Path<(i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    require_self_trainer(&conn, &headers, trainer_id)?;
+    let changed = conn
+        .execute(
+            "DELETE FROM trainer_availability WHERE id = ?1 AND trainer_id = ?2",
+            (rule_id, trainer_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if changed == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct SyncAvailabilityRequest {
+    from: String,
+    to: String,
+}
+
+#[derive(Serialize)]
+struct SyncAvailabilityResponse {
+    slots_created: i64,
+    slots_removed: i64,
+}
+
+async fn sync_trainer_availability(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(trainer_id): Path<i64>,
+    Json(payload): Json<SyncAvailabilityRequest>,
+) -> Result<Json<SyncAvailabilityResponse>, StatusCode> {
+    let Some((fy, fm, fd)) = parse_date(payload.from.trim()) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Some((ty, tm, td)) = parse_date(payload.to.trim()) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if (fy, fm, fd) > (ty, tm, td) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let from_day = days_from_civil(fy, fm, fd);
+    let to_day = days_from_civil(ty, tm, td);
+    if to_day - from_day > 92 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut conn = state.db.lock().await;
+    require_self_trainer(&conn, &headers, trainer_id)?;
+    let tz = user_timezone(&conn, trainer_id);
+
+    let rules: Vec<(i64, i64, i64, i64, i64)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT day_of_week, start_time, end_time, slot_minutes, capacity
+                 FROM trainer_availability WHERE trainer_id = ?1 ORDER BY id",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([trainer_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows.into_iter()
+            .filter_map(|(dow, st, en, slot, cap)| {
+                Some((dow, parse_hhmm(&st)?, parse_hhmm(&en)?, slot, cap))
+            })
+            .collect()
+    };
+    let time_off: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT starts_at, ends_at FROM trainer_time_off WHERE trainer_id = ?1",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([trainer_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?.replace('T', " "),
+                    row.get::<_, String>(1)?.replace('T', " "),
+                ))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut expected: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut slots_created = 0i64;
+
+    let now_utc = now_utc_naive_string();
+    for z in from_day..=to_day {
+        let weekday = (z + 3).rem_euclid(7);
+        let (dy, dm, dd) = civil_from_days(z);
+        let local_date = format!("{dy:04}-{dm:02}-{dd:02}");
+        for (dow, start_min, end_min, slot_len, cap) in &rules {
+            if *dow != weekday || *slot_len <= 0 || *end_min <= *start_min {
+                continue;
+            }
+            let mut s = *start_min;
+            while s + *slot_len <= *end_min {
+                let e = s + *slot_len;
+                let slot_start = s;
+                s += *slot_len;
+                let Some(starts_at) = local_wall_to_utc_naive(
+                    &local_date,
+                    &format_hhmm_from_minutes(slot_start),
+                    tz,
+                ) else {
+                    continue;
+                };
+                let Some(ends_at) =
+                    local_wall_to_utc_naive(&local_date, &format_hhmm_from_minutes(e), tz)
+                else {
+                    continue;
+                };
+                let norm_start = starts_at.replace('T', " ");
+                let norm_end = ends_at.replace('T', " ");
+                if time_off
+                    .iter()
+                    .any(|(ts, te)| ts.as_str() < norm_end.as_str() && te.as_str() > norm_start.as_str())
+                {
+                    continue;
+                }
+                if starts_at.as_str() <= now_utc.as_str() {
+                    continue;
+                }
+                expected.insert(format!("{starts_at}|{ends_at}"));
+                let existing: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM trainer_slots
+                         WHERE trainer_id = ?1 AND starts_at = ?2 AND ends_at = ?3 AND status = 'open'
+                         LIMIT 1",
+                        (trainer_id, &starts_at, &ends_at),
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if existing.is_none() {
+                    tx.execute(
+                        "INSERT INTO trainer_slots (trainer_id, starts_at, ends_at, capacity, source)
+                         VALUES (?1, ?2, ?3, ?4, 'availability')",
+                        (trainer_id, &starts_at, &ends_at, *cap),
+                    )
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    slots_created += 1;
+                }
+            }
+        }
+    }
+
+    let mut slots_removed = 0i64;
+    let from_date = format!("{fy:04}-{fm:02}-{fd:02}");
+    let (ny, nm, nd) = civil_from_days(to_day + 1);
+    let to_next_date = format!("{ny:04}-{nm:02}-{nd:02}");
+    let range_start = local_wall_to_utc_naive(&from_date, "00:00", tz)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let range_end = local_wall_to_utc_naive(&to_next_date, "00:00", tz)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let stale: Vec<(i64, String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT s.id, s.starts_at, s.ends_at FROM trainer_slots s
+                 WHERE s.trainer_id = ?1 AND s.source = 'availability' AND s.status = 'open'
+                   AND s.starts_at >= ?2 AND s.starts_at < ?3
+                   AND replace(s.starts_at, 'T', ' ') > datetime('now')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM slot_bookings b WHERE b.slot_id = s.id
+                         AND b.status IN ('pending_approval', 'confirmed', 'cancel_requested')
+                   )",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((trainer_id, &range_start, &range_end), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    for (id, starts_at, ends_at) in stale {
+        if !expected.contains(&format!("{starts_at}|{ends_at}")) {
+            tx.execute("DELETE FROM trainer_slots WHERE id = ?1", [id])
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            slots_removed += 1;
+        }
+    }
+
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(SyncAvailabilityResponse {
+        slots_created,
+        slots_removed,
+    }))
+}
+
+#[derive(Serialize)]
+struct TimeOffResponse {
+    id: i64,
+    trainer_id: i64,
+    starts_at: String,
+    ends_at: String,
+    reason: Option<String>,
+}
+
+fn time_off_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimeOffResponse> {
+    Ok(TimeOffResponse {
+        id: row.get(0)?,
+        trainer_id: row.get(1)?,
+        starts_at: row.get(2)?,
+        ends_at: row.get(3)?,
+        reason: row.get(4)?,
+    })
+}
+
+#[derive(Serialize)]
+struct TimeOffConflict {
+    slot_id: i64,
+    starts_at: String,
+    ends_at: String,
+    booking_id: i64,
+    client_id: i64,
+    client_name: String,
+    status: String,
+}
+
+#[derive(Serialize)]
+struct TimeOffMutationResponse {
+    time_off: TimeOffResponse,
+    conflicts: Vec<TimeOffConflict>,
+    cancelled_conflicts: i64,
+}
+
+async fn list_trainer_time_off(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(trainer_id): Path<i64>,
+) -> Result<Json<Vec<TimeOffResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    require_self_trainer(&conn, &headers, trainer_id)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, trainer_id, starts_at, ends_at, reason FROM trainer_time_off
+             WHERE trainer_id = ?1 ORDER BY starts_at DESC, id DESC",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([trainer_id], time_off_from_row)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+struct CreateTimeOffRequest {
+    starts_at: String,
+    ends_at: String,
+    reason: Option<String>,
+    cancel_conflicts: Option<bool>,
+}
+
+async fn create_trainer_time_off(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(trainer_id): Path<i64>,
+    Json(payload): Json<CreateTimeOffRequest>,
+) -> Result<(StatusCode, Json<TimeOffMutationResponse>), StatusCode> {
+    let mut conn = state.db.lock().await;
+    require_self_trainer(&conn, &headers, trainer_id)?;
+    let tz = user_timezone(&conn, trainer_id);
+    let Some(starts_at) = local_datetime_to_utc_naive(&payload.starts_at, tz) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let Some(ends_at) = local_datetime_to_utc_naive(&payload.ends_at, tz) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if starts_at >= ends_at {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cancel_conflicts = payload.cancel_conflicts.unwrap_or(false);
+    let norm_start = starts_at.replace('T', " ");
+    let norm_end = ends_at.replace('T', " ");
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let conflicts: Vec<TimeOffConflict> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT s.id, s.starts_at, s.ends_at, b.id, b.client_id, u.name, b.status
+                 FROM trainer_slots s
+                 JOIN slot_bookings b ON b.slot_id = s.id
+                   AND b.status IN ('pending_approval', 'confirmed', 'cancel_requested')
+                 JOIN users u ON u.id = b.client_id
+                 WHERE s.trainer_id = ?1 AND s.status = 'open'
+                   AND replace(s.starts_at, 'T', ' ') < ?3
+                   AND replace(s.ends_at, 'T', ' ') > ?2
+                 ORDER BY s.starts_at, b.id",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((trainer_id, &norm_start, &norm_end), |row| {
+                Ok(TimeOffConflict {
+                    slot_id: row.get(0)?,
+                    starts_at: row.get(1)?,
+                    ends_at: row.get(2)?,
+                    booking_id: row.get(3)?,
+                    client_id: row.get(4)?,
+                    client_name: row.get(5)?,
+                    status: row.get(6)?,
+                })
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    };
+
+    let mut cancelled_conflicts = 0i64;
+    if cancel_conflicts && !conflicts.is_empty() {
+        for conflict in &conflicts {
+            tx.execute(
+                "UPDATE slot_bookings SET status = 'canceled', canceled_by = ?2,
+                        cancel_reason = COALESCE(?3, 'Time off')
+                 WHERE slot_id = ?1 AND status IN ('pending_approval', 'confirmed', 'cancel_requested')",
+                (conflict.slot_id, trainer_id, reason.as_deref()),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            tx.execute(
+                "UPDATE trainer_slots SET status = 'canceled' WHERE id = ?1",
+                [conflict.slot_id],
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            cancelled_conflicts += 1;
+        }
+    }
+
+    // Remove empty auto-generated slots inside the blocked period.
+    tx.execute(
+        "DELETE FROM trainer_slots
+         WHERE trainer_id = ?1 AND source = 'availability' AND status = 'open'
+           AND replace(starts_at, 'T', ' ') < ?3
+           AND replace(ends_at, 'T', ' ') > ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM slot_bookings b WHERE b.slot_id = trainer_slots.id
+                 AND b.status IN ('pending_approval', 'confirmed', 'cancel_requested')
+           )",
+        (trainer_id, &norm_start, &norm_end),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    tx.execute(
+        "INSERT INTO trainer_time_off (trainer_id, starts_at, ends_at, reason) VALUES (?1, ?2, ?3, ?4)",
+        (trainer_id, &starts_at, &ends_at, reason.as_deref()),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let id = tx.last_insert_rowid();
+    let time_off = tx
+        .query_row(
+            "SELECT id, trainer_id, starts_at, ends_at, reason FROM trainer_time_off WHERE id = ?1",
+            [id],
+            time_off_from_row,
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let remaining_conflicts = if cancel_conflicts { Vec::new() } else { conflicts };
+    Ok((
+        StatusCode::CREATED,
+        Json(TimeOffMutationResponse {
+            time_off,
+            conflicts: remaining_conflicts,
+            cancelled_conflicts,
+        }),
+    ))
+}
+
+async fn delete_trainer_time_off(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((trainer_id, time_off_id)): Path<(i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    require_self_trainer(&conn, &headers, trainer_id)?;
+    let changed = conn
+        .execute(
+            "DELETE FROM trainer_time_off WHERE id = ?1 AND trainer_id = ?2",
+            (time_off_id, trainer_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if changed == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// --- recurring series (multi-slot schedule with participants/spots) ----------
+
+#[derive(Serialize)]
+struct RecurringSeriesParticipantResponse {
+    client_id: i64,
+    client_name: String,
+    subscription_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct RecurringSeriesResponse {
+    id: i64,
+    trainer_id: i64,
+    day_of_week: i64,
+    start_time: String,
+    duration_min: i64,
+    capacity: i64,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    active: bool,
+    participants: Vec<RecurringSeriesParticipantResponse>,
+}
+
+fn load_recurring_series_response(
+    conn: &rusqlite::Connection,
+    series_id: i64,
+) -> Result<Option<RecurringSeriesResponse>, StatusCode> {
+    let base: Option<(i64, i64, i64, String, i64, i64, Option<String>, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT id, trainer_id, day_of_week, start_time, duration_min, capacity,
+                    start_date, end_date, active
+             FROM recurring_series WHERE id = ?1",
+            [series_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some((id, trainer_id, day_of_week, start_time, duration_min, capacity, start_date, end_date, active)) = base else {
+        return Ok(None);
+    };
+    let participants = load_recurring_series_participants(conn, series_id)?;
+    Ok(Some(RecurringSeriesResponse {
+        id,
+        trainer_id,
+        day_of_week,
+        start_time,
+        duration_min,
+        capacity,
+        start_date,
+        end_date,
+        active: active != 0,
+        participants,
+    }))
+}
+
+fn load_recurring_series_participants(
+    conn: &rusqlite::Connection,
+    series_id: i64,
+) -> Result<Vec<RecurringSeriesParticipantResponse>, StatusCode> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.client_id, u.name, p.subscription_id
+             FROM recurring_series_participants p
+             JOIN users u ON u.id = p.client_id
+             WHERE p.series_id = ?1
+             ORDER BY p.id",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([series_id], |row| {
+            Ok(RecurringSeriesParticipantResponse {
+                client_id: row.get(0)?,
+                client_name: row.get(1)?,
+                subscription_id: row.get(2)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(rows)
+}
+
+fn generate_series_for_range(
+    conn: &rusqlite::Connection,
+    trainer_id: i64,
+    from_day: i64,
+    to_day: i64,
+) -> Result<(i64, i64), StatusCode> {
+    let trainer_tz = user_timezone(conn, trainer_id);
+    let series: Vec<(i64, i64, String, i64, i64, Option<String>, Option<String>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, day_of_week, start_time, duration_min, capacity, start_date, end_date
+                 FROM recurring_series WHERE trainer_id = ?1 AND active = 1 ORDER BY id",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([trainer_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    let mut slots_created = 0i64;
+    let mut bookings_created = 0i64;
+    for (series_id, day_of_week, start_time, duration_min, capacity, start_date, end_date) in series {
+        let Some(start_min) = parse_hhmm(&start_time) else {
+            continue;
+        };
+        let participants = load_recurring_series_participants(conn, series_id)?;
+        if participants.is_empty() {
+            continue;
+        }
+        let desired_capacity = capacity.max(participants.len() as i64).max(1);
+        for z in from_day..=to_day {
+            let weekday = (z + 3).rem_euclid(7);
+            if weekday != day_of_week {
+                continue;
+            }
+            let (y, m, d) = civil_from_days(z);
+            let date_str = format!("{y:04}-{m:02}-{d:02}");
+            if let Some(sd) = start_date.as_deref() {
+                if date_str.as_str() < sd {
+                    continue;
+                }
+            }
+            if let Some(ed) = end_date.as_deref() {
+                if date_str.as_str() > ed {
+                    continue;
+                }
+            }
+            let local_start = format_datetime(z, start_min);
+            let local_end = format_datetime(z, start_min + duration_min);
+            let Some(starts_at) =
+                local_wall_to_utc_naive(&local_start[..10], &local_start[11..], trainer_tz)
+            else {
+                continue;
+            };
+            let Some(ends_at) =
+                local_wall_to_utc_naive(&local_end[..10], &local_end[11..], trainer_tz)
+            else {
+                continue;
+            };
+            if starts_at.as_str() <= now_utc_naive_string().as_str() {
+                continue;
+            }
+            let existing: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT id, capacity FROM trainer_slots
+                     WHERE trainer_id = ?1 AND starts_at = ?2 AND ends_at = ?3 AND status = 'open'
+                     ORDER BY id LIMIT 1",
+                    (trainer_id, &starts_at, &ends_at),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let slot_id = match existing {
+                Some((id, existing_cap)) => {
+                    let confirmed: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM slot_bookings WHERE slot_id = ?1 AND status = 'confirmed'",
+                            [id],
+                            |row| row.get(0),
+                        )
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    let cap = desired_capacity.max(confirmed).max(existing_cap.min(desired_capacity));
+                    conn.execute(
+                        "UPDATE trainer_slots SET capacity = ?1,
+                                recurring_series_id = COALESCE(recurring_series_id, ?2),
+                                source = CASE WHEN source = 'availability' THEN 'recurring' ELSE source END
+                         WHERE id = ?3",
+                        (cap, series_id, id),
+                    )
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    id
+                }
+                None => {
+                    conn.execute(
+                        "INSERT INTO trainer_slots (trainer_id, starts_at, ends_at, capacity, source, recurring_series_id)
+                         VALUES (?1, ?2, ?3, ?4, 'recurring', ?5)",
+                        (trainer_id, &starts_at, &ends_at, desired_capacity, series_id),
+                    )
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    slots_created += 1;
+                    conn.last_insert_rowid()
+                }
+            };
+            for p in &participants {
+                let existing_booking: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM slot_bookings
+                         WHERE slot_id = ?1 AND client_id = ?2
+                           AND status IN ('pending_approval', 'confirmed', 'cancel_requested')
+                         LIMIT 1",
+                        (slot_id, p.client_id),
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if existing_booking.is_some() {
+                    continue;
+                }
+                conn.execute(
+                    "INSERT INTO slot_bookings
+                        (slot_id, client_id, subscription_id, status, recurring_series_id)
+                     VALUES (?1, ?2, ?3, 'confirmed', ?4)",
+                    (slot_id, p.client_id, p.subscription_id, series_id),
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                bookings_created += 1;
+            }
+        }
+    }
+    Ok((slots_created, bookings_created))
+}
+
+async fn list_recurring_series(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(trainer_id): Path<i64>,
+) -> Result<Json<Vec<RecurringSeriesResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    require_self_trainer(&conn, &headers, trainer_id)?;
+    let ids: Vec<i64> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM recurring_series WHERE trainer_id = ?1 AND active = 1
+                 ORDER BY day_of_week, start_time, id",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([trainer_id], |row| row.get(0))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows
+    };
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(series) = load_recurring_series_response(&conn, id)? {
+            out.push(series);
+        }
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct RecurringSeriesInput {
+    day_of_week: i64,
+    start_time: String,
+    duration_min: i64,
+    capacity: Option<i64>,
+    client_ids: Vec<i64>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+}
+
+fn validate_series_input(
+    day_of_week: i64,
+    start_time: &str,
+    duration_min: i64,
+    capacity: i64,
+    client_ids: &[i64],
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+) -> Result<String, StatusCode> {
+    if !(0..=6).contains(&day_of_week)
+        || !(5..=480).contains(&duration_min)
+        || !(1..=50).contains(&capacity)
+        || client_ids.is_empty()
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Some(start_norm) = normalize_hhmm(start_time) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let unique: std::collections::HashSet<i64> = client_ids.iter().copied().collect();
+    if capacity < unique.len() as i64 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(sd) = start_date {
+        if !sd.is_empty() && !is_valid_date(sd) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let Some(ed) = end_date {
+        if !ed.is_empty() && !is_valid_date(ed) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let (Some(sd), Some(ed)) = (start_date, end_date) {
+        if !sd.is_empty() && !ed.is_empty() && sd > ed {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    Ok(start_norm)
+}
+
+async fn create_recurring_series(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(trainer_id): Path<i64>,
+    Json(payload): Json<RecurringSeriesInput>,
+) -> Result<(StatusCode, Json<RecurringSeriesResponse>), StatusCode> {
+    let mut conn = state.db.lock().await;
+    require_self_trainer(&conn, &headers, trainer_id)?;
+    let capacity = payload.capacity.unwrap_or(1);
+    let start_date = payload
+        .start_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let end_date = payload
+        .end_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let start_time = validate_series_input(
+        payload.day_of_week,
+        &payload.start_time,
+        payload.duration_min,
+        capacity,
+        &payload.client_ids,
+        start_date.as_deref(),
+        end_date.as_deref(),
+    )?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut seen = std::collections::HashSet::new();
+    for client_id in &payload.client_ids {
+        if !seen.insert(*client_id) {
+            continue;
+        }
+        let _ = require_active_link(&tx, trainer_id, *client_id)?;
+    }
+    tx.execute(
+        "INSERT INTO recurring_series
+            (trainer_id, day_of_week, start_time, duration_min, capacity, start_date, end_date)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (
+            trainer_id,
+            payload.day_of_week,
+            &start_time,
+            payload.duration_min,
+            capacity,
+            start_date.as_deref(),
+            end_date.as_deref(),
+        ),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let series_id = tx.last_insert_rowid();
+    for client_id in &payload.client_ids {
+        tx.execute(
+            "INSERT OR IGNORE INTO recurring_series_participants (series_id, client_id) VALUES (?1, ?2)",
+            (series_id, client_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    let trainer_tz = user_timezone(&tx, trainer_id);
+    let today = local_today_for_tz(trainer_tz);
+    let today_day = days_from_civil(today.year() as i64, today.month() as i64, today.day() as i64);
+    generate_series_for_range(&tx, trainer_id, today_day, today_day + 56)?;
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let created = load_recurring_series_response(&conn, series_id)?
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+#[derive(Deserialize)]
+struct UpdateRecurringSeriesInput {
+    day_of_week: Option<i64>,
+    start_time: Option<String>,
+    duration_min: Option<i64>,
+    capacity: Option<i64>,
+    client_ids: Option<Vec<i64>>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+}
+
+async fn update_recurring_series(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((trainer_id, series_id)): Path<(i64, i64)>,
+    Json(payload): Json<UpdateRecurringSeriesInput>,
+) -> Result<Json<RecurringSeriesResponse>, StatusCode> {
+    let mut conn = state.db.lock().await;
+    require_self_trainer(&conn, &headers, trainer_id)?;
+    let current = load_recurring_series_response(&conn, series_id)?
+        .filter(|s| s.trainer_id == trainer_id && s.active)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let day_of_week = payload.day_of_week.unwrap_or(current.day_of_week);
+    let start_time_raw = payload.start_time.clone().unwrap_or(current.start_time.clone());
+    let duration_min = payload.duration_min.unwrap_or(current.duration_min);
+    let capacity = payload.capacity.unwrap_or(current.capacity);
+    let client_ids: Vec<i64> = payload
+        .client_ids
+        .unwrap_or_else(|| current.participants.iter().map(|p| p.client_id).collect());
+    let start_date = payload
+        .start_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let end_date = payload
+        .end_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let start_time = validate_series_input(
+        day_of_week,
+        &start_time_raw,
+        duration_min,
+        capacity,
+        &client_ids,
+        start_date.as_deref(),
+        end_date.as_deref(),
+    )?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for client_id in &client_ids {
+        let _ = require_active_link(&tx, trainer_id, *client_id)?;
+    }
+    // Cancel/remove future generated occurrences for this series and regenerate below.
+    tx.execute(
+        "UPDATE slot_bookings SET status = 'canceled', cancel_reason = 'Recurring schedule updated',
+                canceled_by = ?2
+         WHERE recurring_series_id = ?1
+           AND status IN ('pending_approval', 'confirmed', 'cancel_requested')
+           AND slot_id IN (SELECT id FROM trainer_slots WHERE replace(starts_at, 'T', ' ') > datetime('now'))",
+        (series_id, trainer_id),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.execute(
+        "DELETE FROM trainer_slots
+         WHERE recurring_series_id = ?1
+           AND replace(starts_at, 'T', ' ') > datetime('now')
+           AND NOT EXISTS (
+               SELECT 1 FROM slot_bookings b WHERE b.slot_id = trainer_slots.id
+                 AND b.status IN ('pending_approval', 'confirmed', 'cancel_requested')
+           )",
+        [series_id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.execute(
+        "UPDATE recurring_series SET day_of_week = ?1, start_time = ?2, duration_min = ?3,
+                capacity = ?4, start_date = ?5, end_date = ?6
+         WHERE id = ?7 AND trainer_id = ?8",
+        (
+            day_of_week,
+            &start_time,
+            duration_min,
+            capacity,
+            start_date.as_deref(),
+            end_date.as_deref(),
+            series_id,
+            trainer_id,
+        ),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.execute(
+        "DELETE FROM recurring_series_participants WHERE series_id = ?1",
+        [series_id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for client_id in &client_ids {
+        tx.execute(
+            "INSERT OR IGNORE INTO recurring_series_participants (series_id, client_id) VALUES (?1, ?2)",
+            (series_id, client_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    let trainer_tz = user_timezone(&tx, trainer_id);
+    let today = local_today_for_tz(trainer_tz);
+    let today_day = days_from_civil(today.year() as i64, today.month() as i64, today.day() as i64);
+    generate_series_for_range(&tx, trainer_id, today_day, today_day + 56)?;
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let updated = load_recurring_series_response(&conn, series_id)?
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(updated))
+}
+
+async fn delete_recurring_series(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((trainer_id, series_id)): Path<(i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    let mut conn = state.db.lock().await;
+    require_self_trainer(&conn, &headers, trainer_id)?;
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM recurring_series WHERE id = ?1 AND trainer_id = ?2 AND active = 1",
+            (series_id, trainer_id),
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if exists.is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.execute(
+        "UPDATE slot_bookings SET status = 'canceled', cancel_reason = 'Recurring schedule removed',
+                canceled_by = ?2
+         WHERE recurring_series_id = ?1
+           AND status IN ('pending_approval', 'confirmed', 'cancel_requested')
+           AND slot_id IN (SELECT id FROM trainer_slots WHERE replace(starts_at, 'T', ' ') > datetime('now'))",
+        (series_id, trainer_id),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.execute(
+        "DELETE FROM trainer_slots
+         WHERE recurring_series_id = ?1
+           AND replace(starts_at, 'T', ' ') > datetime('now')
+           AND NOT EXISTS (
+               SELECT 1 FROM slot_bookings b WHERE b.slot_id = trainer_slots.id
+                 AND b.status IN ('pending_approval', 'confirmed', 'cancel_requested')
+           )",
+        [series_id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.execute(
+        "UPDATE recurring_series SET active = 0 WHERE id = ?1",
+        [series_id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // --- bookings, reschedules, approvals --------------------------------------
+
+fn trainer_cutoff_hours(conn: &rusqlite::Connection, trainer_id: i64) -> i64 {
+    conn.query_row(
+        "SELECT COALESCE(cancel_cutoff_hours, 24) FROM users WHERE id = ?1",
+        [trainer_id],
+        |row| row.get(0),
+    )
+    .unwrap_or(24)
+}
+
+fn trainer_advance_days(conn: &rusqlite::Connection, trainer_id: i64) -> i64 {
+    conn.query_row(
+        "SELECT COALESCE(advance_booking_days, 365) FROM users WHERE id = ?1",
+        [trainer_id],
+        |row| row.get(0),
+    )
+    .unwrap_or(365)
+}
+
+fn within_advance_window(conn: &rusqlite::Connection, starts_at: &str, trainer_id: i64) -> bool {
+    let days = trainer_advance_days(conn, trainer_id);
+    conn.query_row(
+        "SELECT replace(?1, 'T', ' ') <= datetime('now', printf('+%d days', ?2))",
+        (starts_at, days),
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        != 0
+}
+
+fn hours_until_starts(conn: &rusqlite::Connection, starts_at: &str) -> f64 {
+    conn.query_row(
+        "SELECT (julianday(replace(?1, 'T', ' ')) - julianday('now')) * 24.0",
+        [starts_at],
+        |row| row.get::<_, Option<f64>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .flatten()
+    .unwrap_or(0.0)
+}
+
+#[derive(Serialize)]
+struct BookingPolicyResponse {
+    cancel_cutoff_hours: i64,
+    advance_booking_days: i64,
+}
+
+async fn get_my_booking_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<BookingPolicyResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    Ok(Json(BookingPolicyResponse {
+        cancel_cutoff_hours: trainer_cutoff_hours(&conn, authed.id),
+        advance_booking_days: trainer_advance_days(&conn, authed.id),
+    }))
+}
+
+async fn get_trainer_booking_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(trainer_id): Path<i64>,
+) -> Result<Json<BookingPolicyResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let _authed = require_auth(&headers, &conn)?;
+    if !user_exists(&conn, trainer_id)? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(BookingPolicyResponse {
+        cancel_cutoff_hours: trainer_cutoff_hours(&conn, trainer_id),
+        advance_booking_days: trainer_advance_days(&conn, trainer_id),
+    }))
+}
+
+#[derive(Deserialize)]
+struct UpdateBookingPolicyRequest {
+    cancel_cutoff_hours: Option<i64>,
+    advance_booking_days: Option<i64>,
+}
+
+async fn update_my_booking_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<UpdateBookingPolicyRequest>,
+) -> Result<Json<BookingPolicyResponse>, StatusCode> {
+    if let Some(hours) = payload.cancel_cutoff_hours {
+        if !(0..=336).contains(&hours) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let Some(days) = payload.advance_booking_days {
+        if !(0..=365).contains(&days) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if !user_is_coach(&conn, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let cutoff = payload
+        .cancel_cutoff_hours
+        .unwrap_or_else(|| trainer_cutoff_hours(&conn, authed.id));
+    let advance = payload
+        .advance_booking_days
+        .unwrap_or_else(|| trainer_advance_days(&conn, authed.id));
+    conn.execute(
+        "UPDATE users SET cancel_cutoff_hours = ?1, advance_booking_days = ?2 WHERE id = ?3",
+        (cutoff, advance, authed.id),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(BookingPolicyResponse {
+        cancel_cutoff_hours: cutoff,
+        advance_booking_days: advance,
+    }))
+}
+
+#[derive(Serialize)]
+struct ClientBookingRow {
+    booking_id: i64,
+    slot_id: i64,
+    status: String,
+    starts_at: String,
+    ends_at: String,
+    trainer_id: i64,
+    trainer_name: String,
+    cancel_reason: Option<String>,
+    late_cancel: bool,
+    recurring_booking_id: Option<i64>,
+    reschedule_from_starts_at: Option<String>,
+    cancel_scope: String,
+    reschedule_scope: String,
+}
+
+#[derive(Serialize)]
+struct ClientAvailableSlot {
+    slot_id: i64,
+    trainer_id: i64,
+    trainer_name: String,
+    starts_at: String,
+    ends_at: String,
+    spots_remaining: i64,
+    cancel_cutoff_hours: i64,
+}
+
+#[derive(Serialize)]
+struct ClientTrainerSummary {
+    trainer_id: i64,
+    name: String,
+    calendar_shared: bool,
+    cancel_cutoff_hours: i64,
+    advance_booking_days: i64,
+}
+
+#[derive(Serialize)]
+struct ClientWeeklyScheduleRow {
+    series_id: i64,
+    trainer_id: i64,
+    trainer_name: String,
+    day_of_week: i64,
+    start_time: String,
+    duration_min: i64,
+    capacity: i64,
+    participants_count: i64,
+}
+
+#[derive(Serialize)]
+struct MySessionsResponse {
+    bookings: Vec<ClientBookingRow>,
+    available_slots: Vec<ClientAvailableSlot>,
+    trainers: Vec<ClientTrainerSummary>,
+    weekly_schedule: Vec<ClientWeeklyScheduleRow>,
+}
+
+#[derive(Deserialize)]
+struct MySessionsQuery {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+async fn my_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<MySessionsQuery>,
+) -> Result<Json<MySessionsResponse>, StatusCode> {
+    let from = query.from.filter(|s| !s.trim().is_empty());
+    let to = query.to.filter(|s| !s.trim().is_empty());
+    if let Some(s) = from.as_deref() {
+        if !is_valid_date(s) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let Some(s) = to.as_deref() {
+        if !is_valid_date(s) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let (Some(f), Some(t)) = (from.as_deref(), to.as_deref()) {
+        if f > t {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let tz = user_timezone(&conn, authed.id);
+    let from_bound = from
+        .as_deref()
+        .and_then(|f| local_wall_to_utc_naive(f, "00:00", tz));
+    let to_bound = to
+        .as_deref()
+        .and_then(|t| local_wall_to_utc_naive(t, "23:59:59", tz));
+    let bookings: Vec<ClientBookingRow> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT b.id, s.id, b.status, s.starts_at, s.ends_at, s.trainer_id, u.name,
+                        b.cancel_reason, b.late_cancel, b.recurring_booking_id,
+                        (SELECT ts.starts_at FROM slot_bookings rb JOIN trainer_slots ts ON ts.id = rb.slot_id WHERE rb.id = b.reschedule_from_booking_id),
+                        b.cancel_scope, b.reschedule_scope
+                 FROM slot_bookings b
+                 JOIN trainer_slots s ON s.id = b.slot_id
+                 JOIN users u ON u.id = s.trainer_id
+                 WHERE b.client_id = ?1
+                   AND b.status IN ('pending_approval', 'confirmed', 'cancel_requested')
+                   AND replace(s.ends_at, 'T', ' ') > datetime('now')
+                 ORDER BY s.starts_at",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([authed.id], |row| {
+                Ok(ClientBookingRow {
+                    booking_id: row.get(0)?,
+                    slot_id: row.get(1)?,
+                    status: row.get(2)?,
+                    starts_at: row.get(3)?,
+                    ends_at: row.get(4)?,
+                    trainer_id: row.get(5)?,
+                    trainer_name: row.get(6)?,
+                    cancel_reason: row.get(7)?,
+                    late_cancel: row.get::<_, i64>(8)? != 0,
+                    recurring_booking_id: row.get(9)?,
+                    reschedule_from_starts_at: row.get(10)?,
+                    cancel_scope: row.get(11)?,
+                    reschedule_scope: row.get(12)?,
+                })
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows.into_iter()
+            .map(|mut row| {
+                row.starts_at = utc_naive_to_local_string(&row.starts_at, tz);
+                row.ends_at = utc_naive_to_local_string(&row.ends_at, tz);
+                row.reschedule_from_starts_at =
+                    convert_utc_opt_to_local(row.reschedule_from_starts_at, tz);
+                row
+            })
+            .collect()
+    };
+    let available_slots: Vec<ClientAvailableSlot> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, s.trainer_id, u.name, s.starts_at, s.ends_at,
+                        s.capacity - (SELECT COUNT(*) FROM slot_bookings sb WHERE sb.slot_id = s.id AND sb.status = 'confirmed')
+                 FROM workspace_members cm
+                 JOIN workspace_members tm ON tm.workspace_id = cm.workspace_id
+                      AND tm.role IN ('owner', 'coach') AND tm.status = 'active'
+                 JOIN workspaces w ON w.id = cm.workspace_id AND w.kind IN ('coaching', 'gym')
+                 JOIN users u ON u.id = tm.user_id
+                 JOIN trainer_slots s ON s.trainer_id = tm.user_id AND s.status = 'open'
+                 WHERE cm.user_id = ?1 AND cm.role = 'client' AND cm.status = 'active' AND cm.calendar_shared = 1
+                   AND replace(s.starts_at, 'T', ' ') > datetime('now')
+                   AND replace(s.starts_at, 'T', ' ') <= datetime('now', printf('+%d days', COALESCE(u.advance_booking_days, 365)))
+                   AND (?2 IS NULL OR s.starts_at >= ?2)
+                   AND (?3 IS NULL OR s.starts_at <= ?3)
+                   AND s.capacity > (SELECT COUNT(*) FROM slot_bookings sb WHERE sb.slot_id = s.id AND sb.status = 'confirmed')
+                 GROUP BY s.id
+                 ORDER BY s.starts_at LIMIT 500",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map(rusqlite::params![authed.id, from_bound, to_bound], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows.into_iter()
+            .map(|(slot_id, trainer_id, trainer_name, starts_at, ends_at, spots_remaining)| {
+                let cut = trainer_cutoff_hours(&conn, trainer_id);
+                ClientAvailableSlot {
+                    slot_id,
+                    trainer_id,
+                    trainer_name,
+                    starts_at: utc_naive_to_local_string(&starts_at, tz),
+                    ends_at: utc_naive_to_local_string(&ends_at, tz),
+                    spots_remaining,
+                    cancel_cutoff_hours: cut,
+                }
+            })
+            .collect()
+    };
+    let trainers: Vec<ClientTrainerSummary> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT tm.user_id, u.name, MAX(cm.calendar_shared), MAX(COALESCE(u.advance_booking_days, 365))
+                 FROM workspace_members cm
+                 JOIN workspace_members tm ON tm.workspace_id = cm.workspace_id
+                      AND tm.role IN ('owner', 'coach') AND tm.status = 'active'
+                 JOIN workspaces w ON w.id = cm.workspace_id AND w.kind IN ('coaching', 'gym')
+                 JOIN users u ON u.id = tm.user_id
+                 WHERE cm.user_id = ?1 AND cm.role = 'client' AND cm.status = 'active'
+                   AND tm.user_id != ?1
+                 GROUP BY tm.user_id, u.name
+                 ORDER BY u.name",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([authed.id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows.into_iter()
+            .map(|(trainer_id, name, shared, advance_days)| ClientTrainerSummary {
+                trainer_id,
+                name,
+                calendar_shared: shared != 0,
+                cancel_cutoff_hours: trainer_cutoff_hours(&conn, trainer_id),
+                advance_booking_days: advance_days,
+            })
+            .collect()
+    };
+    let weekly_schedule: Vec<ClientWeeklyScheduleRow> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT rs.id, rs.trainer_id, u.name, rs.day_of_week, rs.start_time,
+                        rs.duration_min, rs.capacity,
+                        (SELECT COUNT(*) FROM recurring_series_participants p2 WHERE p2.series_id = rs.id)
+                 FROM recurring_series rs
+                 JOIN recurring_series_participants p ON p.series_id = rs.id AND p.client_id = ?1
+                 JOIN users u ON u.id = rs.trainer_id
+                 WHERE rs.active = 1
+                 ORDER BY rs.day_of_week, rs.start_time, rs.id",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([authed.id], |row| {
+                Ok(ClientWeeklyScheduleRow {
+                    series_id: row.get(0)?,
+                    trainer_id: row.get(1)?,
+                    trainer_name: row.get(2)?,
+                    day_of_week: row.get(3)?,
+                    start_time: row.get(4)?,
+                    duration_min: row.get(5)?,
+                    capacity: row.get(6)?,
+                    participants_count: row.get(7)?,
+                })
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        rows.into_iter()
+            .map(|mut row| {
+                let trainer_tz = user_timezone(&conn, row.trainer_id);
+                if let Some((dow, time)) = next_wall_occurrence_in_viewer(
+                    row.day_of_week,
+                    &row.start_time,
+                    trainer_tz,
+                    tz,
+                ) {
+                    row.day_of_week = dow;
+                    row.start_time = time;
+                }
+                row
+            })
+            .collect()
+    };
+    Ok(Json(MySessionsResponse {
+        bookings,
+        available_slots,
+        trainers,
+        weekly_schedule,
+    }))
+}
+
+fn shift_datetime(conn: &rusqlite::Connection, dt: &str, delta_min: i64) -> Result<String, StatusCode> {
+    conn.query_row(
+        "SELECT strftime('%Y-%m-%dT%H:%M:00', replace(?1, 'T', ' '), ?2)",
+        (dt, format!("{delta_min} minutes")),
+        |r| r.get(0),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn apply_series_reschedule(
+    conn: &rusqlite::Connection,
+    recurring_id: i64,
+    old_slot: &SlotRow,
+    new_slot: &SlotRow,
+    skip_ids: &[i64],
+    actor_id: i64,
+) -> Result<(), StatusCode> {
+    let delta_min: i64 = conn
+        .query_row(
+            "SELECT CAST(ROUND((julianday(replace(?1, 'T', ' ')) - julianday(replace(?2, 'T', ' '))) * 1440) AS INTEGER)",
+            (&new_slot.starts_at, &old_slot.starts_at),
+            |r| r.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Update recurring template to the new weekday/time/duration in trainer-local wall time.
+    let trainer_tz = user_timezone(conn, new_slot.trainer_id);
+    let local_new_start = utc_naive_to_local_string(&new_slot.starts_at, trainer_tz);
+    let weekday: i64 = NaiveDate::parse_from_str(&local_new_start[..10], "%Y-%m-%d")
+        .map(|d| d.weekday().num_days_from_monday() as i64)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let duration_min: i64 = conn
+        .query_row(
+            "SELECT CAST(ROUND((julianday(replace(?2, 'T', ' ')) - julianday(replace(?1, 'T', ' '))) * 1440) AS INTEGER)",
+            (&new_slot.starts_at, &new_slot.ends_at),
+            |r| r.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    conn.execute(
+        "UPDATE recurring_bookings SET day_of_week = ?1, start_time = ?2, duration_min = ?3 WHERE id = ?4",
+        (weekday, &local_new_start[11..16], duration_min, recurring_id),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT b.id, b.slot_id, s.starts_at, s.ends_at, s.capacity, b.client_id, b.subscription_id
+             FROM slot_bookings b JOIN trainer_slots s ON s.id = b.slot_id
+             WHERE b.recurring_booking_id = ?1
+               AND b.status IN ('confirmed', 'pending_approval')
+               AND replace(s.starts_at, 'T', ' ') > datetime('now')",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([recurring_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+            ))
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    drop(stmt);
+    for (bid, _old_slot_id, starts, ends, capacity, client_id, sub_id) in rows {
+        if skip_ids.contains(&bid) {
+            continue;
+        }
+        let new_starts = shift_datetime(conn, &starts, delta_min)?;
+        let new_ends = shift_datetime(conn, &ends, delta_min)?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT s.id FROM trainer_slots s
+                 WHERE s.trainer_id = ?1 AND s.starts_at = ?2 AND s.ends_at = ?3 AND s.status = 'open'
+                   AND s.capacity > (SELECT COUNT(*) FROM slot_bookings b WHERE b.slot_id = s.id AND b.status = 'confirmed')
+                 ORDER BY s.id LIMIT 1",
+                (new_slot.trainer_id, &new_starts, &new_ends),
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let target_slot = match existing {
+            Some(id) => id,
+            None => {
+                conn.execute(
+                    "INSERT INTO trainer_slots (trainer_id, starts_at, ends_at, capacity) VALUES (?1, ?2, ?3, ?4)",
+                    (new_slot.trainer_id, &new_starts, &new_ends, capacity.max(1)),
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                conn.last_insert_rowid()
+            }
+        };
+        conn.execute(
+            "UPDATE slot_bookings SET status = 'canceled', cancel_reason = 'Rescheduled (series)', canceled_by = ?2 WHERE id = ?1",
+            (bid, actor_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        conn.execute(
+            "INSERT INTO slot_bookings (slot_id, client_id, subscription_id, status, reschedule_from_booking_id, reschedule_scope, recurring_booking_id)
+             VALUES (?1, ?2, ?3, 'confirmed', ?4, 'future', ?5)",
+            (target_slot, client_id, sub_id, bid, recurring_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    Ok(())
+}
+
+fn apply_series_cancel_future(
+    conn: &rusqlite::Connection,
+    recurring_id: i64,
+    actor_id: i64,
+    reason: Option<&str>,
+    late: bool,
+) -> Result<(), StatusCode> {
+    conn.execute(
+        "UPDATE recurring_bookings SET active = 0 WHERE id = ?1",
+        [recurring_id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    conn.execute(
+        "UPDATE slot_bookings SET status = 'canceled', cancel_reason = COALESCE(?1, cancel_reason),
+                canceled_by = ?2, late_cancel = ?3, cancel_scope = 'future'
+         WHERE recurring_booking_id = ?4 AND status IN ('pending_approval', 'confirmed', 'cancel_requested')
+           AND slot_id IN (SELECT id FROM trainer_slots WHERE replace(starts_at, 'T', ' ') > datetime('now'))",
+        (reason, actor_id, if late { 1 } else { 0 }, recurring_id),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(())
+}
+
+fn check_booking_entitlement(
+    conn: &rusqlite::Connection,
+    trainer_id: i64,
+    client_id: i64,
+    slot_starts_at: &str,
+) -> Result<Option<i64>, StatusCode> {
+    let active_plans: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM trainer_plans WHERE trainer_id = ?1 AND active = 1",
+            [trainer_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if active_plans == 0 {
+        return Ok(None);
+    }
+    let sub: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT id, sessions_per_week FROM subscriptions
+             WHERE trainer_id = ?1 AND client_id = ?2 AND status = 'active'
+               AND (ends_at IS NULL OR ends_at = '' OR ends_at >= date('now', 'localtime'))
+             ORDER BY id DESC LIMIT 1",
+            (trainer_id, client_id),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let Some((sub_id, per_week)) = sub else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if per_week <= 0 {
+        return Ok(Some(sub_id));
+    }
+    let tz = user_timezone(conn, trainer_id);
+    let local_start = utc_naive_to_local_string(slot_starts_at, tz);
+    let Ok(date) = NaiveDate::parse_from_str(&local_start[..10], "%Y-%m-%d") else {
+        return Ok(Some(sub_id));
+    };
+    let dow = date.weekday().num_days_from_monday() as i64;
+    let monday = date - chrono::Duration::days(dow);
+    let sunday_next = monday + chrono::Duration::days(7);
+    let week_start_utc = local_wall_to_utc_naive(&monday.format("%Y-%m-%d").to_string(), "00:00", tz)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let week_end_utc = local_wall_to_utc_naive(&sunday_next.format("%Y-%m-%d").to_string(), "00:00", tz)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let booked: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM slot_bookings b
+             JOIN trainer_slots s ON s.id = b.slot_id
+             WHERE b.client_id = ?1 AND s.trainer_id = ?2
+               AND b.status IN ('pending_approval', 'confirmed')
+               AND s.starts_at >= ?3 AND s.starts_at < ?4",
+            (client_id, trainer_id, &week_start_utc, &week_end_utc),
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if booked >= per_week {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(Some(sub_id))
+}
 
 async fn create_slot_booking(
     State(state): State<AppState>,
     Path(slot_id): Path<i64>,
     Json(payload): Json<CreateSlotBookingRequest>,
 ) -> Result<(StatusCode, Json<SlotBookingResponse>), StatusCode> {
+    let scope = match payload.scope.as_deref() {
+        None | Some("this") => "this",
+        Some("future") => "future",
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
     let mut conn = state.db.lock().await;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -4369,7 +14203,6 @@ async fn create_slot_booking(
     if slot.status != "open" {
         return Err(StatusCode::BAD_REQUEST);
     }
-
     let calendar_shared = require_active_link(&tx, slot.trainer_id, payload.client_id)?;
     check_subscription_for(&tx, payload.subscription_id, slot.trainer_id, payload.client_id)?;
 
@@ -4377,24 +14210,44 @@ async fn create_slot_booking(
     if !is_trainer_booking && !calendar_shared {
         return Err(StatusCode::FORBIDDEN);
     }
-    let status = if is_trainer_booking {
-        "confirmed"
-    } else {
-        "pending_approval"
-    };
-
-    if let Some(old_id) = payload.reschedule_from_booking_id {
-        let old: Option<(i64, i64, String, i64)> = tx
+    if !is_trainer_booking {
+        let slot_is_past: i64 = tx
             .query_row(
-                "SELECT b.client_id, b.slot_id, b.status, s.trainer_id
-                 FROM slot_bookings b JOIN trainer_slots s ON s.id = b.slot_id
-                 WHERE b.id = ?1",
+                "SELECT replace(?1, 'T', ' ') <= datetime('now')",
+                [&slot.starts_at],
+                |row| row.get(0),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if slot_is_past != 0 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if !is_trainer_booking && !within_advance_window(&tx, &slot.starts_at, slot.trainer_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut effective_subscription_id = payload.subscription_id;
+    if !is_trainer_booking && payload.reschedule_from_booking_id.is_none() {
+        if let Some(sub_id) =
+            check_booking_entitlement(&tx, slot.trainer_id, payload.client_id, &slot.starts_at)?
+        {
+            if effective_subscription_id.is_none() {
+                effective_subscription_id = Some(sub_id);
+            }
+        }
+    }
+
+    let mut old_info: Option<(i64, i64, Option<i64>, String, String)> = None;
+    if let Some(old_id) = payload.reschedule_from_booking_id {
+        let old: Option<(i64, i64, String, i64, Option<i64>, String, String)> = tx
+            .query_row(
+                "SELECT b.client_id, b.slot_id, b.status, s.trainer_id, b.recurring_booking_id, s.starts_at, s.ends_at
+                 FROM slot_bookings b JOIN trainer_slots s ON s.id = b.slot_id WHERE b.id = ?1",
                 [old_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
             )
             .optional()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let Some((old_client, old_slot, old_status, old_trainer)) = old else {
+        let Some((old_client, old_slot, old_status, old_trainer, rec_id, old_starts, old_ends)) = old else {
             return Err(StatusCode::NOT_FOUND);
         };
         if old_client != payload.client_id {
@@ -4409,7 +14262,22 @@ async fn create_slot_booking(
         if old_slot == slot_id {
             return Err(StatusCode::BAD_REQUEST);
         }
+        old_info = Some((old_slot, old_id, rec_id, old_starts, old_ends));
     }
+
+    let cutoff = trainer_cutoff_hours(&tx, slot.trainer_id);
+    let within_policy = match old_info.as_ref() {
+        Some((_, _, _, old_starts, _)) => hours_until_starts(&tx, old_starts) >= cutoff as f64,
+        None => true,
+    };
+    if old_info.is_some() && !is_trainer_booking && !within_policy {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let status = if is_trainer_booking || old_info.is_some() {
+        "confirmed"
+    } else {
+        "pending_approval"
+    };
 
     let duplicate: Option<i64> = tx
         .query_row(
@@ -4423,6 +14291,28 @@ async fn create_slot_booking(
         return Err(StatusCode::CONFLICT);
     }
 
+    let overlapping: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM slot_bookings b
+             JOIN trainer_slots s ON s.id = b.slot_id
+             WHERE b.client_id = ?1
+               AND b.status IN ('pending_approval', 'confirmed', 'cancel_requested')
+               AND (?2 IS NULL OR b.id != ?2)
+               AND replace(s.starts_at, 'T', ' ') < replace(?3, 'T', ' ')
+               AND replace(s.ends_at, 'T', ' ') > replace(?4, 'T', ' ')",
+            rusqlite::params![
+                payload.client_id,
+                payload.reschedule_from_booking_id,
+                &slot.ends_at,
+                &slot.starts_at
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if overlapping > 0 {
+        return Err(StatusCode::CONFLICT);
+    }
+
     let confirmed: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM slot_bookings WHERE slot_id = ?1 AND status = 'confirmed'",
@@ -4433,26 +14323,36 @@ async fn create_slot_booking(
     if confirmed >= slot.capacity {
         return Err(StatusCode::CONFLICT);
     }
-
+    let recurring_id = old_info.as_ref().and_then(|x| x.2);
     tx.execute(
-        "INSERT INTO slot_bookings (slot_id, client_id, subscription_id, status, reschedule_from_booking_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO slot_bookings (slot_id, client_id, subscription_id, status, reschedule_from_booking_id, reschedule_scope, recurring_booking_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         (
             slot_id,
             payload.client_id,
-            payload.subscription_id,
+            effective_subscription_id,
             status,
             payload.reschedule_from_booking_id,
+            if old_info.is_some() { scope } else { "this" },
+            recurring_id,
         ),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let booking_id = tx.last_insert_rowid();
 
-    // Trainer moving a client directly: free the old spot right away.
-    if is_trainer_booking {
-        if let Some(old_id) = payload.reschedule_from_booking_id {
+    let actor_id = payload.booked_by.unwrap_or(payload.client_id);
+    let moved_immediately = old_info.is_some() && (is_trainer_booking || within_policy);
+    if moved_immediately {
+        if let Some((old_slot_id, old_id, rec_id, _, _)) = old_info.as_ref() {
+            if scope == "future" {
+                if let Some(rec_id) = rec_id {
+                    let old_slot_row = load_slot(&tx, *old_slot_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+                    apply_series_reschedule(&tx, *rec_id, &old_slot_row, &slot, &[*old_id, booking_id], actor_id)?;
+                }
+            }
             tx.execute(
-                "UPDATE slot_bookings SET status = 'canceled' WHERE id = ?1",
-                [old_id],
+                "UPDATE slot_bookings SET status = 'canceled', cancel_reason = 'Rescheduled', canceled_by = ?2, late_cancel = 0 WHERE id = ?1 AND status = 'confirmed'",
+                (*old_id, actor_id),
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
@@ -4460,6 +14360,87 @@ async fn create_slot_booking(
 
     let created = load_slot_booking(&tx, booking_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let slot_time = slot.starts_at.replace('T', " ");
+    let ws = shared_workspace_id(&conn, slot.trainer_id, payload.client_id).ok().flatten();
+    let client_name = user_name(&conn, payload.client_id);
+    let trainer_name = user_name(&conn, slot.trainer_id);
+    let scope_note = if scope == "future" { " (all future sessions)" } else { "" };
+    if let Some((_, _, _, old_starts, _)) = &old_info {
+        let old_time = old_starts.replace('T', " ");
+        if is_trainer_booking {
+            notify_user(
+                &state,
+                &conn,
+                payload.client_id,
+                Some(slot.trainer_id),
+                ws,
+                None,
+                "booking_rescheduled",
+                &format!("{} moved your session", trainer_name),
+                &format!("{} → {}{}", old_time, slot_time, scope_note),
+            );
+        } else if within_policy {
+            notify_user(
+                &state,
+                &conn,
+                slot.trainer_id,
+                Some(payload.client_id),
+                ws,
+                None,
+                "booking_rescheduled",
+                &format!("{} rescheduled a session", client_name),
+                &format!("{} → {}{}", old_time, slot_time, scope_note),
+            );
+            notify_user(
+                &state,
+                &conn,
+                payload.client_id,
+                None,
+                ws,
+                None,
+                "booking_rescheduled",
+                "Session rescheduled",
+                &format!("{} → {} with {}", old_time, slot_time, trainer_name),
+            );
+        } else {
+            notify_user(
+                &state,
+                &conn,
+                slot.trainer_id,
+                Some(payload.client_id),
+                ws,
+                None,
+                "reschedule_request",
+                "Reschedule request",
+                &format!("{} requested {} → {}{}", client_name, old_time, slot_time, scope_note),
+            );
+        }
+    } else if is_trainer_booking {
+        notify_user(
+            &state,
+            &conn,
+            payload.client_id,
+            Some(slot.trainer_id),
+            ws,
+            None,
+            "booking_confirmed",
+            "Session booked",
+            &format!("{} booked your session for {}", trainer_name, slot_time),
+        );
+    } else {
+        notify_user(
+            &state,
+            &conn,
+            slot.trainer_id,
+            Some(payload.client_id),
+            ws,
+            None,
+            "booking_request",
+            "Booking request",
+            &format!("{} requested a session for {}", client_name, slot_time),
+        );
+    }
 
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -4472,7 +14453,12 @@ async fn update_booking(
     if payload.action != "approve" && payload.action != "decline" && payload.action != "cancel" {
         return Err(StatusCode::BAD_REQUEST);
     }
-
+    let scope = match payload.scope.as_deref() {
+        None | Some("this") => "this",
+        Some("future") => "future",
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let reason = clean_opt(payload.reason.clone());
     let mut conn = state.db.lock().await;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -4480,72 +14466,334 @@ async fn update_booking(
 
     let booking = load_slot_booking(&tx, booking_id)?.ok_or(StatusCode::NOT_FOUND)?;
     let slot = load_slot(&tx, booking.slot_id)?.ok_or(StatusCode::NOT_FOUND)?;
+    let original_status = booking.status.clone();
+    let mut old_time_opt: Option<String> = None;
+    let mut result_kind = String::new();
+    let mut late_flag = false;
+    let mut scope_used = scope.to_string();
 
     match payload.action.as_str() {
         "approve" => {
             if payload.actor_id != slot.trainer_id {
                 return Err(StatusCode::FORBIDDEN);
             }
-            if booking.status != "pending_approval" {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            if slot.status != "open" {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            let confirmed: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM slot_bookings WHERE slot_id = ?1 AND status = 'confirmed'",
-                    [slot.id],
-                    |row| row.get(0),
-                )
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            if confirmed >= slot.capacity {
-                return Err(StatusCode::CONFLICT);
-            }
-            tx.execute(
-                "UPDATE slot_bookings SET status = 'confirmed' WHERE id = ?1",
-                [booking_id],
-            )
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-            if let Some(old_id) = booking.reschedule_from_booking_id {
+            if original_status == "pending_approval" {
+                if slot.status != "open" {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                let confirmed: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM slot_bookings WHERE slot_id = ?1 AND status = 'confirmed'",
+                        [slot.id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if confirmed >= slot.capacity {
+                    return Err(StatusCode::CONFLICT);
+                }
                 tx.execute(
-                    "UPDATE slot_bookings SET status = 'canceled' WHERE id = ?1 AND status = 'confirmed'",
-                    [old_id],
+                    "UPDATE slot_bookings SET status = 'confirmed' WHERE id = ?1",
+                    [booking_id],
                 )
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if let Some(old_id) = booking.reschedule_from_booking_id {
+                    let old: Option<(String, Option<i64>, String)> = tx
+                        .query_row(
+                            "SELECT b.status, b.recurring_booking_id, s.starts_at FROM slot_bookings b JOIN trainer_slots s ON s.id = b.slot_id WHERE b.id = ?1",
+                            [old_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    if let Some((old_status, rec_id, old_starts)) = old {
+                        old_time_opt = Some(old_starts.replace('T', " "));
+                        if booking.reschedule_scope == "future" {
+                            if let (Some(rec_id), Some(old_slot_id)) = (rec_id, {
+                                tx.query_row("SELECT slot_id FROM slot_bookings WHERE id = ?1", [old_id], |r| r.get::<_, i64>(0)).optional().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                            }) {
+                                if let Some(old_slot_row) = load_slot(&tx, old_slot_id)? {
+                                    apply_series_reschedule(&tx, rec_id, &old_slot_row, &slot, &[old_id, booking_id], payload.actor_id)?;
+                                }
+                            }
+                        }
+                        tx.execute(
+                            "UPDATE slot_bookings SET status = 'canceled', cancel_reason = 'Rescheduled', canceled_by = ?2, late_cancel = 0 WHERE id = ?1 AND status = ?3",
+                            (old_id, payload.actor_id, &old_status),
+                        )
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    }
+                    result_kind = "reschedule_approved".to_string();
+                } else {
+                    result_kind = "approved".to_string();
+                }
+            } else if original_status == "cancel_requested" {
+                late_flag = booking.late_cancel;
+                if booking.cancel_scope == "future" {
+                    if let Some(rec_id) = booking.recurring_booking_id {
+                        apply_series_cancel_future(&tx, rec_id, booking.canceled_by.unwrap_or(payload.actor_id), booking.cancel_reason.as_deref(), true)?;
+                    }
+                }
+                tx.execute(
+                    "UPDATE slot_bookings SET status = 'canceled' WHERE id = ?1",
+                    [booking_id],
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                result_kind = "cancel_approved".to_string();
+            } else {
+                return Err(StatusCode::BAD_REQUEST);
             }
         }
         "decline" => {
             if payload.actor_id != slot.trainer_id {
                 return Err(StatusCode::FORBIDDEN);
             }
-            if booking.status != "pending_approval" {
+            if original_status == "pending_approval" {
+                tx.execute(
+                    "UPDATE slot_bookings SET status = 'declined' WHERE id = ?1",
+                    [booking_id],
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if let Some(old_id) = booking.reschedule_from_booking_id {
+                    if let Some(old_starts) = tx
+                        .query_row(
+                            "SELECT s.starts_at FROM slot_bookings b JOIN trainer_slots s ON s.id = b.slot_id WHERE b.id = ?1",
+                            [old_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    {
+                        old_time_opt = Some(old_starts.replace('T', " "));
+                    }
+                    result_kind = "reschedule_declined".to_string();
+                } else {
+                    result_kind = "declined".to_string();
+                }
+            } else if original_status == "cancel_requested" {
+                late_flag = true;
+                tx.execute(
+                    "UPDATE slot_bookings SET status = 'confirmed', cancel_reason = NULL, canceled_by = NULL, late_cancel = 0, cancel_scope = 'this' WHERE id = ?1",
+                    [booking_id],
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                result_kind = "cancel_declined".to_string();
+            } else {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            tx.execute(
-                "UPDATE slot_bookings SET status = 'declined' WHERE id = ?1",
-                [booking_id],
-            )
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
         _ => {
             if payload.actor_id != booking.client_id && payload.actor_id != slot.trainer_id {
                 return Err(StatusCode::FORBIDDEN);
             }
-            if booking.status != "pending_approval" && booking.status != "confirmed" {
-                return Err(StatusCode::BAD_REQUEST);
+            if payload.actor_id == slot.trainer_id {
+                if !matches!(original_status.as_str(), "pending_approval" | "confirmed" | "cancel_requested") {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                if scope == "future" {
+                    if let Some(rec_id) = booking.recurring_booking_id {
+                        apply_series_cancel_future(&tx, rec_id, payload.actor_id, reason.as_deref(), false)?;
+                    }
+                }
+                tx.execute(
+                    "UPDATE slot_bookings SET status = 'canceled', cancel_reason = ?2, canceled_by = ?3, late_cancel = 0, cancel_scope = ?4 WHERE id = ?1",
+                    (booking_id, &reason, payload.actor_id, scope),
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                result_kind = "canceled_by_trainer".to_string();
+                scope_used = scope.to_string();
+            } else {
+                if original_status != "pending_approval" && original_status != "confirmed" {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                if original_status == "pending_approval" {
+                    if scope == "future" {
+                        if let Some(rec_id) = booking.recurring_booking_id {
+                            apply_series_cancel_future(&tx, rec_id, payload.actor_id, reason.as_deref(), false)?;
+                        }
+                    }
+                    tx.execute(
+                        "UPDATE slot_bookings SET status = 'canceled', cancel_reason = ?2, canceled_by = ?3, late_cancel = 0, cancel_scope = ?4 WHERE id = ?1",
+                        (booking_id, &reason, payload.actor_id, scope),
+                    )
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    result_kind = "canceled_by_client".to_string();
+                    scope_used = scope.to_string();
+                } else {
+                    let cutoff = trainer_cutoff_hours(&tx, slot.trainer_id);
+                    let within = hours_until_starts(&tx, &slot.starts_at) >= cutoff as f64;
+                    if !within {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    if scope == "future" {
+                        if let Some(rec_id) = booking.recurring_booking_id {
+                            apply_series_cancel_future(&tx, rec_id, payload.actor_id, reason.as_deref(), false)?;
+                        }
+                    }
+                    tx.execute(
+                        "UPDATE slot_bookings SET status = 'canceled', cancel_reason = ?2, canceled_by = ?3, late_cancel = 0, cancel_scope = ?4 WHERE id = ?1",
+                        (booking_id, &reason, payload.actor_id, scope),
+                    )
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    result_kind = "canceled_by_client".to_string();
+                    scope_used = scope.to_string();
+                }
             }
-            tx.execute(
-                "UPDATE slot_bookings SET status = 'canceled' WHERE id = ?1",
-                [booking_id],
-            )
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
     }
 
     let updated = load_slot_booking(&tx, booking_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let slot_time = slot.starts_at.replace('T', " ");
+    let new_time = updated
+        .reschedule_from_starts_at
+        .as_deref()
+        .map(|s| s.replace('T', " "))
+        .unwrap_or_else(|| slot_time.clone());
+    let _ = new_time;
+    let ws = shared_workspace_id(&conn, slot.trainer_id, booking.client_id).ok().flatten();
+    let client_name = user_name(&conn, booking.client_id);
+    let trainer_name = user_name(&conn, slot.trainer_id);
+    let reason_text = booking
+        .cancel_reason
+        .as_deref()
+        .map(|r| format!(" Reason: {}", r))
+        .unwrap_or_default();
+    let scope_text = if scope_used == "future" { " (all future sessions)" } else { "" };
+    match result_kind.as_str() {
+        "approved" => {
+            notify_user(
+                &state,
+                &conn,
+                booking.client_id,
+                Some(slot.trainer_id),
+                ws,
+                None,
+                "booking_approved",
+                "Booking approved",
+                &format!("{} approved your session for {}", trainer_name, slot_time),
+            );
+        }
+        "declined" => {
+            notify_user(
+                &state,
+                &conn,
+                booking.client_id,
+                Some(slot.trainer_id),
+                ws,
+                None,
+                "booking_declined",
+                "Booking declined",
+                &format!("{} declined your request for {}", trainer_name, slot_time),
+            );
+        }
+        "reschedule_approved" => {
+            let old_time = old_time_opt.unwrap_or_else(|| "original time".to_string());
+            notify_user(
+                &state,
+                &conn,
+                booking.client_id,
+                Some(slot.trainer_id),
+                ws,
+                None,
+                "booking_rescheduled",
+                "Reschedule approved",
+                &format!("{} moved your session {} → {}{}", trainer_name, old_time, slot_time, scope_text),
+            );
+        }
+        "reschedule_declined" => {
+            let old_time = old_time_opt.unwrap_or_else(|| "original time".to_string());
+            notify_user(
+                &state,
+                &conn,
+                booking.client_id,
+                Some(slot.trainer_id),
+                ws,
+                None,
+                "reschedule_declined",
+                "Reschedule declined",
+                &format!("{} declined the move to {}; original session {} remains.", trainer_name, slot_time, old_time),
+            );
+        }
+        "cancel_approved" => {
+            notify_user(
+                &state,
+                &conn,
+                booking.client_id,
+                Some(slot.trainer_id),
+                ws,
+                None,
+                "cancel_approved",
+                "Cancellation approved",
+                &format!("{} approved your late cancellation for {}{}", trainer_name, slot_time, scope_text),
+            );
+        }
+        "cancel_declined" => {
+            notify_user(
+                &state,
+                &conn,
+                booking.client_id,
+                Some(slot.trainer_id),
+                ws,
+                None,
+                "cancel_declined",
+                "Cancellation declined",
+                &format!("{} declined your cancellation — session {} remains confirmed.", trainer_name, slot_time),
+            );
+        }
+        "canceled_by_trainer" => {
+            notify_user(
+                &state,
+                &conn,
+                booking.client_id,
+                Some(slot.trainer_id),
+                ws,
+                None,
+                "booking_canceled",
+                "Session canceled by trainer",
+                &format!("{} canceled your session {}{}{}", trainer_name, slot_time, scope_text, reason_text),
+            );
+        }
+        "canceled_by_client" => {
+            notify_user(
+                &state,
+                &conn,
+                slot.trainer_id,
+                Some(booking.client_id),
+                ws,
+                None,
+                "booking_canceled",
+                "Session canceled",
+                &format!("{} canceled the session {}{}{}", client_name, slot_time, scope_text, reason_text),
+            );
+        }
+        "cancel_requested" => {
+            let _ = late_flag;
+            notify_user(
+                &state,
+                &conn,
+                slot.trainer_id,
+                Some(booking.client_id),
+                ws,
+                None,
+                "cancel_request",
+                "Late cancellation request",
+                &format!("{} requested to cancel {}{}{}", client_name, slot_time, scope_text, reason_text),
+            );
+            notify_user(
+                &state,
+                &conn,
+                booking.client_id,
+                None,
+                ws,
+                None,
+                "cancel_requested",
+                "Cancellation requested",
+                &format!("Your late cancellation request for {} was sent to {} for approval.", slot_time, trainer_name),
+            );
+        }
+        _ => {}
+    }
     Ok(Json(updated))
 }
 
@@ -4553,7 +14801,7 @@ async fn update_booking(
 // Exercise library & recovery check
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct ExerciseResponse {
     id: i64,
     name: String,
@@ -4561,12 +14809,20 @@ struct ExerciseResponse {
     equipment: Option<String>,
     is_custom: bool,
     created_at: String,
+    description: String,
+    cues: String,
+    keywords: String,
+    secondary_muscles: String,
+    created_by: Option<i64>,
+    is_favorite: bool,
 }
 
 #[derive(Deserialize)]
 struct ListExercisesQuery {
     muscle_group: Option<String>,
     q: Option<String>,
+    equipment: Option<String>,
+    favorites: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -4574,6 +14830,65 @@ struct CreateExerciseRequest {
     name: String,
     muscle_group: String,
     equipment: Option<String>,
+    description: Option<String>,
+    cues: Option<String>,
+    keywords: Option<String>,
+    secondary_muscles: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateExerciseRequest {
+    name: Option<String>,
+    muscle_group: Option<String>,
+    equipment: Option<String>,
+    description: Option<String>,
+    cues: Option<String>,
+    keywords: Option<String>,
+    secondary_muscles: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FavoriteResponse {
+    favorite: bool,
+}
+
+#[derive(Serialize)]
+struct ExerciseRecentSession {
+    session_id: i64,
+    session_date: String,
+    title: String,
+}
+
+#[derive(Serialize)]
+struct ExerciseHistoryResponse {
+    total_sessions: i64,
+    last_performed: Option<String>,
+    best_weight: Option<f64>,
+    best_weight_unit: String,
+    best_weight_reps: Option<i64>,
+    best_weight_date: Option<String>,
+    recent_sessions: Vec<ExerciseRecentSession>,
+}
+
+#[derive(Serialize)]
+struct ExerciseMediaRow {
+    id: i64,
+    kind: String,
+    url: String,
+    thumbnail_url: Option<String>,
+    source: String,
+    license: String,
+    attribution: String,
+    demo_only: bool,
+    sort_order: i64,
+}
+
+#[derive(Serialize)]
+struct ExerciseDetailResponse {
+    #[serde(flatten)]
+    exercise: ExerciseResponse,
+    history: ExerciseHistoryResponse,
+    media: Vec<ExerciseMediaRow>,
 }
 
 #[derive(Deserialize)]
@@ -4591,6 +14906,8 @@ struct RecoveryCheckResponse {
     warning: Option<String>,
 }
 
+const EXERCISE_COLUMNS: &str = "e.id, e.name, e.muscle_group, e.equipment, e.is_custom, e.created_at, e.description, e.cues, e.keywords, e.secondary_muscles, e.created_by, CASE WHEN f.exercise_id IS NOT NULL THEN 1 ELSE 0 END";
+
 fn exercise_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExerciseResponse> {
     Ok(ExerciseResponse {
         id: row.get(0)?,
@@ -4599,13 +14916,107 @@ fn exercise_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExerciseRespon
         equipment: row.get(3)?,
         is_custom: row.get::<_, i64>(4)? != 0,
         created_at: row.get(5)?,
+        description: row.get(6)?,
+        cues: row.get(7)?,
+        keywords: row.get(8)?,
+        secondary_muscles: row.get(9)?,
+        created_by: row.get(10)?,
+        is_favorite: row.get::<_, i64>(11)? != 0,
     })
 }
 
-const EXERCISE_COLUMNS: &str = "id, name, muscle_group, equipment, is_custom, created_at";
+fn normalize_text_field(value: Option<String>) -> Option<String> {
+    value.map(|s| s.trim().to_string())
+}
+
+fn query_search_tokens(query: &str) -> Vec<String> {
+    query
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect()
+}
+
+fn exercise_matches_search(
+    ex: &ExerciseResponse,
+    aliases: &[String],
+    tokens: &[String],
+) -> Option<u32> {
+    if tokens.is_empty() {
+        return Some(0);
+    }
+    let name_tokens: Vec<String> = ex
+        .name
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect();
+    let name_join = name_tokens.join(" ");
+    let query_join = tokens.join(" ");
+    let mut parts = vec![
+        ex.name.clone(),
+        ex.muscle_group.clone(),
+        ex.equipment.clone().unwrap_or_default(),
+        ex.description.clone(),
+        ex.cues.clone(),
+        ex.keywords.clone(),
+        ex.secondary_muscles.clone(),
+    ];
+    parts.extend(aliases.iter().cloned());
+    if let Some(eq) = ex.equipment.as_deref() {
+        match eq.to_lowercase().as_str() {
+            "dumbbell" => parts.push("db dumbbells".to_string()),
+            "barbell" => parts.push("bb barbells".to_string()),
+            "kettlebell" => parts.push("kb kettlebells kettle bell".to_string()),
+            "bodyweight" => parts.push("bw".to_string()),
+            _ => {}
+        }
+    }
+    let haystack = parts.join(" ").to_lowercase();
+    if !tokens.iter().all(|t| haystack.contains(t)) {
+        return None;
+    }
+    let alias_blob = aliases.join(" ").to_lowercase();
+    let keyword_blob = format!(
+        "{} {} {}",
+        ex.keywords.to_lowercase(),
+        ex.secondary_muscles.to_lowercase(),
+        ex.equipment.clone().unwrap_or_default().to_lowercase()
+    );
+    let context_blob = format!(
+        "{} {} {}",
+        ex.description.to_lowercase(),
+        ex.cues.to_lowercase(),
+        ex.muscle_group.to_lowercase()
+    );
+    let mut score: u32 = 100;
+    if name_join == query_join {
+        score = 1000;
+    } else if name_join.starts_with(&query_join) {
+        score = 850;
+    } else if name_join.contains(&query_join) {
+        score = 800;
+    } else if tokens.iter().all(|t| name_join.contains(t)) {
+        score = 700;
+    } else if tokens.iter().all(|t| alias_blob.contains(t)) {
+        score = 500;
+    } else if tokens.iter().all(|t| keyword_blob.contains(t)) {
+        score = 400;
+    } else if tokens.iter().all(|t| context_blob.contains(t)) {
+        score = 300;
+    }
+    let name_hits = tokens.iter().filter(|t| name_join.contains(*t)).count() as u32;
+    score += name_hits * 15;
+    let extra_tokens = name_tokens.len().saturating_sub(tokens.len()) as u32;
+    score = score.saturating_sub(extra_tokens.min(30));
+    Some(score)
+}
 
 async fn list_exercises(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<ListExercisesQuery>,
 ) -> Result<Json<Vec<ExerciseResponse>>, StatusCode> {
     let muscle_group = query
@@ -4619,36 +15030,107 @@ async fn list_exercises(
             return Err(StatusCode::BAD_REQUEST);
         }
     }
-    let q = query
-        .q
+    let equipment = query
+        .equipment
         .as_deref()
         .map(str::trim)
-        .filter(|q| !q.is_empty())
+        .filter(|e| !e.is_empty())
         .map(str::to_lowercase);
+    let favorites_only = query.favorites.unwrap_or(false);
+    let search_tokens = query
+        .q
+        .as_deref()
+        .map(query_search_tokens)
+        .unwrap_or_default();
 
     let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {EXERCISE_COLUMNS} FROM exercises
-             WHERE (?1 IS NULL OR muscle_group = ?1)
-               AND (?2 IS NULL OR instr(lower(name), ?2) > 0)
-             ORDER BY muscle_group, name COLLATE NOCASE"
+            "SELECT {EXERCISE_COLUMNS}
+             FROM exercises e
+             LEFT JOIN user_exercise_favorites f
+               ON f.exercise_id = e.id AND f.user_id = ?1
+             WHERE (?2 IS NULL OR e.muscle_group = ?2)
+               AND (?3 IS NULL OR LOWER(COALESCE(e.equipment, '')) = ?3)
+               AND (?4 = 0 OR f.exercise_id IS NOT NULL)
+             ORDER BY e.muscle_group, e.name COLLATE NOCASE"
         ))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let exercises = stmt
-        .query_map((muscle_group.as_deref(), q.as_deref()), exercise_from_row)
+    let mut exercises = stmt
+        .query_map(
+            (
+                authed.id,
+                muscle_group.as_deref(),
+                equipment.as_deref(),
+                if favorites_only { 1 } else { 0 },
+            ),
+            exercise_from_row,
+        )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    if !search_tokens.is_empty() {
+        let mut alias_map: std::collections::HashMap<i64, Vec<String>> =
+            std::collections::HashMap::new();
+        {
+            let mut alias_stmt = conn
+                .prepare("SELECT exercise_id, alias FROM exercise_aliases")
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let rows = alias_stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            for row in rows {
+                let (eid, alias) = row.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                alias_map.entry(eid).or_default().push(alias);
+            }
+        }
+        let empty: Vec<String> = Vec::new();
+        let mut scored: Vec<(u32, ExerciseResponse)> = exercises
+            .into_iter()
+            .filter_map(|ex| {
+                let aliases = alias_map.get(&ex.id).unwrap_or(&empty);
+                exercise_matches_search(&ex, aliases, &search_tokens).map(|s| (s, ex))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.muscle_group.cmp(&b.1.muscle_group))
+                .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+        });
+        exercises = scored.into_iter().map(|(_, ex)| ex).collect();
+    }
+
     Ok(Json(exercises))
+}
+
+fn load_exercise_response(
+    conn: &rusqlite::Connection,
+    user_id: i64,
+    exercise_id: i64,
+) -> Result<Option<ExerciseResponse>, StatusCode> {
+    conn.query_row(
+        &format!(
+            "SELECT {EXERCISE_COLUMNS}
+             FROM exercises e
+             LEFT JOIN user_exercise_favorites f
+               ON f.exercise_id = e.id AND f.user_id = ?2
+             WHERE e.id = ?1"
+        ),
+        (exercise_id, user_id),
+        exercise_from_row,
+    )
+    .optional()
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn create_exercise(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<CreateExerciseRequest>,
 ) -> Result<(StatusCode, Json<ExerciseResponse>), StatusCode> {
-    let name = payload.name.trim();
+    let name = payload.name.trim().to_string();
     let muscle_group = payload.muscle_group.trim().to_lowercase();
     if name.is_empty() || !is_valid_muscle_group(&muscle_group) {
         return Err(StatusCode::BAD_REQUEST);
@@ -4659,18 +15141,33 @@ async fn create_exercise(
         .map(str::trim)
         .filter(|e| !e.is_empty())
         .map(str::to_lowercase);
+    let description = normalize_text_field(payload.description).unwrap_or_default();
+    let cues = normalize_text_field(payload.cues).unwrap_or_default();
+    let keywords = normalize_text_field(payload.keywords).unwrap_or_default();
+    let secondary_muscles = normalize_text_field(payload.secondary_muscles).unwrap_or_default();
 
     let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
 
-    // Case-insensitive duplicate check (the UNIQUE COLLATE NOCASE constraint is
-    // the final guard against races).
-    if find_exercise_by_name(&conn, name)?.is_some() {
+    // Duplicate check: exact name, aliases, and normalized/compact keys.
+    if find_exercise_by_name(&conn, &name)?.is_some() {
         return Err(StatusCode::CONFLICT);
     }
 
     if let Err(err) = conn.execute(
-        "INSERT INTO exercises (name, muscle_group, equipment, is_custom) VALUES (?1, ?2, ?3, 1)",
-        (name, &muscle_group, equipment.as_deref()),
+        "INSERT INTO exercises
+            (name, muscle_group, equipment, is_custom, description, cues, keywords, secondary_muscles, created_by)
+         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8)",
+        (
+            &name,
+            &muscle_group,
+            equipment.as_deref(),
+            &description,
+            &cues,
+            &keywords,
+            &secondary_muscles,
+            authed.id,
+        ),
     ) {
         return Err(if is_constraint_violation(&err) {
             StatusCode::CONFLICT
@@ -4680,15 +15177,306 @@ async fn create_exercise(
     }
 
     let id = conn.last_insert_rowid();
-    let created = conn
-        .query_row(
-            &format!("SELECT {EXERCISE_COLUMNS} FROM exercises WHERE id = ?1"),
-            [id],
-            exercise_from_row,
-        )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
+    let created = load_exercise_response(&conn, authed.id, id)?
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn get_exercise(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(exercise_id): Path<i64>,
+) -> Result<Json<ExerciseDetailResponse>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let exercise = load_exercise_response(&conn, authed.id, exercise_id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Exercise not found"))?;
+
+    let preferred_unit: String = conn
+        .query_row(
+            "SELECT default_weight_unit FROM users WHERE id = ?1",
+            [authed.id],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "lb".to_string());
+    let preferred_unit = if preferred_unit == "kg" { "kg" } else { "lb" };
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.id, COALESCE(NULLIF(s.session_date, ''), substr(s.created_at, 1, 10)),
+                    s.title, b.weight_unit, st.weight, st.reps, st.completed
+             FROM sets st
+             JOIN blocks b ON b.id = st.block_id
+             JOIN sessions s ON s.id = b.session_id
+             WHERE s.user_id = ?1 AND s.archived_at IS NULL AND b.archived_at IS NULL
+               AND (b.exercise_id = ?2 OR LOWER(b.exercise_name) = LOWER(?3))
+             ORDER BY s.session_date DESC, s.id DESC, st.set_number ASC",
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let rows = stmt
+        .query_map(
+            (authed.id, exercise_id, &exercise.name),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<f64>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, i64>(6)? != 0,
+                ))
+            },
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+
+    let mut seen_sessions: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut recent_sessions: Vec<ExerciseRecentSession> = Vec::new();
+    let mut best_weight: Option<f64> = None;
+    let mut best_weight_reps: Option<i64> = None;
+    let mut best_weight_date: Option<String> = None;
+    for (sid, date, title, set_unit, weight, reps, completed) in rows {
+        if seen_sessions.insert(sid) {
+            if recent_sessions.len() < 5 {
+                recent_sessions.push(ExerciseRecentSession {
+                    session_id: sid,
+                    session_date: date.clone(),
+                    title,
+                });
+            }
+        }
+        let Some(w) = weight else { continue };
+        if !completed && reps.is_none() {
+            continue;
+        }
+        let converted = if preferred_unit == "lb" && set_unit == "kg" {
+            w * 2.204_622_621_848_758_6
+        } else if preferred_unit == "kg" && set_unit == "lb" {
+            w / 2.204_622_621_848_758_6
+        } else {
+            w
+        };
+        let better = match best_weight {
+            None => true,
+            Some(best) => converted > best,
+        };
+        if better {
+            best_weight = Some((converted * 100.0).round() / 100.0);
+            best_weight_reps = reps;
+            best_weight_date = Some(date);
+        }
+    }
+    let total_sessions = seen_sessions.len() as i64;
+    let last_performed = recent_sessions.first().map(|s| s.session_date.clone());
+
+    let media = {
+        let mut mstmt = conn
+            .prepare(
+                "SELECT id, kind, url, thumbnail_url, source, license, attribution, demo_only, sort_order
+                 FROM exercise_media WHERE exercise_id = ?1 ORDER BY sort_order, id",
+            )
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        let rows = mstmt
+            .query_map([exercise_id], |r| {
+                Ok(ExerciseMediaRow {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    url: r.get(2)?,
+                    thumbnail_url: r.get(3)?,
+                    source: r.get(4)?,
+                    license: r.get(5)?,
+                    attribution: r.get(6)?,
+                    demo_only: r.get::<_, i64>(7)? != 0,
+                    sort_order: r.get(8)?,
+                })
+            })
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+    };
+
+    Ok(Json(ExerciseDetailResponse {
+        exercise,
+        history: ExerciseHistoryResponse {
+            total_sessions,
+            last_performed,
+            best_weight,
+            best_weight_unit: preferred_unit.to_string(),
+            best_weight_reps,
+            best_weight_date,
+            recent_sessions,
+        },
+        media,
+    }))
+}
+
+async fn update_exercise(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(exercise_id): Path<i64>,
+    Json(payload): Json<UpdateExerciseRequest>,
+) -> Result<Json<ExerciseResponse>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let existing: Option<(String, String, Option<String>, i64, Option<i64>)> = conn
+        .query_row(
+            "SELECT name, muscle_group, equipment, is_custom, created_by FROM exercises WHERE id = ?1",
+            [exercise_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let Some((name, muscle_group, equipment, is_custom, created_by)) = existing else {
+        return Err(api_error(StatusCode::NOT_FOUND, "Exercise not found"));
+    };
+    if is_custom == 0 || created_by != Some(authed.id) {
+        return Err(api_error(StatusCode::FORBIDDEN, "You can only edit your own custom exercises"));
+    }
+
+    let mut new_name = name.clone();
+    if let Some(n) = payload.name.as_deref().map(str::trim) {
+        if n.is_empty() {
+            return Err(api_error(StatusCode::BAD_REQUEST, "Name cannot be empty"));
+        }
+        if !n.eq_ignore_ascii_case(&name) {
+            if let Some((other_id, _, _)) = find_exercise_by_name(&conn, n)
+                .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+            {
+                if other_id != exercise_id {
+                    return Err(api_error(StatusCode::CONFLICT, "An exercise with that name already exists"));
+                }
+            }
+        }
+        new_name = n.to_string();
+    }
+    let mut new_muscle = muscle_group.clone();
+    if let Some(m) = payload.muscle_group.as_deref().map(str::trim) {
+        let m = m.to_lowercase();
+        if !is_valid_muscle_group(&m) {
+            return Err(api_error(StatusCode::BAD_REQUEST, "Invalid muscle group"));
+        }
+        new_muscle = m;
+    }
+    let new_equipment = if let Some(eq) = payload.equipment {
+        let trimmed = eq.trim().to_lowercase();
+        if trimmed.is_empty() { None } else { Some(trimmed) }
+    } else {
+        equipment
+    };
+    let description = payload.description;
+    let cues = payload.cues;
+    let keywords = payload.keywords;
+    let secondary_muscles = payload.secondary_muscles;
+    conn.execute(
+        "UPDATE exercises SET
+            name = ?1, muscle_group = ?2, equipment = ?3,
+            description = COALESCE(?4, description),
+            cues = COALESCE(?5, cues),
+            keywords = COALESCE(?6, keywords),
+            secondary_muscles = COALESCE(?7, secondary_muscles)
+         WHERE id = ?8",
+        rusqlite::params![
+            &new_name,
+            &new_muscle,
+            new_equipment.as_deref(),
+            description.map(|s| s.trim().to_string()),
+            cues.map(|s| s.trim().to_string()),
+            keywords.map(|s| s.trim().to_string()),
+            secondary_muscles.map(|s| s.trim().to_string()),
+            exercise_id,
+        ],
+    )
+    .map_err(|err| {
+        if is_constraint_violation(&err) {
+            api_error(StatusCode::CONFLICT, "An exercise with that name already exists")
+        } else {
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+        }
+    })?;
+    let updated = load_exercise_response(&conn, authed.id, exercise_id)
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .ok_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    Ok(Json(updated))
+}
+
+async fn delete_exercise(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(exercise_id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let existing: Option<(i64, Option<i64>)> = conn
+        .query_row(
+            "SELECT is_custom, created_by FROM exercises WHERE id = ?1",
+            [exercise_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    let Some((is_custom, created_by)) = existing else {
+        return Err(api_error(StatusCode::NOT_FOUND, "Exercise not found"));
+    };
+    if is_custom == 0 || created_by != Some(authed.id) {
+        return Err(api_error(StatusCode::FORBIDDEN, "You can only delete your own custom exercises"));
+    }
+    conn.execute("UPDATE blocks SET exercise_id = NULL WHERE exercise_id = ?1", [exercise_id])
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    conn.execute("UPDATE template_blocks SET exercise_id = NULL WHERE exercise_id = ?1", [exercise_id])
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    conn.execute("UPDATE client_goals SET exercise_id = NULL WHERE exercise_id = ?1", [exercise_id])
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    conn.execute("DELETE FROM exercises WHERE id = ?1", [exercise_id])
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn toggle_exercise_favorite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(exercise_id): Path<i64>,
+) -> Result<Json<FavoriteResponse>, ApiError> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)
+        .map_err(|_| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let exists = conn
+        .query_row("SELECT 1 FROM exercises WHERE id = ?1", [exercise_id], |_| Ok(()))
+        .optional()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+    if exists.is_none() {
+        return Err(api_error(StatusCode::NOT_FOUND, "Exercise not found"));
+    }
+    let already = conn
+        .query_row(
+            "SELECT 1 FROM user_exercise_favorites WHERE user_id = ?1 AND exercise_id = ?2",
+            (authed.id, exercise_id),
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?
+        .is_some();
+    let favorite = if already {
+        conn.execute(
+            "DELETE FROM user_exercise_favorites WHERE user_id = ?1 AND exercise_id = ?2",
+            (authed.id, exercise_id),
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        false
+    } else {
+        conn.execute(
+            "INSERT OR IGNORE INTO user_exercise_favorites (user_id, exercise_id) VALUES (?1, ?2)",
+            (authed.id, exercise_id),
+        )
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error"))?;
+        true
+    };
+    Ok(Json(FavoriteResponse { favorite }))
 }
 
 /// Formats a day count back to "YYYY-MM-DD".
@@ -4895,16 +15683,27 @@ struct TemplateBlockResponse {
     block_type: String,
     default_sets: i64,
     sort_order: i64,
+    target_reps: String,
+    rest_sec: Option<i64>,
+    target_weight: String,
+    notes: String,
+    superset_group: Option<i64>,
 }
 
 #[derive(Serialize)]
 struct TemplateResponse {
     id: i64,
     user_id: Option<i64>,
+    workspace_id: Option<i64>,
     name: String,
     goal: String,
     is_builtin: bool,
     created_at: String,
+    description: String,
+    duration_min: Option<i64>,
+    level: String,
+    tags: String,
+    assigned_count: i64,
     blocks: Vec<TemplateBlockResponse>,
 }
 
@@ -4912,6 +15711,7 @@ struct TemplateResponse {
 struct ListTemplatesQuery {
     goal: Option<String>,
     user_id: Option<i64>,
+    workspace_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -4921,6 +15721,11 @@ struct CreateTemplateBlockRequest {
     muscle_group: Option<String>,
     block_type: Option<String>,
     default_sets: Option<i64>,
+    target_reps: Option<String>,
+    rest_sec: Option<i64>,
+    target_weight: Option<String>,
+    notes: Option<String>,
+    superset_group: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -4928,6 +15733,11 @@ struct CreateTemplateRequest {
     name: String,
     goal: Option<String>,
     user_id: Option<i64>,
+    workspace_id: Option<i64>,
+    description: Option<String>,
+    duration_min: Option<i64>,
+    level: Option<String>,
+    tags: Option<String>,
     blocks: Option<Vec<CreateTemplateBlockRequest>>,
 }
 
@@ -4935,6 +15745,10 @@ struct CreateTemplateRequest {
 struct UpdateTemplateRequest {
     name: Option<String>,
     goal: Option<String>,
+    description: Option<String>,
+    duration_min: Option<i64>,
+    level: Option<String>,
+    tags: Option<String>,
     blocks: Option<Vec<CreateTemplateBlockRequest>>,
 }
 
@@ -4950,7 +15764,11 @@ fn load_template(
 ) -> rusqlite::Result<Option<TemplateResponse>> {
     let template = conn
         .query_row(
-            "SELECT id, user_id, name, goal, is_builtin, created_at FROM workout_templates WHERE id = ?1",
+            "SELECT id, user_id, name, goal, is_builtin, created_at, workspace_id,
+                    description, duration_min, level, tags,
+                    (SELECT COUNT(DISTINCT client_id) FROM workout_assignments
+                     WHERE template_id = workout_templates.id AND archived_at IS NULL)
+             FROM workout_templates WHERE id = ?1",
             [template_id],
             |row| {
                 Ok(TemplateResponse {
@@ -4960,6 +15778,12 @@ fn load_template(
                     goal: row.get(3)?,
                     is_builtin: row.get::<_, i64>(4)? != 0,
                     created_at: row.get(5)?,
+                    workspace_id: row.get(6)?,
+                    description: row.get(7)?,
+                    duration_min: row.get(8)?,
+                    level: row.get(9)?,
+                    tags: row.get(10)?,
+                    assigned_count: row.get(11)?,
                     blocks: vec![],
                 })
             },
@@ -4969,7 +15793,8 @@ fn load_template(
         return Ok(None);
     };
     let mut stmt = conn.prepare(
-        "SELECT id, exercise_id, exercise_name, muscle_group, block_type, default_sets, sort_order
+        "SELECT id, exercise_id, exercise_name, muscle_group, block_type, default_sets, sort_order,
+                target_reps, rest_sec, target_weight, notes, superset_group
          FROM template_blocks WHERE template_id = ?1 ORDER BY sort_order, id",
     )?;
     template.blocks = stmt
@@ -4982,6 +15807,11 @@ fn load_template(
                 block_type: row.get(4)?,
                 default_sets: row.get(5)?,
                 sort_order: row.get(6)?,
+                target_reps: row.get(7)?,
+                rest_sec: row.get(8)?,
+                target_weight: row.get(9)?,
+                notes: row.get(10)?,
+                superset_group: row.get(11)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -5113,24 +15943,34 @@ async fn list_templates(
     }
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
+    if let Some(workspace_id) = query.workspace_id {
+        if workspace_membership(&conn, workspace_id, authed.id)?.is_none() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
     let target = query.user_id.unwrap_or(authed.id);
-    if target != authed.id && !(authed.role == "trainer" && can_access_user(&conn, target, &authed)?) {
+    if target != authed.id && !can_access_user(&conn, target, &authed)? {
         return Err(StatusCode::FORBIDDEN);
     }
-    // Built-ins plus the target user's templates.
+    // Built-ins plus the target user's templates, and workspace templates when scoped.
     query.user_id = Some(target);
     let ids: Vec<i64> = {
         let mut stmt = conn
             .prepare(
                 "SELECT id FROM workout_templates
                  WHERE archived_at IS NULL
-                   AND (is_builtin = 1 OR ?1 IS NULL OR user_id = ?1)
-                   AND (?2 IS NULL OR goal = ?2)
+                   AND (is_builtin = 1 OR user_id = ?1
+                        OR (?2 IS NOT NULL AND (
+                              workspace_id = ?2
+                              OR user_id IN (SELECT user_id FROM workspace_members
+                                             WHERE workspace_id = ?2 AND role IN ('owner', 'coach') AND status = 'active')
+                        )))
+                   AND (?3 IS NULL OR goal = ?3)
                  ORDER BY is_builtin DESC, id ASC",
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let rows = stmt
-            .query_map((query.user_id, goal), |row| row.get(0))
+            .query_map((query.user_id, query.workspace_id, goal), |row| row.get(0))
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -5158,6 +15998,27 @@ async fn create_template(
     if !is_valid_goal(&goal) {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let description = payload
+        .description
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if let Some(d) = payload.duration_min {
+        if !(0..=1440).contains(&d) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let level = payload
+        .level
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_lowercase();
+    if !matches!(level.as_str(), "" | "beginner" | "intermediate" | "advanced") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let tags = payload.tags.as_deref().map(str::trim).unwrap_or("").to_string();
 
     // Validate blocks up front.
     struct PlannedBlock {
@@ -5166,6 +16027,11 @@ async fn create_template(
         muscle_group: Option<String>,
         block_type: String,
         default_sets: i64,
+        target_reps: String,
+        rest_sec: Option<i64>,
+        target_weight: String,
+        notes: String,
+        superset_group: Option<i64>,
     }
     let mut planned = Vec::new();
     for b in payload.blocks.unwrap_or_default() {
@@ -5192,17 +16058,37 @@ async fn create_template(
         if !(0..=50).contains(&default_sets) {
             return Err(StatusCode::BAD_REQUEST);
         }
+        if let Some(rest) = b.rest_sec {
+            if !(0..=7200).contains(&rest) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        }
+        if let Some(group) = b.superset_group {
+            if !(0..=20).contains(&group) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        }
         planned.push(PlannedBlock {
             exercise_id: b.exercise_id,
             exercise_name,
             muscle_group,
             block_type,
             default_sets,
+            target_reps: b.target_reps.as_deref().map(str::trim).unwrap_or("").to_string(),
+            rest_sec: b.rest_sec.filter(|r| *r > 0),
+            target_weight: b.target_weight.as_deref().map(str::trim).unwrap_or("").to_string(),
+            notes: b.notes.as_deref().map(str::trim).unwrap_or("").to_string(),
+            superset_group: b.superset_group.filter(|g| *g > 0),
         });
     }
 
     let mut conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
+    if let Some(workspace_id) = payload.workspace_id {
+        if !can_manage_workspace(&conn, workspace_id, authed.id)? {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
     match payload.user_id {
         None => payload.user_id = Some(authed.id),
         Some(other) if !can_access_user(&conn, other, &authed)? => {
@@ -5213,8 +16099,19 @@ async fn create_template(
     let owner = template_owner(&conn, payload.user_id)?;
     let tx = conn.transaction().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     tx.execute(
-        "INSERT INTO workout_templates (user_id, name, goal, is_builtin) VALUES (?1, ?2, ?3, 0)",
-        (owner, &name, &goal),
+        "INSERT INTO workout_templates
+            (user_id, workspace_id, name, goal, is_builtin, description, duration_min, level, tags)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8)",
+        (
+            owner,
+            payload.workspace_id,
+            &name,
+            &goal,
+            &description,
+            payload.duration_min,
+            &level,
+            &tags,
+        ),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let template_id = tx.last_insert_rowid();
@@ -5259,8 +16156,10 @@ async fn create_template(
             "strength".to_string()
         };
         tx.execute(
-            "INSERT INTO template_blocks (template_id, exercise_id, exercise_name, muscle_group, block_type, default_sets, sort_order)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO template_blocks
+                (template_id, exercise_id, exercise_name, muscle_group, block_type, default_sets, sort_order,
+                 target_reps, rest_sec, target_weight, notes, superset_group)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             (
                 template_id,
                 lib.as_ref().map(|l| l.0),
@@ -5269,6 +16168,11 @@ async fn create_template(
                 &block_type,
                 b.default_sets,
                 (index + 1) as i64,
+                &b.target_reps,
+                b.rest_sec,
+                &b.target_weight,
+                &b.notes,
+                b.superset_group,
             ),
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -5297,25 +16201,40 @@ async fn update_template(
             return Err(StatusCode::BAD_REQUEST);
         }
     }
+    if let Some(d) = payload.duration_min {
+        if !(0..=1440).contains(&d) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let level = payload.level.as_deref().map(str::trim).map(str::to_lowercase);
+    if let Some(l) = level.as_deref() {
+        if !matches!(l, "" | "beginner" | "intermediate" | "advanced") {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
 
     let mut conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
-    let existing: Option<(Option<i64>, bool)> = conn
+    let existing: Option<(Option<i64>, bool, Option<i64>)> = conn
         .query_row(
-            "SELECT user_id, is_builtin FROM workout_templates WHERE id = ?1 AND archived_at IS NULL",
+            "SELECT user_id, is_builtin, workspace_id FROM workout_templates WHERE id = ?1 AND archived_at IS NULL",
             [template_id],
-            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
         )
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let Some((owner_id, is_builtin)) = existing else {
+    let Some((owner_id, is_builtin, workspace_id)) = existing else {
         return Err(StatusCode::NOT_FOUND);
     };
     if is_builtin {
         return Err(StatusCode::FORBIDDEN);
     }
     let owner_id = owner_id.ok_or(StatusCode::FORBIDDEN)?;
-    if owner_id != authed.id && !(authed.role == "trainer" && can_access_user(&conn, owner_id, &authed)?) {
+    let workspace_allowed = match workspace_id {
+        Some(workspace_id) => can_manage_workspace(&conn, workspace_id, authed.id)?,
+        None => false,
+    };
+    if owner_id != authed.id && !workspace_allowed && !can_access_user(&conn, owner_id, &authed)? {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -5334,6 +16253,34 @@ async fn update_template(
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
+    if let Some(description) = payload.description.as_deref().map(str::trim) {
+        tx.execute(
+            "UPDATE workout_templates SET description = ?1 WHERE id = ?2",
+            (description, template_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(duration_min) = payload.duration_min {
+        tx.execute(
+            "UPDATE workout_templates SET duration_min = ?1 WHERE id = ?2",
+            (duration_min, template_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(level) = level.as_deref() {
+        tx.execute(
+            "UPDATE workout_templates SET level = ?1 WHERE id = ?2",
+            (level, template_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(tags) = payload.tags.as_deref().map(str::trim) {
+        tx.execute(
+            "UPDATE workout_templates SET tags = ?1 WHERE id = ?2",
+            (tags, template_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
     if let Some(blocks) = payload.blocks {
         struct PlannedBlock {
             exercise_id: Option<i64>,
@@ -5341,12 +16288,27 @@ async fn update_template(
             muscle_group: Option<String>,
             block_type: String,
             default_sets: i64,
+            target_reps: String,
+            rest_sec: Option<i64>,
+            target_weight: String,
+            notes: String,
+            superset_group: Option<i64>,
         }
         let mut planned = Vec::new();
         for b in blocks {
             let default_sets = b.default_sets.unwrap_or(3);
             if !(0..=50).contains(&default_sets) {
                 return Err(StatusCode::BAD_REQUEST);
+            }
+            if let Some(rest) = b.rest_sec {
+                if !(0..=7200).contains(&rest) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+            }
+            if let Some(group) = b.superset_group {
+                if !(0..=20).contains(&group) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
             }
             let exercise_name = b
                 .exercise_name
@@ -5372,6 +16334,11 @@ async fn update_template(
                 muscle_group,
                 block_type,
                 default_sets,
+                target_reps: b.target_reps.as_deref().map(str::trim).unwrap_or("").to_string(),
+                rest_sec: b.rest_sec.filter(|r| *r > 0),
+                target_weight: b.target_weight.as_deref().map(str::trim).unwrap_or("").to_string(),
+                notes: b.notes.as_deref().map(str::trim).unwrap_or("").to_string(),
+                superset_group: b.superset_group.filter(|g| *g > 0),
             });
         }
         tx.execute("DELETE FROM template_blocks WHERE template_id = ?1", [template_id])
@@ -5415,8 +16382,10 @@ async fn update_template(
                 "strength".to_string()
             };
             tx.execute(
-                "INSERT INTO template_blocks (template_id, exercise_id, exercise_name, muscle_group, block_type, default_sets, sort_order)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO template_blocks
+                    (template_id, exercise_id, exercise_name, muscle_group, block_type, default_sets, sort_order,
+                     target_reps, rest_sec, target_weight, notes, superset_group)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 (
                     template_id,
                     lib.as_ref().map(|l| l.0),
@@ -5425,6 +16394,11 @@ async fn update_template(
                     &block_type,
                     b.default_sets,
                     (index + 1) as i64,
+                    &b.target_reps,
+                    b.rest_sec,
+                    &b.target_weight,
+                    &b.notes,
+                    b.superset_group,
                 ),
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -5444,22 +16418,26 @@ async fn delete_template(
 ) -> Result<StatusCode, StatusCode> {
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
-    let existing: Option<(Option<i64>, bool)> = conn
+    let existing: Option<(Option<i64>, bool, Option<i64>)> = conn
         .query_row(
-            "SELECT user_id, is_builtin FROM workout_templates WHERE id = ?1 AND archived_at IS NULL",
+            "SELECT user_id, is_builtin, workspace_id FROM workout_templates WHERE id = ?1 AND archived_at IS NULL",
             [template_id],
-            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
         )
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let Some((owner_id, is_builtin)) = existing else {
+    let Some((owner_id, is_builtin, workspace_id)) = existing else {
         return Err(StatusCode::NOT_FOUND);
     };
     if is_builtin {
         return Err(StatusCode::FORBIDDEN);
     }
     let owner_id = owner_id.ok_or(StatusCode::FORBIDDEN)?;
-    if owner_id != authed.id && !(authed.role == "trainer" && can_access_user(&conn, owner_id, &authed)?) {
+    let workspace_allowed = match workspace_id {
+        Some(workspace_id) => can_manage_workspace(&conn, workspace_id, authed.id)?,
+        None => false,
+    };
+    if owner_id != authed.id && !workspace_allowed && !can_access_user(&conn, owner_id, &authed)? {
         return Err(StatusCode::FORBIDDEN);
     }
     conn.execute(
@@ -5548,6 +16526,21 @@ async fn save_session_template(
 const AUTH_COOKIE: &str = "gym_note_session";
 
 #[derive(Serialize, Clone, Debug)]
+struct WorkspaceSummary {
+    id: i64,
+    member_id: i64,
+    name: String,
+    kind: String,
+    owner_id: i64,
+    role: String,
+    status: String,
+    calendar_shared: bool,
+    invited_by_name: Option<String>,
+    review_scope: String,
+    created_at: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
 struct UserSummary {
     id: i64,
     name: String,
@@ -5558,6 +16551,10 @@ struct UserSummary {
     default_weight_unit: String,
     default_rest_sec: i64,
     warn_minutes: i64,
+    timezone: String,
+    currency: String,
+    theme: String,
+    workspaces: Vec<WorkspaceSummary>,
 }
 
 #[derive(Deserialize)]
@@ -5585,7 +16582,9 @@ struct UpdateMeRequest {
     default_weight_unit: Option<String>,
     default_rest_sec: Option<i64>,
     warn_minutes: Option<i64>,
-    role: Option<String>,
+    timezone: Option<String>,
+    currency: Option<String>,
+    theme: Option<String>,
 }
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
@@ -5679,35 +16678,52 @@ fn extract_auth_user(
         return Ok(None);
     };
     let token_hash = sha256_hex(&token);
-    db.query_row(
-        "SELECT u.id, u.name, u.email, u.phone, u.role, u.is_admin,
-                u.default_weight_unit, u.default_rest_sec, u.warn_minutes
-         FROM auth_sessions a JOIN users u ON u.id = a.user_id
-         WHERE a.token_hash = ?1 AND a.expires_at > datetime('now')",
-        [token_hash],
-        |row| {
-            Ok(UserSummary {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                email: row.get(2)?,
-                phone: row.get(3)?,
-                role: row.get(4)?,
-                is_admin: row.get::<_, i64>(5)? != 0,
-                default_weight_unit: row.get(6)?,
-                default_rest_sec: row.get(7)?,
-                warn_minutes: row.get(8)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    let user = db
+        .query_row(
+            "SELECT u.id, u.name, u.email, u.phone, u.role, u.is_admin,
+                    u.default_weight_unit, u.default_rest_sec, u.warn_minutes, u.timezone, u.currency, u.theme
+             FROM auth_sessions a JOIN users u ON u.id = a.user_id
+             WHERE a.token_hash = ?1 AND a.expires_at > datetime('now')
+               AND COALESCE(a.last_seen_at, a.created_at) > datetime('now', '-30 minutes')",
+            [&token_hash],
+            |row| {
+                Ok(UserSummary {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    email: row.get(2)?,
+                    phone: row.get(3)?,
+                    role: row.get(4)?,
+                    is_admin: row.get::<_, i64>(5)? != 0,
+                    default_weight_unit: row.get(6)?,
+                    default_rest_sec: row.get(7)?,
+                    warn_minutes: row.get(8)?,
+                    timezone: row.get(9)?,
+                    currency: row.get(10)?,
+                    theme: row.get(11)?,
+                    workspaces: vec![],
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match user {
+        Some(mut user) => {
+            let _ = db.execute(
+                "UPDATE auth_sessions SET last_seen_at = datetime('now') WHERE token_hash = ?1",
+                [&token_hash],
+            );
+            user.workspaces = load_user_workspaces(db, user.id)?;
+            Ok(Some(user))
+        }
+        None => Ok(None),
+    }
 }
 
 /// Creates a login token row and returns the raw token.
 fn create_auth_session(db: &rusqlite::Connection, user_id: i64) -> Result<String, ApiError> {
     let token = generate_token();
     db.execute(
-        "INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?1, ?2, datetime('now', '+30 days'))",
+        "INSERT INTO auth_sessions (token_hash, user_id, expires_at, last_seen_at) VALUES (?1, ?2, datetime('now', '+30 days'), datetime('now'))",
         (sha256_hex(&token), user_id),
     )
     .map_err(|_| db_error())?;
@@ -5726,27 +16742,39 @@ fn clear_cookie() -> HeaderValue {
 }
 
 fn load_user_summary(db: &rusqlite::Connection, user_id: i64) -> Result<Option<UserSummary>, ApiError> {
-    db.query_row(
-        "SELECT id, name, email, phone, role, is_admin,
-                default_weight_unit, default_rest_sec, warn_minutes
-         FROM users WHERE id = ?1",
-        [user_id],
-        |row| {
-            Ok(UserSummary {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                email: row.get(2)?,
-                phone: row.get(3)?,
-                role: row.get(4)?,
-                is_admin: row.get::<_, i64>(5)? != 0,
-                default_weight_unit: row.get(6)?,
-                default_rest_sec: row.get(7)?,
-                warn_minutes: row.get(8)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(|_| db_error())
+    let user = db
+        .query_row(
+            "SELECT id, name, email, phone, role, is_admin,
+                    default_weight_unit, default_rest_sec, warn_minutes, timezone, currency, theme
+             FROM users WHERE id = ?1",
+            [user_id],
+            |row| {
+                Ok(UserSummary {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    email: row.get(2)?,
+                    phone: row.get(3)?,
+                    role: row.get(4)?,
+                    is_admin: row.get::<_, i64>(5)? != 0,
+                    default_weight_unit: row.get(6)?,
+                    default_rest_sec: row.get(7)?,
+                    warn_minutes: row.get(8)?,
+                    timezone: row.get(9)?,
+                    currency: row.get(10)?,
+                    theme: row.get(11)?,
+                    workspaces: vec![],
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| db_error())?;
+    match user {
+        Some(mut user) => {
+            user.workspaces = load_user_workspaces(db, user.id).map_err(|_| db_error())?;
+            Ok(Some(user))
+        }
+        None => Ok(None),
+    }
 }
 
 async fn auth_register(
@@ -5819,6 +16847,10 @@ async fn auth_register(
         }
     })?;
     let user_id = tx.last_insert_rowid();
+    ensure_personal_workspace(&tx, user_id).map_err(|_| db_error())?;
+    if role == "trainer" {
+        ensure_coaching_workspace(&tx, user_id).map_err(|_| db_error())?;
+    }
     if let Some(req_id) = invite_request_id {
         tx.execute(
             "UPDATE signup_requests SET status = 'used', code_hash = NULL WHERE id = ?1",
@@ -5907,14 +16939,6 @@ async fn auth_update_me(
         Some("") => return Err(api_error(StatusCode::BAD_REQUEST, "Name cannot be empty")),
         other => other.map(str::to_string),
     };
-    if let Some(role) = payload.role.as_deref().map(str::trim) {
-        if role != "client" && role != "trainer" {
-            return Err(api_error(StatusCode::BAD_REQUEST, "Role must be client or trainer"));
-        }
-        conn.execute("UPDATE users SET role = ?1 WHERE id = ?2", (role, user.id))
-            .map_err(|_| db_error())?;
-    }
-
     let mut new_hash: Option<String> = None;
     if let Some(new_password) = payload.new_password.as_deref() {
         let Some(current) = payload.current_password.as_deref() else {
@@ -5978,6 +17002,47 @@ async fn auth_update_me(
         )
         .map_err(|_| db_error())?;
     }
+    if let Some(tz) = payload.timezone.as_deref().map(str::trim) {
+        if tz.len() > 64
+            || !tz
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
+        {
+            return Err(api_error(StatusCode::BAD_REQUEST, "Timezone must be a valid IANA name"));
+        }
+        conn.execute(
+            "UPDATE users SET timezone = ?1 WHERE id = ?2",
+            (tz, user.id),
+        )
+        .map_err(|_| db_error())?;
+    }
+    if let Some(currency) = payload.currency.as_deref().map(str::trim) {
+        let upper = currency.to_uppercase();
+        if upper.len() != 3 || !upper.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Err(api_error(StatusCode::BAD_REQUEST, "Currency must be a 3-letter code"));
+        }
+        conn.execute(
+            "UPDATE users SET currency = ?1 WHERE id = ?2",
+            (&upper, user.id),
+        )
+        .map_err(|_| db_error())?;
+    }
+    if let Some(theme) = payload.theme.as_deref().map(str::trim) {
+        if !matches!(
+            theme,
+            "slate" | "warm" | "nord" | "dark" | "rose" | "everforest" | "catppuccin" | "tokyo"
+        ) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "theme must be slate, warm, nord, dark, rose, everforest, catppuccin, or tokyo",
+            ));
+        }
+        conn.execute(
+            "UPDATE users SET theme = ?1 WHERE id = ?2",
+            (theme, user.id),
+        )
+        .map_err(|_| db_error())?;
+    }
     let updated = load_user_summary(&conn, user.id)?.ok_or_else(db_error)?;
     Ok(Json(updated))
 }
@@ -5990,7 +17055,7 @@ fn require_auth(
     extract_auth_user(headers, db)?.ok_or(StatusCode::UNAUTHORIZED)
 }
 
-/// True if 'authed' is the target user or a trainer with an active link to them.
+/// True if 'authed' is the target user or an active coach of them in a shared workspace.
 fn can_access_user(
     db: &rusqlite::Connection,
     target_user_id: i64,
@@ -5999,18 +17064,7 @@ fn can_access_user(
     if target_user_id == authed.id {
         return Ok(true);
     }
-    if authed.role != "trainer" {
-        return Ok(false);
-    }
-    let linked: Option<()> = db
-        .query_row(
-            "SELECT 1 FROM trainer_clients WHERE trainer_id = ?1 AND client_id = ?2 AND status = 'active'",
-            (authed.id, target_user_id),
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(linked.is_some())
+    can_coach_user(db, authed.id, target_user_id)
 }
 
 /// True if 'authed' may access this session: the owner, or a trainer with an
@@ -6029,9 +17083,6 @@ fn can_access_session(db: &rusqlite::Connection, session_id: i64, authed: &UserS
     };
     if owner == authed.id {
         return Ok(true);
-    }
-    if authed.role != "trainer" {
-        return Ok(false);
     }
     can_access_user(db, owner, authed)
 }
@@ -7337,6 +18388,55 @@ async fn import_trainheroic_batch(
 
     let tx = conn.transaction().map_err(|_| db_error())?;
 
+    // Build exercise lookup maps (exact name, aliases, normalized keys) once per batch.
+    type ExInfo = (i64, String, String);
+    let mut exact_map: std::collections::HashMap<String, ExInfo> = std::collections::HashMap::new();
+    let mut norm_map: std::collections::HashMap<String, ExInfo> = std::collections::HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT id, name, muscle_group FROM exercises")
+            .map_err(|_| db_error())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })
+            .map_err(|_| db_error())?;
+        for row in rows {
+            let (id, name, mg) = row.map_err(|_| db_error())?;
+            exact_map.insert(name.trim().to_lowercase(), (id, name.clone(), mg.clone()));
+            norm_map
+                .entry(db::normalize_exercise_key(&name))
+                .or_insert((id, name, mg));
+        }
+    }
+    let mut alias_map: std::collections::HashMap<String, ExInfo> = std::collections::HashMap::new();
+    let mut alias_norm_map: std::collections::HashMap<String, ExInfo> = std::collections::HashMap::new();
+    {
+        let mut stmt = tx
+            .prepare(
+                "SELECT a.alias, a.alias_norm, e.id, e.name, e.muscle_group
+                 FROM exercise_aliases a JOIN exercises e ON e.id = a.exercise_id",
+            )
+            .map_err(|_| db_error())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|_| db_error())?;
+        for row in rows {
+            let (alias, alias_norm, id, name, mg) = row.map_err(|_| db_error())?;
+            let info = (id, name, mg);
+            alias_map.insert(alias.trim().to_lowercase(), info.clone());
+            alias_norm_map.insert(alias_norm, info);
+        }
+    }
+
     let mut imported_sessions = 0usize;
     let mut skipped_sessions = 0usize;
     let mut imported_blocks = 0usize;
@@ -7375,25 +18475,26 @@ async fn import_trainheroic_batch(
         imported_sessions += 1;
 
         for (idx, block) in sess.blocks.into_iter().enumerate() {
-            let ex_row: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT id, muscle_group FROM exercises WHERE LOWER(name) = LOWER(?1) LIMIT 1",
-                    [&block.exercise_name],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|_| db_error())?;
+            let raw_name = block.exercise_name.clone();
+            let lower_name = raw_name.trim().to_lowercase();
+            let norm_name = db::normalize_exercise_key(&raw_name);
+            let resolved = exact_map
+                .get(&lower_name)
+                .or_else(|| alias_map.get(&lower_name))
+                .or_else(|| alias_norm_map.get(&norm_name))
+                .or_else(|| norm_map.get(&norm_name))
+                .cloned();
 
-            let (exercise_id, muscle_group) = match ex_row {
-                Some((id, mg)) => (id, mg),
+            let (exercise_id, canonical_name, muscle_group) = match resolved {
+                Some((id, name, mg)) => (id, name, mg),
                 None => {
                     let default_mg = "conditioning".to_string();
                     tx.execute(
-                        "INSERT INTO exercises (name, muscle_group, equipment, is_custom) VALUES (?1, ?2, '', 1)",
-                        (&block.exercise_name, &default_mg),
+                        "INSERT INTO exercises (name, muscle_group, equipment, is_custom, created_by) VALUES (?1, ?2, '', 1, ?3)",
+                        (&raw_name, &default_mg, user.id),
                     )
                     .map_err(|_| db_error())?;
-                    (tx.last_insert_rowid(), default_mg)
+                    (tx.last_insert_rowid(), raw_name.clone(), default_mg)
                 }
             };
 
@@ -7403,19 +18504,25 @@ async fn import_trainheroic_batch(
                 "strength"
             };
             let b_unit = if block.weight_unit == "kg" { "kg" } else { "lb" };
+            let source_name = if raw_name.trim() != canonical_name.trim() {
+                Some(raw_name.as_str())
+            } else {
+                None
+            };
 
             tx.execute(
-                "INSERT INTO blocks (session_id, exercise_name, block_type, notes, sort_order, exercise_id, muscle_group, weight_unit)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO blocks (session_id, exercise_name, block_type, notes, sort_order, exercise_id, muscle_group, weight_unit, source_exercise_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 (
                     session_id,
-                    &block.exercise_name,
+                    &canonical_name,
                     b_type,
                     &block.notes,
                     idx as i32,
                     exercise_id,
                     &muscle_group,
                     b_unit,
+                    source_name,
                 ),
             )
             .map_err(|_| db_error())?;
@@ -7461,12 +18568,32 @@ pub fn create_app(db_path: &str) -> rusqlite::Result<Router> {
 pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Result<Router> {
     let conn = db::init_db(db_path)?;
 
+    // Apply any pre-existing unapplied payments/credit to open invoices.
+    {
+        let pairs: Vec<(i64, i64)> = conn
+            .prepare(
+                "SELECT DISTINCT trainer_id, client_id FROM billing_payments
+                 WHERE invoice_id IS NULL AND amount_cents > 0",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default();
+        for (trainer_id, client_id) in pairs {
+            let _ = apply_client_credit(&conn, trainer_id, client_id);
+        }
+    }
+
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
         rate_limiter: Arc::new(RateLimiter::default()),
     };
 
+    let exercise_media_dir = std::env::var("GYM_NOTE_EXERCISE_MEDIA_DIR")
+        .unwrap_or_else(|_| "uploads/exercises".to_string());
     let public = Router::new()
+        .nest_service("/exercise-images", ServeDir::new(exercise_media_dir))
         .route("/api/auth/register", post(auth_register))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
@@ -7477,13 +18604,28 @@ pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Re
         .route("/api/admin/signup-requests/purge-flagged", post(admin_purge_flagged))
         .route("/api/admin/signup-requests/{id}", delete(admin_delete_signup_request))
         .route("/api/admin/signup-requests/{id}/approve", post(admin_approve_signup_request))
-        .route("/api/admin/signup-requests/{id}/reject", post(admin_reject_signup_request));
+        .route("/api/admin/signup-requests/{id}/reject", post(admin_reject_signup_request))
+        .route("/api/payments/stripe/webhook/{trainer_id}", post(stripe_webhook));
 
     let protected = Router::new()
+        .route("/api/me/metrics", get(list_my_metrics).post(create_my_metric))
+        .route("/api/me/metrics/{id}", delete(delete_my_metric))
+        .route(
+            "/api/me/photos",
+            get(list_my_photos)
+                .post(upload_my_photo)
+                .layer(DefaultBodyLimit::max(15 * 1024 * 1024)),
+        )
+        .route("/api/me/photos/{id}", get(get_my_photo).delete(delete_my_photo))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{id}", get(get_session).patch(update_session).delete(delete_session))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/exercises", get(list_exercises).post(create_exercise))
+        .route(
+            "/api/exercises/{id}",
+            get(get_exercise).patch(update_exercise).delete(delete_exercise),
+        )
+        .route("/api/exercises/{id}/favorite", post(toggle_exercise_favorite))
         .route("/api/recovery-check", get(recovery_check))
         .route("/api/stats", get(get_stats))
         .route("/api/trainer-clients", post(create_trainer_client))
@@ -7491,25 +18633,124 @@ pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Re
         .route("/api/trainer-clients/{id}/{action}", post(respond_coach_link))
         .route("/api/trainer/clients", get(trainer_roster).post(add_roster_client))
         .route("/api/coach-links", get(my_coach_links))
+        .route("/api/workspaces", get(list_workspaces).post(create_workspace))
+        .route("/api/workspaces/{id}", patch(update_workspace))
+        .route("/api/workspaces/{id}/members", get(list_workspace_members))
+        .route("/api/workspaces/{id}/clients", get(workspace_clients).post(invite_workspace_client))
+        .route("/api/workspaces/{id}/clients/{client_id}/profile", get(get_client_profile).put(update_client_profile))
+        .route("/api/workspaces/{id}/clients/{client_id}/notes", get(list_client_notes).post(create_client_note))
+        .route("/api/workspaces/{id}/clients/{client_id}/notes/{note_id}", delete(delete_client_note))
+        .route("/api/workspaces/{id}/clients/{client_id}/metrics", get(list_body_metrics).post(create_body_metric))
+        .route("/api/workspaces/{id}/clients/{client_id}/metrics/{metric_id}", delete(delete_body_metric))
+        .route(
+            "/api/workspaces/{id}/clients/{client_id}/photos",
+            get(list_progress_photos)
+                .post(upload_progress_photo)
+                .layer(DefaultBodyLimit::max(15 * 1024 * 1024)),
+        )
+        .route(
+            "/api/workspaces/{id}/clients/{client_id}/photos/{photo_id}",
+            get(get_progress_photo).delete(delete_progress_photo),
+        )
+        .route("/api/workspaces/{id}/clients/{client_id}/report", get(client_report))
+        .route("/api/workspaces/{id}/clients/{client_id}/billing", get(client_billing))
+        .route("/api/workspaces/{id}/clients/{client_id}/goals", get(list_client_goals).post(create_client_goal))
+        .route("/api/workspaces/{id}/clients/{client_id}/goal-current", get(client_goal_current))
+        .route(
+            "/api/workspaces/{id}/clients/{client_id}/goals/{goal_id}",
+            patch(update_client_goal).delete(delete_client_goal),
+        )
+        .route("/api/me/goals", get(list_my_goals))
+        .route("/api/me/profile", get(get_my_profile).put(update_my_profile))
+        .route("/api/workspaces/{id}/dashboard", get(workspace_dashboard))
+        .route("/api/workspaces/{id}/reviews", get(workspace_reviews))
+        .route("/api/workspaces/{id}/goals", get(workspace_goals))
+        .route("/api/notifications", get(list_notifications))
+        .route("/api/notifications/read-all", patch(mark_all_notifications_read))
+        .route("/api/notifications/{id}/read", patch(mark_notification_read))
+        .route("/api/push/public-key", get(push_public_key))
+        .route("/api/push/subscribe", post(push_subscribe))
+        .route("/api/push/unsubscribe", post(push_unsubscribe))
+        .route("/api/workspaces/{id}/coaches", post(invite_workspace_coach))
         .route("/api/assignments", get(list_assignments).post(create_assignment))
         .route("/api/assignments/{id}", patch(update_assignment).delete(delete_assignment))
         .route("/api/sessions/{id}/comments", get(get_session_feedback).post(create_session_comment))
         .route("/api/sessions/{id}/review", patch(review_session))
+        .route("/api/sessions/{id}/item-comments", get(list_item_comments).post(create_item_comment))
         .route(
             "/api/session-comments/{id}",
             patch(update_session_comment).delete(delete_session_comment),
         )
         .route("/api/trainers/{id}/slots", post(create_trainer_slot))
+        .route(
+            "/api/trainers/{id}/slots/{slot_id}",
+            delete(cancel_trainer_slot).patch(update_trainer_slot),
+        )
         .route("/api/trainers/{id}/calendar", get(get_trainer_calendar))
-        .route("/api/trainers/{id}/recurring-bookings", post(create_recurring_booking))
+        .route(
+            "/api/trainers/{id}/availability",
+            get(list_trainer_availability).post(create_trainer_availability),
+        )
+        .route(
+            "/api/trainers/{id}/availability/sync",
+            post(sync_trainer_availability),
+        )
+        .route(
+            "/api/trainers/{id}/availability/{rule_id}",
+            delete(delete_trainer_availability),
+        )
+        .route(
+            "/api/trainers/{id}/time-off",
+            get(list_trainer_time_off).post(create_trainer_time_off),
+        )
+        .route(
+            "/api/trainers/{id}/time-off/{time_off_id}",
+            delete(delete_trainer_time_off),
+        )
+        .route(
+            "/api/trainers/{id}/recurring-bookings",
+            get(list_recurring_bookings).post(create_recurring_booking),
+        )
+        .route(
+            "/api/trainers/{id}/recurring-bookings/{recurring_id}",
+            delete(delete_recurring_booking),
+        )
+        .route(
+            "/api/trainers/{id}/recurring-series",
+            get(list_recurring_series).post(create_recurring_series),
+        )
+        .route(
+            "/api/trainers/{id}/recurring-series/{series_id}",
+            patch(update_recurring_series).delete(delete_recurring_series),
+        )
         .route("/api/trainers/{id}/schedule/generate", post(generate_schedule))
+        .route("/api/me/sessions", get(my_sessions))
+        .route("/api/me/booking-policy", get(get_my_booking_policy).patch(update_my_booking_policy))
+        .route("/api/trainers/{id}/booking-policy", get(get_trainer_booking_policy))
         .route("/api/slots/{id}/bookings", post(create_slot_booking))
         .route("/api/bookings/{id}", patch(update_booking))
         .route("/api/trainers/{id}/clients", get(list_trainer_clients))
         .route("/api/clients/{id}/trainers", get(list_client_trainers))
         .route("/api/trainers/{id}/plans", get(list_trainer_plans).post(create_trainer_plan))
+        .route("/api/trainer-plans/{plan_id}", patch(update_trainer_plan))
+        .route("/api/me/payment-settings", get(get_payment_settings).put(update_payment_settings))
+        .route("/api/me/billing", get(my_billing))
+        .route("/api/me/trainer-billing", get(trainer_billing))
+        .route("/api/me/tax-settings", get(get_tax_settings).put(update_tax_settings))
+        .route("/api/trainer/invoices/apply-tax", post(apply_tax_to_open_invoices))
+        .route("/api/trainer/credit/apply", post(apply_credit_endpoint))
+        .route("/api/me/invoices", get(my_invoices_list))
+        .route("/api/trainer/invoices", get(trainer_invoices_list))
+        .route("/api/invoices/{id}", get(invoice_detail))
+        .route("/api/invoices/{id}/html", get(invoice_html))
         .route("/api/subscriptions", get(list_subscriptions).post(create_subscription))
         .route("/api/subscriptions/{id}", patch(update_subscription))
+        .route("/api/subscriptions/{id}/checkout", post(create_subscription_checkout))
+        .route("/api/subscriptions/{id}/portal", post(create_subscription_portal))
+        .route("/api/subscriptions/{id}/confirm", post(confirm_subscription_checkout))
+        .route("/api/subscriptions/{id}/manual-payment", post(record_manual_payment))
+        .route("/api/manual-invoices", post(create_manual_invoice))
+        .route("/api/manual-payments", post(record_tracked_manual_payment))
         .route("/api/sessions/{id}/blocks", post(create_block))
         .route("/api/templates", get(list_templates).post(create_template))
         .route("/api/templates/{id}", patch(update_template).delete(delete_template))
@@ -7552,7 +18793,9 @@ pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Re
         app.route("/", get(|| async { "GymNote Rust Server is Live!" }))
     };
 
-    let app = app.layer(middleware::from_fn(log_requests));
+    let app = app
+        .layer(middleware::from_fn(frontend_cache_headers))
+        .layer(middleware::from_fn(log_requests));
 
     Ok(app)
 }
@@ -7755,6 +18998,47 @@ async fn delete_set_video(
         let _ = std::fs::remove_file(p);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Prevents stale SPA shells and missing hashed assets from breaking startup:
+/// missing `/assets/*` returns 404 (not index.html), hashed assets are immutable,
+/// and the shell/service worker are revalidated.
+async fn frontend_cache_headers(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let mut response = next.run(req).await;
+    let is_hashed_asset = path.starts_with("/assets/") || path.starts_with("/workbox-");
+    if path.starts_with("/exercise-images/") {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=604800"),
+        );
+    }
+    if is_hashed_asset {
+        let is_html = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/html"));
+        if is_html {
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))],
+                "Not Found",
+            )
+                .into_response();
+        }
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    } else if matches!(path.as_str(), "/" | "/index.html" | "/sw.js" | "/registerSW.js")
+        || path.ends_with(".webmanifest")
+    {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
+    response
 }
 
 async fn log_requests(req: Request, next: Next) -> Response {

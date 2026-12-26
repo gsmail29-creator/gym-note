@@ -1,19 +1,43 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import FullCalendar from "@fullcalendar/react";
+import dayGridPlugin from "@fullcalendar/react/daygrid";
+import timeGridPlugin from "@fullcalendar/react/timegrid";
+import interactionPlugin from "@fullcalendar/react/interaction";
+import classicThemePlugin from "@fullcalendar/react/themes/classic";
+import "@fullcalendar/react/skeleton.css";
+import "@fullcalendar/react/themes/classic/theme.css";
+import "@fullcalendar/react/themes/classic/palette.css";
 import type { FormEvent } from "react";
 import { createPortal } from "react-dom";
 import {
   ApiError,
   addRosterClient,
   addSessionComment,
+  cancelTrainerSlot,
   copySession,
   createAssignment,
   createBlock,
   createExercise,
+  getExercise,
+  updateExercise,
+  deleteExercise,
+  toggleExerciseFavorite,
+  createRecurringSeries,
+  createSubscription,
+  createManualInvoice,
+  createTrainerPlan,
+  listTrainerPlans,
+  updateSubscription,
+  updateTrainerPlan,
+  createTrainerAvailability,
   createSession,
   createSet,
+  createSlotBooking,
   createTemplate,
+  createTrainerSlot,
   deleteAssignment,
   deleteBlock,
+  deleteTrainerAvailability,
   deleteSession,
   deleteSessionComment,
   deleteTemplate,
@@ -26,16 +50,78 @@ import {
   getSessionFeedback,
   getStats,
   getTemplateSchedule,
+  getTrainerCalendar,
   getTrainerRoster,
+  getWorkspaceClients,
+  getWorkspaceDashboard,
+  getClientProfile,
+  getMyProfile,
+  getMySessions,
+  getMyBookingPolicy,
+  updateMyBookingPolicy,
+  updateTrainerSlotCapacity,
+  updateMyProfile,
+  updateClientProfile,
+  listClientNotes,
+  createClientNote,
+  deleteClientNote,
+  listBodyMetrics,
+  createBodyMetric,
+  deleteBodyMetric,
+  listProgressPhotos,
+  uploadProgressPhoto,
+  deleteProgressPhoto,
+  progressPhotoUrl,
+  getClientReport,
+  getClientBilling,
+  getMyBilling,
+  getMyInvoices,
+  getTrainerInvoices,
+  getInvoiceDetail,
+  getTaxSettings,
+  updateTaxSettings,
+  applyTaxToOpenInvoices,
+  fetchInvoiceHtml,
+  getTrainerBilling,
+  recordClientManualPayment,
+  listClientGoals,
+  getGoalCurrent,
+  createClientGoal,
+  updateClientGoal,
+  deleteClientGoal,
+  listMyGoals,
+  listMyMetrics,
+  createMyMetric,
+  deleteMyMetric,
+  listMyPhotos,
+  uploadMyPhoto,
+  deleteMyPhoto,
+  myPhotoUrl,
+  getWorkspaceReviews,
   importTrainHeroicBatch,
+  inviteWorkspaceClient,
   listAssignments,
+  generateSchedule,
+  listRecurringBookings,
+  listRecurringSeries,
+  listTrainerAvailability,
+  syncTrainerAvailability,
   listSignupRequests,
   listExercises,
   listSessions,
   listTemplates,
   respondCoachLink,
-  setSessionReviewed,
+  addSessionItemComment,
+  getSessionItemComments,
+  updateSessionReview,
+  listNotifications,
+  markNotificationRead,
+  markAllNotificationsRead,
+  getPushPublicKey,
+  subscribePush,
+  unsubscribePush,
   updateTemplate,
+  updateWorkspace,
   login,
   logout,
   parseTrainHeroicCsv,
@@ -50,6 +136,7 @@ import {
   setTemplateScheduleDay,
   updateAssignment,
   updateBlock,
+  updateBooking,
   updateMe,
   updateSession,
   updateSessionComment,
@@ -74,10 +161,25 @@ import type {
   Block,
   CoachLink,
   Exercise,
+  ExerciseDetail,
+  ExerciseRecentSession,
   ExercisePrBest,
   MuscleGroup,
   ProgressionPoint,
+  RecurringBooking,
+  RecurringSeries,
   RosterClient,
+  SlotBooking,
+  TrainerSlot,
+  AvailabilityRule,
+  BillingInvoice,
+  BillingPayment,
+  TrainerPlan,
+  TrainerBillingInvoice,
+  InvoiceDetail,
+  TaxSettings,
+  TrainerBillingResponse,
+  Subscription,
   SessionFeedback,
   SessionDetail,
   Goal,
@@ -92,12 +194,61 @@ import type {
   WeeklyStat,
   WorkoutTemplate,
   YearlyStat,
+  AppNotification,
+  ClientProfile,
+  ClientNote,
+  BodyMetric,
+  ProgressPhoto,
+  ClientReport,
+  ClientBilling,
+  MySessionsResponse,
+  ClientBookingRow,
+  ClientAvailableSlot,
+  ClientGoal,
+  ItemComment,
   UpdateSetRequest,
   User,
   WeightUnit,
   WorkoutSet,
+  WorkspaceDashboard,
+  WorkspaceReviews,
+  WorkspaceSummary,
+  ThemeName,
 } from "./api";
 import { GOAL_LABELS, GOALS, MUSCLE_GROUPS } from "./api";
+
+const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const THEME_IDS: ThemeName[] = [
+  "slate",
+  "warm",
+  "nord",
+  "dark",
+  "rose",
+  "everforest",
+  "catppuccin",
+  "tokyo",
+];
+function normalizeTheme(theme: string | null | undefined): ThemeName {
+  return THEME_IDS.includes(theme as ThemeName) ? (theme as ThemeName) : "slate";
+}
+const LAST_ACTIVITY_KEY = "gymnote:last-activity:v1";
+
+function clearLastActivity() {
+  try {
+    localStorage.removeItem(LAST_ACTIVITY_KEY);
+  } catch {
+    // ignore unavailable storage
+  }
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = window.atob(base64);
+  const out = new Uint8Array(new ArrayBuffer(raw.length));
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -141,6 +292,80 @@ function shiftIsoDate(iso: string, deltaDays: number): string {
   const d = parseIsoDate(iso);
   d.setDate(d.getDate() + deltaDays);
   return toIsoDate(d);
+}
+
+function tzOffsetMs(date: Date, tz: string): number {
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const parts = fmt.formatToParts(date);
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? 0);
+  const asUTC = Date.UTC(
+    get("year"),
+    get("month") - 1,
+    get("day"),
+    get("hour"),
+    get("minute"),
+    get("second"),
+  );
+  return asUTC - date.getTime();
+}
+
+/** Interpret a naive wall-clock string as being in `tz` and return the real instant. */
+function naiveInTzToDate(naive: string, tz: string): Date {
+  const normalized = naive.replace(" ", "T");
+  const [datePart, timePart = "00:00:00"] = normalized.split("T");
+  const [y, m, d] = datePart.split("-").map(Number);
+  const [hh = 0, mm = 0, ss = 0] = timePart.split(":").map(Number);
+  if (!tz) return new Date(y, m - 1, d, hh, mm, ss);
+  const wallUTC = Date.UTC(y, m - 1, d, hh, mm, ss);
+  let offset = tzOffsetMs(new Date(wallUTC), tz);
+  offset = tzOffsetMs(new Date(wallUTC - offset), tz);
+  return new Date(wallUTC - offset);
+}
+
+/** Current wall-clock timestamp in `tz` formatted as YYYY-MM-DDTHH:MM:SS. */
+function nowNaiveInTimezone(tz: string): string {
+  const now = new Date();
+  if (!tz) {
+    return `${toIsoDate(now)}T${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+  }
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const parts = fmt.formatToParts(now);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
+  return `${get("year")}-${get("month")}-${get("day")}T${get("hour")}:${get("minute")}:${get("second")}`;
+}
+
+function todayIsoInTimezone(tz: string): string {
+  return nowNaiveInTimezone(tz).slice(0, 10);
+}
+
+function nowLocalDateTimeInput(): string {
+  const now = new Date();
+  return `${toIsoDate(now)}T${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+}
+
+function formatDateTimeShort(value: string | null | undefined): string {
+  if (!value) return "—";
+  const date = value.slice(0, 10);
+  const time = value.slice(11, 16);
+  return time ? `${date} ${time}` : date;
 }
 
 function formatDayLong(iso: string): string {
@@ -558,6 +783,38 @@ function formatLastTimeSets(last: LastTimeBlock): string {
   return anyWeight && anyWeightWithReps && !unitShownInline ? joined + " " + unit : joined;
 }
 
+function browserTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+const TIMEZONE_OPTIONS: string[] = (() => {
+  try {
+    const supported = (Intl as unknown as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf;
+    if (typeof supported === "function") {
+      return supported("timeZone");
+    }
+  } catch {
+    // fall through
+  }
+  return [
+    "UTC",
+    "America/Los_Angeles",
+    "America/Denver",
+    "America/Chicago",
+    "America/New_York",
+    "Europe/London",
+    "Europe/Berlin",
+    "Asia/Kolkata",
+    "Asia/Singapore",
+    "Asia/Tokyo",
+    "Australia/Sydney",
+  ];
+})();
+
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const WEEKDAY_LETTERS = ["M", "T", "W", "T", "F", "S", "S"];
 const WEEKDAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -626,16 +883,56 @@ function convertWeightClient(w: number, from: WeightUnit, to: WeightUnit): numbe
   return Math.round(raw * 10) / 10;
 }
 
-function computeSetPr(set: WorkoutSet, prBest: ExercisePrBest | null | undefined): string | null {
-  if (!set.completed || set.set_type === "warmup") return null;
-  if (set.weight === null || set.reps === null || set.weight <= 0 || set.reps <= 0) return null;
-  if (!prBest) return null; // Need prior history to celebrate beating a PR
-  const e1rm = Math.round(set.weight * (1 + set.reps / 30) * 10) / 10;
-  if (prBest.best_weight !== null && set.weight > prBest.best_weight) return "Weight PR";
-  if (prBest.best_e1rm !== null && e1rm > prBest.best_e1rm) return "1RM PR";
-  const vol = Math.round(set.weight * set.reps * 10) / 10;
-  if (prBest.best_volume !== null && vol > prBest.best_volume) return "Vol PR";
-  return null;
+interface PrAchievement {
+  label: string;
+  current: string;
+  previous: string;
+}
+
+function computeSetPrAchievements(
+  set: WorkoutSet,
+  prBest: ExercisePrBest | null | undefined,
+  unit: WeightUnit = "lb",
+): PrAchievement[] {
+  if (!set.completed || set.set_type === "warmup") return [];
+  if (set.weight === null || set.reps === null || set.weight <= 0 || set.reps <= 0) return [];
+  if (!prBest) return []; // Need prior history to celebrate beating a PR
+  const w = set.weight;
+  const r = set.reps;
+  const e1rm = Math.round(w * (1 + r / 30) * 10) / 10;
+  const vol = Math.round(w * r * 10) / 10;
+  const out: PrAchievement[] = [];
+  const prevRep = (prBest.rep_maxes ?? []).find((x) => x.reps === r)?.weight ?? null;
+  if (prevRep !== null && w > prevRep) {
+    out.push({
+      label: r === 1 ? "1RM PR" : `${r}RM PR`,
+      current: `${w} ${unit} × ${r}`,
+      previous: `${prevRep} ${unit} × ${r}`,
+    });
+  }
+  if (prBest.best_e1rm !== null && e1rm > prBest.best_e1rm) {
+    out.push({
+      label: "Est. 1RM PR",
+      current: `${e1rm} ${unit} est. 1RM (${w} × ${r})`,
+      previous: `${prBest.best_e1rm} ${unit}`,
+    });
+  }
+  if (prBest.best_volume !== null && vol > prBest.best_volume) {
+    out.push({
+      label: "Volume PR",
+      current: `${vol} ${unit} (${w} × ${r})`,
+      previous: `${prBest.best_volume} ${unit}`,
+    });
+  }
+  return out;
+}
+
+function computeSetPr(
+  set: WorkoutSet,
+  prBest: ExercisePrBest | null | undefined,
+  unit: WeightUnit = "lb",
+): string | null {
+  return computeSetPrAchievements(set, prBest, unit)[0]?.label ?? null;
 }
 
 function calcPlatesPerSide(targetWeight: number, barWeight: number, unit: WeightUnit): { plates: number[]; remainder: number } {
@@ -683,6 +980,29 @@ export default function App() {
   const [checkingAuth, setCheckingAuth] = useState(true);
 
   useEffect(() => {
+    document.documentElement.dataset.theme = normalizeTheme(currentUser?.theme);
+  }, [currentUser?.theme]);
+
+  function handleAuthenticated(user: User) {
+    try {
+      localStorage.setItem(LAST_ACTIVITY_KEY, String(Date.now()));
+    } catch {
+      // ignore unavailable storage
+    }
+    setCurrentUser(user);
+  }
+
+  function handleLoggedOut() {
+    clearLastActivity();
+    try {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    } catch {
+      // ignore history errors
+    }
+    setCurrentUser(null);
+  }
+
+  useEffect(() => {
     let cancelled = false;
     getMe()
       .then((user) => {
@@ -709,7 +1029,7 @@ export default function App() {
   }
 
   if (currentUser === null) {
-    return <AuthScreen onAuthenticated={setCurrentUser} />;
+    return <AuthScreen onAuthenticated={handleAuthenticated} />;
   }
 
   return (
@@ -717,7 +1037,7 @@ export default function App() {
       key={currentUser.id}
       currentUser={currentUser}
       onUserUpdated={setCurrentUser}
-      onLoggedOut={() => setCurrentUser(null)}
+      onLoggedOut={handleLoggedOut}
     />
   );
 }
@@ -1143,20 +1463,90 @@ function AdminModal({ onClose }: { onClose: () => void }) {
 
 function AccountModal({
   user,
+  coachLinks,
+  onRespondCoach,
   onClose,
   onUserUpdated,
   onLoggedOut,
 }: {
   user: User;
+  coachLinks: CoachLink[];
+  onRespondCoach: (linkId: number, action: "accept" | "decline" | "end") => Promise<void>;
   onClose: () => void;
   onUserUpdated: (user: User) => void;
   onLoggedOut: () => void;
 }) {
+  const pendingCoachLinks = coachLinks.filter((l) => l.status === "pending");
+  const activeCoachLinks = coachLinks.filter((l) => l.status === "active");
+  const declinedCoachLinks = coachLinks.filter((l) => l.status === "declined");
+  const hasCoach = pendingCoachLinks.length > 0 || activeCoachLinks.length > 0;
   const [name, setName] = useState(user.name);
   const [phone, setPhone] = useState(user.phone ?? "");
+  const [accountTimezone, setAccountTimezone] = useState(user.timezone || browserTimezone());
   const [profileBusy, setProfileBusy] = useState(false);
   const [profileMsg, setProfileMsg] = useState<string | null>(null);
   const [profileError, setProfileError] = useState<string | null>(null);
+
+  const [details, setDetails] = useState({
+    date_of_birth: "",
+    address: "",
+    emergency_contact_name: "",
+    emergency_contact_phone: "",
+    tags: "",
+  });
+  const [detailsLoaded, setDetailsLoaded] = useState(false);
+  const [detailsBusy, setDetailsBusy] = useState(false);
+  const [detailsMsg, setDetailsMsg] = useState<string | null>(null);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!hasCoach) {
+      setDetailsLoaded(true);
+      return;
+    }
+    let cancelled = false;
+    getMyProfile()
+      .then((p) => {
+        if (cancelled) return;
+        setDetails({
+          date_of_birth: p.date_of_birth ?? "",
+          address: p.address ?? "",
+          emergency_contact_name: p.emergency_contact_name ?? "",
+          emergency_contact_phone: p.emergency_contact_phone ?? "",
+          tags: p.tags ?? "",
+        });
+        setDetailsLoaded(true);
+      })
+      .catch(() => {
+        if (!cancelled) setDetailsLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasCoach]);
+
+  async function saveDetails(e: FormEvent) {
+    e.preventDefault();
+    setDetailsMsg(null);
+    setDetailsError(null);
+    setDetailsBusy(true);
+    try {
+      const updated = await updateMyProfile(details);
+      setDetails({
+        date_of_birth: updated.date_of_birth ?? "",
+        address: updated.address ?? "",
+        emergency_contact_name: updated.emergency_contact_name ?? "",
+        emergency_contact_phone: updated.emergency_contact_phone ?? "",
+        tags: updated.tags ?? "",
+      });
+      setDetailsMsg("Personal details saved.");
+    } catch (err) {
+      setDetailsError(errorMessage(err));
+    } finally {
+      setDetailsBusy(false);
+    }
+  }
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -1189,7 +1579,11 @@ function AccountModal({
     }
     setProfileBusy(true);
     try {
-      const updated = await updateMe({ name: name.trim(), phone: phone.trim() });
+      const updated = await updateMe({
+        name: name.trim(),
+        phone: phone.trim(),
+        timezone: accountTimezone,
+      });
       onUserUpdated(updated);
       setProfileMsg("Profile saved.");
     } catch (err) {
@@ -1292,7 +1686,7 @@ function AccountModal({
           </button>
         </div>
         <p className="muted small account-meta">
-          {user.email} · {user.role === "trainer" ? "Trainer" : "Client"}
+          {user.email}
         </p>
 
         <form className="account-section" onSubmit={saveProfile}>
@@ -1305,12 +1699,143 @@ function AccountModal({
             <span>Phone</span>
             <input type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} autoComplete="tel" />
           </label>
+          <label className="auth-field">
+            <span>Timezone</span>
+            <select
+              value={accountTimezone}
+              onChange={(e) => setAccountTimezone(e.target.value)}
+              aria-label="Timezone"
+            >
+              {!TIMEZONE_OPTIONS.includes(accountTimezone) && (
+                <option value={accountTimezone}>{accountTimezone}</option>
+              )}
+              {TIMEZONE_OPTIONS.map((tz) => (
+                <option key={tz} value={tz}>
+                  {tz}
+                </option>
+              ))}
+            </select>
+          </label>
           {profileError !== null && <p className="auth-error">{profileError}</p>}
           {profileMsg !== null && <p className="auth-ok">{profileMsg}</p>}
           <button type="submit" className="btn primary" disabled={profileBusy}>
             {profileBusy ? "Saving…" : "Save Profile"}
           </button>
         </form>
+
+        {hasCoach && (
+        <form className="account-section" onSubmit={saveDetails}>
+          <h3>Personal details</h3>
+          <p className="muted small">Shared with your coach (shown on your client profile).</p>
+          {detailsLoaded && (
+            <>
+              <label className="auth-field">
+                <span>Date of birth</span>
+                <input
+                  type="date"
+                  value={details.date_of_birth}
+                  onChange={(e) => setDetails({ ...details, date_of_birth: e.target.value })}
+                />
+              </label>
+              <label className="auth-field">
+                <span>Address</span>
+                <input
+                  value={details.address}
+                  onChange={(e) => setDetails({ ...details, address: e.target.value })}
+                />
+              </label>
+              <label className="auth-field">
+                <span>Emergency contact name</span>
+                <input
+                  value={details.emergency_contact_name}
+                  onChange={(e) => setDetails({ ...details, emergency_contact_name: e.target.value })}
+                />
+              </label>
+              <label className="auth-field">
+                <span>Emergency contact phone</span>
+                <input
+                  type="tel"
+                  value={details.emergency_contact_phone}
+                  onChange={(e) => setDetails({ ...details, emergency_contact_phone: e.target.value })}
+                />
+              </label>
+              <label className="auth-field">
+                <span>Tags (comma-separated)</span>
+                <input
+                  placeholder="e.g. strength, morning, beginner"
+                  value={details.tags}
+                  onChange={(e) => setDetails({ ...details, tags: e.target.value })}
+                />
+              </label>
+              {detailsError !== null && <p className="auth-error">{detailsError}</p>}
+              {detailsMsg !== null && <p className="auth-ok">{detailsMsg}</p>}
+              <button type="submit" className="btn primary" disabled={detailsBusy}>
+                {detailsBusy ? "Saving…" : "Save Personal Details"}
+              </button>
+            </>
+          )}
+        </form>
+        )}
+
+        <div className="account-section">
+          <h3>Coaches</h3>
+          {pendingCoachLinks.length === 0 && activeCoachLinks.length === 0 && declinedCoachLinks.length === 0 && (
+            <p className="muted small">You are not being coached by anyone.</p>
+          )}
+          <ul className="coach-link-list">
+            {pendingCoachLinks.map((l) => (
+              <li key={l.relationship_id}>
+                <span>
+                  <strong>{l.name}</strong> wants to coach you.
+                </span>
+                <span className="coach-link-actions">
+                  <button type="button" className="btn small primary" onClick={() => void onRespondCoach(l.relationship_id, "accept")}>
+                    Accept
+                  </button>
+                  <button type="button" className="btn small" onClick={() => void onRespondCoach(l.relationship_id, "decline")}>
+                    Decline
+                  </button>
+                </span>
+              </li>
+            ))}
+            {declinedCoachLinks.map((l) => (
+              <li key={l.relationship_id}>
+                <span>
+                  <strong>{l.name}</strong> <span className="muted small">invite declined</span>
+                </span>
+                <span className="coach-link-actions">
+                  <button
+                    type="button"
+                    className="btn small primary"
+                    onClick={() => void onRespondCoach(l.relationship_id, "accept")}
+                  >
+                    Accept again
+                  </button>
+                </span>
+              </li>
+            ))}
+            {activeCoachLinks.map((l) => (
+              <li key={l.relationship_id}>
+                <span>
+                  <strong>{l.name}</strong> <span className="muted small">is coaching you</span>
+                </span>
+                <span className="coach-link-actions">
+                  <button
+                    type="button"
+                    className="btn small danger-outline"
+                    onClick={() => {
+                      if (window.confirm("Leave " + l.name + " as your coach?")) {
+                        void onRespondCoach(l.relationship_id, "end");
+                      }
+                    }}
+                  >
+                    Leave
+                  </button>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
 
         <form className="account-section" onSubmit={handleImportCsv}>
           <h3>Import Training Data</h3>
@@ -1404,7 +1929,250 @@ function AccountModal({
   );
 }
 
-type Screen = "today" | "templates" | "history" | "exercises" | "clients" | "client" | "programs";
+type Screen =
+  | "dashboard"
+  | "reviews"
+  | "review"
+  | "invites"
+  | "today"
+  | "sessions"
+  | "templates"
+  | "history"
+  | "exercises"
+  | "clients"
+  | "client"
+  | "programs"
+  | "schedule"
+  | "business"
+  | "billing"
+  | "settings"
+  | "invoice";
+
+type ReviewBack = "reviews" | "clients" | "client";
+type ClientTab = "overview" | "training" | "growth" | "notes" | "reports" | "billing";
+
+interface RouteState {
+  screen: Screen;
+  selectedClientId: number | null;
+  selectedInvoiceId: number | null;
+  reviewSessionId: number | null;
+  reviewBackScreen: ReviewBack;
+}
+
+function defaultRoute(isCoach: boolean): RouteState {
+  return {
+    screen: isCoach ? "dashboard" : "today",
+    selectedClientId: null,
+    selectedInvoiceId: null,
+    reviewSessionId: null,
+    reviewBackScreen: "reviews",
+  };
+}
+
+function parseHashRoute(hash: string, isCoach: boolean): RouteState | null {
+  const raw = hash.replace(/^#\/?/, "").split("?")[0];
+  const parts = raw.split("/").filter(Boolean);
+  if (parts.length === 0) return null;
+  const base: RouteState = {
+    screen: isCoach ? "dashboard" : "today",
+    selectedClientId: null,
+    selectedInvoiceId: null,
+    reviewSessionId: null,
+    reviewBackScreen: "reviews",
+  };
+  switch (parts[0]) {
+    case "today":
+      return { ...base, screen: isCoach ? "dashboard" : "today" };
+    case "dashboard":
+      return isCoach ? { ...base, screen: "dashboard" } : null;
+    case "invites":
+      return isCoach ? { ...base, screen: "invites" } : null;
+    case "reviews": {
+      if (!isCoach) return null;
+      if (parts.length >= 2) {
+        const id = Number(parts[1]);
+        if (Number.isFinite(id) && id > 0) {
+          return { ...base, screen: "review", reviewSessionId: id, reviewBackScreen: "reviews" };
+        }
+      }
+      return { ...base, screen: "reviews" };
+    }
+    case "clients": {
+      if (!isCoach) return null;
+      if (parts.length >= 4 && parts[2] === "review") {
+        const clientId = Number(parts[1]);
+        const sessionId = Number(parts[3]);
+        if (Number.isFinite(clientId) && clientId > 0 && Number.isFinite(sessionId) && sessionId > 0) {
+          return {
+            ...base,
+            screen: "review",
+            selectedClientId: clientId,
+            reviewSessionId: sessionId,
+            reviewBackScreen: "client",
+          };
+        }
+      }
+      if (parts.length >= 2) {
+        const clientId = Number(parts[1]);
+        if (Number.isFinite(clientId) && clientId > 0) {
+          return { ...base, screen: "client", selectedClientId: clientId };
+        }
+      }
+      return { ...base, screen: "clients" };
+    }
+    case "calendar":
+      return isCoach ? { ...base, screen: "schedule" } : null;
+    case "programs":
+      return isCoach ? { ...base, screen: "programs" } : null;
+    case "business":
+      return isCoach ? { ...base, screen: "business" } : null;
+    case "billing":
+      return !isCoach ? { ...base, screen: "billing" } : null;
+    case "invoice": {
+      if (parts.length < 2) return null;
+      const id = Number(parts[1]);
+      if (!Number.isFinite(id) || id <= 0) return null;
+      return { ...base, screen: "invoice", selectedInvoiceId: id };
+    }
+    case "settings":
+      return { ...base, screen: "settings" };
+    case "sessions":
+      return !isCoach ? { ...base, screen: "sessions" } : null;
+    case "templates":
+      return !isCoach ? { ...base, screen: "templates" } : null;
+    case "history":
+      return !isCoach ? { ...base, screen: "history" } : null;
+    case "exercises":
+      return { ...base, screen: "exercises" };
+    default:
+      return null;
+  }
+}
+
+function buildHashRoute(route: RouteState, isCoach: boolean): string {
+  switch (route.screen) {
+    case "client":
+      return route.selectedClientId != null ? `#/clients/${route.selectedClientId}` : "#/clients";
+    case "review":
+      if (route.reviewBackScreen === "client" && route.selectedClientId != null) {
+        return `#/clients/${route.selectedClientId}/review/${route.reviewSessionId ?? ""}`;
+      }
+      return route.reviewSessionId != null ? `#/reviews/${route.reviewSessionId}` : "#/reviews";
+    case "dashboard":
+      return isCoach ? "#/dashboard" : "#/today";
+    case "today":
+      return "#/today";
+    case "clients":
+      return "#/clients";
+    case "invites":
+      return "#/invites";
+    case "reviews":
+      return "#/reviews";
+    case "schedule":
+      return "#/calendar";
+    case "programs":
+      return "#/programs";
+    case "business":
+      return "#/business";
+    case "billing":
+      return "#/billing";
+    case "settings":
+      return "#/settings";
+    case "invoice":
+      return route.selectedInvoiceId != null ? `#/invoice/${route.selectedInvoiceId}` : "#/billing";
+    case "sessions":
+      return "#/sessions";
+    case "templates":
+      return "#/templates";
+    case "history":
+      return "#/history";
+    case "exercises":
+      return "#/exercises";
+    default:
+      return isCoach ? "#/dashboard" : "#/today";
+  }
+}
+
+function getInitialRoute(isCoach: boolean, userId: number): RouteState {
+  const fromHash = parseHashRoute(window.location.hash, isCoach);
+  if (fromHash) return fromHash;
+  try {
+    const saved = localStorage.getItem(`gymnote:route:v1:${userId}`);
+    if (saved) {
+      const parsed = parseHashRoute(saved, isCoach);
+      if (parsed) return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return defaultRoute(isCoach);
+}
+
+function useDraftState<T>(key: string, initial: T) {
+  const load = (k: string): T => {
+    try {
+      const raw = localStorage.getItem(k);
+      if (raw !== null) return JSON.parse(raw) as T;
+    } catch {
+      // ignore storage errors
+    }
+    return initial;
+  };
+  const [state, setState] = useState<T>(() => load(key));
+  const keyRef = useRef(key);
+  useEffect(() => {
+    if (keyRef.current !== key) {
+      keyRef.current = key;
+      setState(load(key));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(key, JSON.stringify(state));
+    } catch {
+      // ignore storage errors
+    }
+  }, [key, state]);
+  return [state, setState] as const;
+}
+
+function tagStyle(tag: string): React.CSSProperties {
+  let hash = 0;
+  for (let i = 0; i < tag.length; i++) hash = (hash * 31 + tag.charCodeAt(i)) | 0;
+  const hue = Math.abs(hash) % 360;
+  return {
+    background: `hsl(${hue} 85% 94%)`,
+    color: `hsl(${hue} 55% 28%)`,
+    borderColor: `hsl(${hue} 70% 80%)`,
+  };
+}
+
+function sessionStatusBadge(s: SessionSummary) {
+  if (!s.finished_at) return <span className="badge muted-badge">In progress</span>;
+  if (s.session_date > todayIso()) return <span className="badge muted-badge">Upcoming</span>;
+  if (s.reviewed_at) return <span className="badge reviewed-badge">Reviewed</span>;
+  return <span className="badge unreviewed">Needs review</span>;
+}
+
+function readClientTab(clientId: number): ClientTab {
+  try {
+    const v = localStorage.getItem(`gymnote:client-tab:v1:${clientId}`);
+    if (
+      v === "overview" ||
+      v === "training" ||
+      v === "growth" ||
+      v === "notes" ||
+      v === "reports" ||
+      v === "billing"
+    ) {
+      return v;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "overview";
+}
 
 function WorkoutApp({
   currentUser,
@@ -1426,11 +2194,100 @@ function WorkoutApp({
   const [schedule, setSchedule] = useState<TemplateScheduleEntry[]>([]);
   const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
 
-  const [screen, setScreen] = useState<Screen>(currentUser.role === "trainer" ? "clients" : "today");
-  const [selectedClientId, setSelectedClientId] = useState<number | null>(null);
+  const workspaces = currentUser.workspaces ?? [];
+  const activeWorkspaces = workspaces.filter((w) => w.status === "active");
+  const pendingWorkspaceInvites = workspaces.filter((w) => w.status === "pending");
+  const declinedWorkspaceInvites = workspaces.filter(
+    (w) => w.status === "declined" && w.role === "coach",
+  );
+
+  function defaultWorkspaceId(list: WorkspaceSummary[], saved?: string | null): number {
+    if (saved) {
+      const savedId = Number(saved);
+      if (list.some((w) => w.id === savedId)) return savedId;
+    }
+    return list.find((w) => w.kind !== "personal")?.id ?? list[0]?.id ?? 0;
+  }
+
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<number>(() =>
+    defaultWorkspaceId(
+      activeWorkspaces,
+      (() => {
+        try {
+          return localStorage.getItem("gymnote:workspace:v1:" + currentUser.id);
+        } catch {
+          return null;
+        }
+      })(),
+    ),
+  );
+  const activeWorkspace = activeWorkspaces.find((w) => w.id === activeWorkspaceId) ?? activeWorkspaces[0] ?? null;
+  const isCoachWorkspace =
+    !!activeWorkspace &&
+    activeWorkspace.kind !== "personal" &&
+    (activeWorkspace.role === "owner" || activeWorkspace.role === "coach");
+
+  const initialRoute = getInitialRoute(isCoachWorkspace, currentUser.id);
+  const [screen, setScreen] = useState<Screen>(initialRoute.screen);
+  const [selectedClientId, setSelectedClientId] = useState<number | null>(
+    initialRoute.selectedClientId,
+  );
+  const [reviewSessionId, setReviewSessionId] = useState<number | null>(
+    initialRoute.reviewSessionId,
+  );
+  const [selectedInvoiceId, setSelectedInvoiceId] = useState<number | null>(
+    initialRoute.selectedInvoiceId,
+  );
+  const [reviewBackScreen, setReviewBackScreen] = useState<ReviewBack>(
+    initialRoute.reviewBackScreen,
+  );
+  const hashSyncedRef = useRef(false);
+
+  // Keep the URL hash + saved route in sync with navigation, and restore on
+  // refresh/back-forward so reloads stay on the same screen/client/session.
+  useEffect(() => {
+    if (!activeWorkspace) return;
+    const hash = buildHashRoute(
+      { screen, selectedClientId, selectedInvoiceId, reviewSessionId, reviewBackScreen },
+      isCoachWorkspace,
+    );
+    try {
+      localStorage.setItem(`gymnote:route:v1:${currentUser.id}`, hash);
+    } catch {
+      // ignore storage errors
+    }
+    if (window.location.hash !== hash) {
+      if (hashSyncedRef.current) {
+        window.history.pushState(null, "", hash);
+      } else {
+        window.history.replaceState(null, "", hash);
+      }
+    }
+    hashSyncedRef.current = true;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen, selectedClientId, selectedInvoiceId, reviewSessionId, reviewBackScreen, activeWorkspace?.id, isCoachWorkspace]);
+
+  useEffect(() => {
+    function applyFromUrl() {
+      const route = parseHashRoute(window.location.hash, isCoachWorkspace);
+      if (!route) return;
+      setScreen(route.screen);
+      setSelectedClientId(route.selectedClientId);
+      setSelectedInvoiceId(route.selectedInvoiceId);
+      setReviewSessionId(route.reviewSessionId);
+      setReviewBackScreen(route.reviewBackScreen);
+    }
+    window.addEventListener("popstate", applyFromUrl);
+    window.addEventListener("hashchange", applyFromUrl);
+    return () => {
+      window.removeEventListener("popstate", applyFromUrl);
+      window.removeEventListener("hashchange", applyFromUrl);
+    };
+  }, [isCoachWorkspace]);
   const [selectedDate, setSelectedDate] = useState<string>(todayIso());
   const [myAssignments, setMyAssignments] = useState<Assignment[]>([]);
   const [coachLinks, setCoachLinks] = useState<CoachLink[]>([]);
+  const [trainerSlots, setTrainerSlots] = useState<TrainerSlot[]>([]);
   // Which session tab is open on the selected day (null = first one).
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<SessionDetail | null>(null);
@@ -1441,12 +2298,18 @@ function WorkoutApp({
   const [defaultUnit, setDefaultUnit] = useState<WeightUnit>(currentUser.default_weight_unit ?? "lb");
   const [defaultRest, setDefaultRest] = useState<number>(currentUser.default_rest_sec ?? 90);
   const [warnMinutes, setWarnMinutes] = useState<number>(currentUser.warn_minutes ?? 75);
+  const [timezone, setTimezone] = useState<string>(currentUser.timezone || browserTimezone());
+  const [currency, setCurrency] = useState<string>(currentUser.currency || "USD");
+  const [theme, setTheme] = useState<ThemeName>(normalizeTheme(currentUser.theme));
 
   useEffect(() => {
     setDefaultUnit(currentUser.default_weight_unit ?? "lb");
     setDefaultRest(currentUser.default_rest_sec ?? 90);
     setWarnMinutes(currentUser.warn_minutes ?? 75);
-  }, [currentUser.default_weight_unit, currentUser.default_rest_sec, currentUser.warn_minutes]);
+    setTimezone(currentUser.timezone || browserTimezone());
+    setCurrency(currentUser.currency || "USD");
+    setTheme(normalizeTheme(currentUser.theme));
+  }, [currentUser.default_weight_unit, currentUser.default_rest_sec, currentUser.warn_minutes, currentUser.timezone, currentUser.currency, currentUser.theme]);
 
   // Collapsible sidebar: remembered in this browser; open by default on wide screens,
   // closed by default on narrow (phone) screens.
@@ -1462,9 +2325,22 @@ function WorkoutApp({
 
   const [accountOpen, setAccountOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const notifRef = useRef<HTMLDivElement | null>(null);
+  const [pushState, setPushState] = useState<
+    "unknown" | "unsupported" | "off" | "on" | "denied" | "busy"
+  >("unknown");
+  const [pushError, setPushError] = useState<string | null>(null);
+  const [goalToast, setGoalToast] = useState<{ title: string; body: string; celebrate: boolean } | null>(
+    null,
+  );
+  const goalToastTimerRef = useRef<number | null>(null);
+  const myGoalsRef = useRef<ClientGoal[]>([]);
 
   function setSidebar(open: boolean) {
     setSidebarOpen(open);
@@ -1535,6 +2411,22 @@ function WorkoutApp({
     void updateMe({ warn_minutes: minutes }).then(onUserUpdated).catch(() => {});
   }
 
+  function changeTimezone(nextTimezone: string) {
+    setTimezone(nextTimezone);
+    void updateMe({ timezone: nextTimezone }).then(onUserUpdated).catch(() => {});
+  }
+
+  function changeCurrency(nextCurrency: string) {
+    setCurrency(nextCurrency);
+    void updateMe({ currency: nextCurrency }).then(onUserUpdated).catch(() => {});
+  }
+
+  function changeTheme(nextTheme: ThemeName) {
+    setTheme(nextTheme);
+    document.documentElement.dataset.theme = nextTheme;
+    void updateMe({ theme: nextTheme }).then(onUserUpdated).catch(() => {});
+  }
+
   const loadSessions = useCallback(async (silent = false) => {
     if (!silent && sessions.length === 0) {
       setSessionsLoading(true);
@@ -1572,6 +2464,30 @@ function WorkoutApp({
     void loadScheduleAndTemplates();
   }, [loadScheduleAndTemplates]);
 
+  const loadTrainerCalendar = useCallback(async () => {
+    if (!isCoachWorkspace) {
+      setTrainerSlots([]);
+      return;
+    }
+    try {
+      const list = await getTrainerCalendar(currentUser.id);
+      setTrainerSlots(Array.isArray(list) ? list : []);
+    } catch {
+      // Non-blocking: the calendar screen shows its own error on manual retry.
+    }
+  }, [isCoachWorkspace, currentUser.id]);
+
+  useEffect(() => {
+    void loadTrainerCalendar();
+  }, [loadTrainerCalendar, activeWorkspaceId]);
+
+  useEffect(() => {
+    if (activeWorkspaces.length === 0) return;
+    if (!activeWorkspaces.some((w) => w.id === activeWorkspaceId)) {
+      setActiveWorkspaceId(defaultWorkspaceId(activeWorkspaces));
+    }
+  }, [activeWorkspaces, activeWorkspaceId]);
+
   useEffect(() => {
     listAssignments()
       .then((list) => setMyAssignments(Array.isArray(list) ? list : []))
@@ -1581,10 +2497,32 @@ function WorkoutApp({
       .catch(() => {});
   }, [currentUser.id]);
 
+  function selectWorkspace(workspaceId: number, list: WorkspaceSummary[] = activeWorkspaces) {
+    setActiveWorkspaceId(workspaceId);
+    try {
+      localStorage.setItem("gymnote:workspace:v1:" + currentUser.id, String(workspaceId));
+    } catch {
+      // ignore unavailable storage
+    }
+    const next = list.find((w) => w.id === workspaceId);
+    setScreen(next && next.kind !== "personal" ? "dashboard" : "today");
+    setSelectedClientId(null);
+    setReviewSessionId(null);
+  }
+
+  async function refreshWorkspaces() {
+    const updated = await getMe();
+    onUserUpdated(updated);
+    return updated.workspaces ?? [];
+  }
+
   async function respondCoach(linkId: number, action: "accept" | "decline" | "end") {
     await respondCoachLink(linkId, action);
     setCoachLinks(await getCoachLinks());
+    const updatedWorkspaces = await refreshWorkspaces().catch(() => activeWorkspaces);
     if (action === "accept") {
+      const accepted = updatedWorkspaces.find((w) => w.member_id === linkId && w.status === "active");
+      if (accepted) selectWorkspace(accepted.id, updatedWorkspaces.filter((w) => w.status === "active"));
       await Promise.all([loadSessions(true), loadScheduleAndTemplates()]);
     }
     listAssignments()
@@ -1953,27 +2891,336 @@ function WorkoutApp({
     onLoggedOut();
   }
 
+  // Idle session timeout: after 30 minutes without user interaction, sign out
+  // and invalidate the server session. Background sync does not count as activity.
+  useEffect(() => {
+    let loggedOut = false;
+    let last = Date.now();
+    let lastPersist = 0;
+    try {
+      const stored = Number(localStorage.getItem(LAST_ACTIVITY_KEY));
+      if (Number.isFinite(stored) && stored > 0) {
+        if (Date.now() - stored >= SESSION_IDLE_TIMEOUT_MS) {
+          loggedOut = true;
+          clearLastActivity();
+          void logout()
+            .catch(() => {})
+            .finally(() => onLoggedOut());
+          return;
+        }
+        last = stored;
+      }
+    } catch {
+      // ignore unavailable storage
+    }
+
+    function expire() {
+      if (loggedOut) return;
+      loggedOut = true;
+      clearLastActivity();
+      void logout()
+        .catch(() => {})
+        .finally(() => onLoggedOut());
+    }
+
+    function touch() {
+      if (loggedOut) return;
+      const now = Date.now();
+      last = now;
+      if (now - lastPersist > 5000) {
+        lastPersist = now;
+        try {
+          localStorage.setItem(LAST_ACTIVITY_KEY, String(now));
+        } catch {
+          // ignore unavailable storage
+        }
+      }
+    }
+
+    function onVisibility() {
+      if (document.visibilityState === "visible" && Date.now() - last >= SESSION_IDLE_TIMEOUT_MS) {
+        expire();
+      }
+    }
+
+    const events: (keyof DocumentEventMap)[] = ["pointerdown", "keydown", "touchstart", "scroll", "wheel"];
+    for (const evt of events) {
+      document.addEventListener(evt, touch, { capture: true, passive: true } as AddEventListenerOptions);
+    }
+    document.addEventListener("visibilitychange", onVisibility);
+    const interval = window.setInterval(() => {
+      if (Date.now() - last >= SESSION_IDLE_TIMEOUT_MS) expire();
+    }, 15_000);
+    return () => {
+      for (const evt of events) {
+        document.removeEventListener(evt, touch, { capture: true } as EventListenerOptions);
+      }
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.clearInterval(interval);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const loadNotifications = useCallback(async () => {
+    try {
+      const res = await listNotifications();
+      setNotifications(Array.isArray(res.notifications) ? res.notifications : []);
+      setUnreadCount(res.unread_count ?? 0);
+    } catch {
+      // Non-blocking; notifications refresh on next poll/open.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadNotifications();
+    function onVisible() {
+      if (document.visibilityState === "visible") void loadNotifications();
+    }
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadNotifications();
+    }, 15_000);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+      window.clearInterval(id);
+    };
+  }, [loadNotifications, currentUser.id]);
+
+  useEffect(() => {
+    if (!notifOpen) return;
+    function onDown(e: MouseEvent) {
+      if (notifRef.current && !notifRef.current.contains(e.target as Node)) setNotifOpen(false);
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setNotifOpen(false);
+    }
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [notifOpen]);
+
+  useEffect(() => {
+    function refreshPushState() {
+      if (
+        typeof Notification === "undefined" ||
+        !("serviceWorker" in navigator) ||
+        !("PushManager" in window)
+      ) {
+        setPushState("unsupported");
+        return;
+      }
+      if (Notification.permission === "denied") {
+        setPushState("denied");
+        return;
+      }
+      navigator.serviceWorker
+        .getRegistration()
+        .then(async (reg) => {
+          if (!reg) {
+            setPushState("off");
+            return;
+          }
+          const sub = await reg.pushManager.getSubscription();
+          setPushState(sub ? "on" : "off");
+        })
+        .catch(() => setPushState("off"));
+    }
+    refreshPushState();
+  }, []);
+
+  async function enablePush() {
+    if (
+      typeof Notification === "undefined" ||
+      !("serviceWorker" in navigator) ||
+      !("PushManager" in window)
+    ) {
+      setPushState("unsupported");
+      return;
+    }
+    setPushError(null);
+    setPushState("busy");
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        setPushState(perm === "denied" ? "denied" : "off");
+        return;
+      }
+      const reg = await navigator.serviceWorker.ready;
+      const { public_key } = await getPushPublicKey();
+      const existing = await reg.pushManager.getSubscription();
+      const sub =
+        existing ??
+        (await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(public_key),
+        }));
+      const json = sub.toJSON();
+      if (!json.endpoint || !json.keys?.p256dh || !json.keys?.auth) {
+        throw new Error("Invalid push subscription.");
+      }
+      await subscribePush({
+        endpoint: json.endpoint,
+        keys: { p256dh: json.keys.p256dh, auth: json.keys.auth },
+      });
+      setPushState("on");
+    } catch (err) {
+      setPushError(errorMessage(err));
+      setPushState("off");
+    }
+  }
+
+  async function disablePush() {
+    setPushError(null);
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      const sub = await reg?.pushManager.getSubscription();
+      if (sub) {
+        await unsubscribePush(sub.endpoint).catch(() => {});
+        await sub.unsubscribe().catch(() => {});
+      }
+      setPushState("off");
+    } catch (err) {
+      setPushError(errorMessage(err));
+    }
+  }
+
+  async function markRead(n: AppNotification) {
+    if (n.read_at) return;
+    setNotifications((list) =>
+      list.map((x) => (x.id === n.id ? { ...x, read_at: new Date().toISOString() } : x)),
+    );
+    setUnreadCount((c) => Math.max(0, c - 1));
+    try {
+      await markNotificationRead(n.id);
+    } catch {
+      void loadNotifications();
+    }
+  }
+
+  async function markAllRead() {
+    setNotifications((list) =>
+      list.map((x) => (x.read_at ? x : { ...x, read_at: new Date().toISOString() })),
+    );
+    setUnreadCount(0);
+    try {
+      await markAllNotificationsRead();
+    } catch {
+      void loadNotifications();
+    }
+  }
+
+  const loadMyGoals = useCallback(async (): Promise<ClientGoal[]> => {
+    try {
+      const rows = await listMyGoals();
+      return Array.isArray(rows) ? rows : [];
+    } catch {
+      return [];
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMyGoals().then((rows) => {
+      myGoalsRef.current = rows;
+    });
+  }, [loadMyGoals, currentUser.id]);
+
+  useEffect(() => {
+    async function onSetLogged() {
+      const prev = myGoalsRef.current;
+      const rows = await loadMyGoals();
+      myGoalsRef.current = rows;
+      if (!detail) return;
+      const blocks = detail.blocks ?? [];
+      const matchesSession = (g: ClientGoal) =>
+        blocks.some(
+          (b) =>
+            (g.exercise_id !== null && b.exercise_id === g.exercise_id) ||
+            (g.exercise_name &&
+              b.exercise_name.toLowerCase() === g.exercise_name.toLowerCase()),
+        );
+      const prevById = new Map(prev.map((g) => [g.id, g]));
+      const matching = rows.filter(matchesSession);
+      const newlyCompleted = matching.find(
+        (g) => g.status === "completed" && prevById.get(g.id)?.status !== "completed",
+      );
+      const newlyMilestone = matching.find((g) => {
+        const old = prevById.get(g.id);
+        return (g.milestones_reached ?? []).some(
+          (m) => !(old?.milestones_reached ?? []).includes(m),
+        );
+      });
+      let toast: { title: string; body: string; celebrate: boolean } | null = null;
+      if (newlyCompleted) {
+        const unit = newlyCompleted.unit ?? "";
+        toast = {
+          title: newlyCompleted.title,
+          body: `Goal achieved! ${newlyCompleted.current_value ?? newlyCompleted.target_value ?? "—"} / ${newlyCompleted.target_value ?? "—"} ${unit}`,
+          celebrate: true,
+        };
+      } else if (newlyMilestone) {
+        const newMs = (newlyMilestone.milestones_reached ?? []).filter(
+          (m) => !(prevById.get(newlyMilestone.id)?.milestones_reached ?? []).includes(m),
+        );
+        const unit = newlyMilestone.unit ?? "";
+        toast = {
+          title: newlyMilestone.title,
+          body: `${Math.max(...newMs)}% milestone reached — ${newlyMilestone.current_value ?? "—"} / ${newlyMilestone.target_value ?? "—"} ${unit}`,
+          celebrate: true,
+        };
+      } else {
+        const active = matching.find((g) => g.status === "active");
+        if (active) {
+          const unit = active.unit ?? "";
+          toast = {
+            title: active.title,
+            body: `${active.current_value ?? "—"} / ${active.target_value ?? "—"} ${unit} (${active.progress_percent ?? 0}%)${active.remaining !== null ? ` · ${active.remaining} ${unit} to go` : ""}`,
+            celebrate: false,
+          };
+        }
+      }
+      if (toast) {
+        setGoalToast(toast);
+        if (goalToastTimerRef.current) window.clearTimeout(goalToastTimerRef.current);
+        goalToastTimerRef.current = window.setTimeout(() => setGoalToast(null), 6000);
+      }
+    }
+    window.addEventListener("gymnote:set-logged", onSetLogged);
+    return () => window.removeEventListener("gymnote:set-logged", onSetLogged);
+  }, [detail, loadMyGoals]);
+
+  useEffect(() => {
+    return () => {
+      if (goalToastTimerRef.current) window.clearTimeout(goalToastTimerRef.current);
+    };
+  }, []);
+
   const today = todayIso();
   const isToday = selectedDate === today;
   
-  const navItems: { id: Screen; label: string }[] =
-    currentUser.role === "trainer"
-      ? [
-          { id: "clients", label: "Clients" },
-          { id: "programs", label: "Programs" },
-          { id: "today", label: "Today" },
-          { id: "templates", label: "Templates" },
-          { id: "history", label: "History & Stats" },
-          { id: "exercises", label: "Exercises" },
-        ]
-      : [
-          { id: "today", label: "Today" },
-          { id: "templates", label: "Templates" },
-          { id: "history", label: "History & Stats" },
-          { id: "exercises", label: "Exercises" },
-        ];
-  const pendingCoachLinks = coachLinks.filter((l) => l.status === "pending");
-  const activeCoachLinks = coachLinks.filter((l) => l.status === "active");
+  const navItems: { id: Screen; label: string }[] = isCoachWorkspace
+    ? [
+        { id: "dashboard", label: "Dashboard" },
+        { id: "clients", label: "Clients" },
+        { id: "invites", label: "Invites" },
+        { id: "reviews", label: "Reviews" },
+        { id: "schedule", label: "Calendar" },
+        { id: "programs", label: "Programs" },
+        { id: "business", label: "Business" },
+        { id: "exercises", label: "Exercises" },
+      ]
+    : [
+        { id: "today", label: "Today" },
+        { id: "sessions", label: "Sessions" },
+        { id: "templates", label: "Templates" },
+        { id: "history", label: "History & Stats" },
+        { id: "exercises", label: "Exercises" },
+        { id: "billing", label: "Billing" },
+      ];
   const selectedDateAssignments = myAssignments.filter((a) => assignmentMatchesDate(a, selectedDate));
 
   return (
@@ -2028,6 +3275,7 @@ function WorkoutApp({
           <span>{pullRefreshing ? "Refreshing…" : pullDy >= 48 ? "Release to refresh" : "Pull to refresh"}</span>
         </div>
       )}
+      <a className="skip-link" href="#main-content">Skip to main content</a>
       <header className="topbar">
         <button
           type="button"
@@ -2042,20 +3290,99 @@ function WorkoutApp({
         </button>
         <h1>GymNote</h1>
         <span className="topbar-sub">Workout log</span>
-        <TimersBar
-          timerKick={timerKick}
-          stopTimerKick={stopTimerKick}
-          defaultRest={defaultRest}
-          warnMinutes={warnMinutes}
-          onElapsedChange={(sec) => {
-            sessionElapsedRef.current = sec;
-          }}
-          onOverThreshold={() => {
-            if (activeId !== null && detail && !detail.finished_at && overtimeDismissedForRef.current !== detail.id) {
-              setOvertimeAsk(true);
-            }
-          }}
-        />
+        <div className={"timers-slot" + (screen === "today" ? "" : " timers-slot-hidden")}>
+          <TimersBar
+            timerKick={timerKick}
+            stopTimerKick={stopTimerKick}
+            defaultRest={defaultRest}
+            warnMinutes={warnMinutes}
+            onElapsedChange={(sec) => {
+              sessionElapsedRef.current = sec;
+            }}
+            onOverThreshold={() => {
+              if (activeId !== null && detail && !detail.finished_at && overtimeDismissedForRef.current !== detail.id) {
+                setOvertimeAsk(true);
+              }
+            }}
+          />
+        </div>
+        <div className="notif-menu" ref={notifRef}>
+          <button
+            type="button"
+            className="btn icon notif-bell"
+            onClick={() => {
+              setNotifOpen((o) => !o);
+              void loadNotifications();
+            }}
+            aria-haspopup="menu"
+            aria-expanded={notifOpen}
+            aria-label={unreadCount > 0 ? `${unreadCount} unread notifications` : "Notifications"}
+            title="Notifications"
+          >
+            🔔
+            {unreadCount > 0 && (
+              <span className="notif-badge">{unreadCount > 99 ? "99+" : unreadCount}</span>
+            )}
+          </button>
+          {notifOpen && (
+            <div className="notif-dropdown card" role="dialog" aria-label="Notifications">
+              <div className="notif-head">
+                <strong>Notifications</strong>
+                {unreadCount > 0 && (
+                  <button type="button" className="btn link small" onClick={() => void markAllRead()}>
+                    Mark all read
+                  </button>
+                )}
+              </div>
+              <div className="notif-push-row">
+                {pushState === "unsupported" && (
+                  <span className="muted small">Push notifications aren't supported in this browser.</span>
+                )}
+                {pushState === "denied" && (
+                  <span className="muted small">Push notifications are blocked in browser settings.</span>
+                )}
+                {pushState === "on" && (
+                  <>
+                    <span className="muted small">Push notifications are on.</span>
+                    <button type="button" className="btn small" onClick={() => void disablePush()}>
+                      Turn off
+                    </button>
+                  </>
+                )}
+                {(pushState === "off" || pushState === "busy") && (
+                  <button
+                    type="button"
+                    className="btn small primary"
+                    disabled={pushState === "busy"}
+                    onClick={() => void enablePush()}
+                  >
+                    {pushState === "busy" ? "Enabling…" : "Enable push notifications"}
+                  </button>
+                )}
+                {pushError && <p className="error-text">{pushError}</p>}
+              </div>
+              {notifications.length === 0 ? (
+                <p className="muted small notif-empty">No notifications yet.</p>
+              ) : (
+                <ul className="notif-list">
+                  {notifications.map((n) => (
+                    <li key={n.id}>
+                      <button
+                        type="button"
+                        className={"notif-item" + (n.read_at ? "" : " unread")}
+                        onClick={() => void markRead(n)}
+                      >
+                        <span className="notif-item-title">{n.title}</span>
+                        {n.body && <span className="notif-item-body small muted">{n.body}</span>}
+                        <span className="notif-item-time muted small">{n.created_at}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
         <div className="user-menu" ref={menuRef}>
           <button
             type="button"
@@ -2072,7 +3399,7 @@ function WorkoutApp({
               <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); setAccountOpen(true); }}>
                 Account
               </button>
-              <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); setSettingsOpen(true); }}>
+              <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); setScreen("settings"); }}>
                 Settings
               </button>
               {currentUser.is_admin && (
@@ -2095,6 +3422,18 @@ function WorkoutApp({
               ? `Offline — changes saved locally${pendingCount > 0 ? ` (${pendingCount} pending)` : ""}`
               : `Syncing ${pendingCount} local change${pendingCount === 1 ? "" : "s"}…`}
           </span>
+        </div>
+      )}
+
+      {goalToast && (
+        <div className={"goal-toast" + (goalToast.celebrate ? " celebrate" : "")} role="status">
+          <div>
+            <strong>{goalToast.celebrate ? "🏆 " : "🎯 "}{goalToast.title}</strong>
+            <p className="small">{goalToast.body}</p>
+          </div>
+          <button type="button" className="btn link small" onClick={() => setGoalToast(null)} aria-label="Dismiss goal update">
+            ✕
+          </button>
         </div>
       )}
 
@@ -2125,12 +3464,31 @@ function WorkoutApp({
           </button>
         </div>
         <div className="drawer-body">
-            <MonthCalendar
-              sessionsByDate={sessionsByDate}
-              scheduleByDay={scheduleByDay}
-              selectedDate={selectedDate}
-              onSelectDate={goToDay}
-            />
+            {activeWorkspaces.length > 1 && (
+              <label className="card workspace-switcher">
+                <span className="muted small">Workspace</span>
+                <select
+                  className="input"
+                  value={activeWorkspace?.id ?? ""}
+                  onChange={(e) => selectWorkspace(Number(e.target.value))}
+                  aria-label="Active workspace"
+                >
+                  {activeWorkspaces.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name} ({w.kind})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {!isCoachWorkspace && (
+              <MonthCalendar
+                sessionsByDate={sessionsByDate}
+                scheduleByDay={scheduleByDay}
+                selectedDate={selectedDate}
+                onSelectDate={goToDay}
+              />
+            )}
             <nav className="card side-nav" aria-label="Main">
               {navItems.map((item) => (
                 <button
@@ -2151,42 +3509,50 @@ function WorkoutApp({
       </aside>
 
       <div className="layout">
-        <main className="main">
-          {(pendingCoachLinks.length > 0 || activeCoachLinks.length > 0) && (
+        <main className="main" id="main-content">
+          {(pendingWorkspaceInvites.filter((w) => w.role === "coach").length > 0 ||
+            declinedWorkspaceInvites.length > 0) && (
             <div className="card coach-request-card">
-              <h3 className="section-title">My Coaches</h3>
+              <h3 className="section-title">Workspace invitations</h3>
               <ul className="coach-link-list">
-                {pendingCoachLinks.map((l) => (
-                  <li key={l.relationship_id}>
+                {pendingWorkspaceInvites
+                  .filter((w) => w.role === "coach")
+                  .map((w) => (
+                    <li key={w.member_id}>
+                      <span>
+                        <strong>{w.invited_by_name ?? w.name}</strong> invited you to coach in{" "}
+                        <strong>{w.name}</strong>.
+                      </span>
+                      <span className="coach-link-actions">
+                        <button
+                          type="button"
+                          className="btn small primary"
+                          onClick={() => void respondCoach(w.member_id, "accept")}
+                        >
+                          Accept
+                        </button>
+                        <button
+                          type="button"
+                          className="btn small"
+                          onClick={() => void respondCoach(w.member_id, "decline")}
+                        >
+                          Decline
+                        </button>
+                      </span>
+                    </li>
+                  ))}
+                {declinedWorkspaceInvites.map((w) => (
+                  <li key={w.member_id}>
                     <span>
-                      <strong>{l.name}</strong> wants to coach you.
-                    </span>
-                    <span className="coach-link-actions">
-                      <button type="button" className="btn small primary" onClick={() => void respondCoach(l.relationship_id, "accept")}>
-                        Accept
-                      </button>
-                      <button type="button" className="btn small" onClick={() => void respondCoach(l.relationship_id, "decline")}>
-                        Decline
-                      </button>
-                    </span>
-                  </li>
-                ))}
-                {activeCoachLinks.map((l) => (
-                  <li key={l.relationship_id}>
-                    <span>
-                      <strong>{l.name}</strong> <span className="muted small">is coaching you</span>
+                      You declined to coach in <strong>{w.name}</strong>.
                     </span>
                     <span className="coach-link-actions">
                       <button
                         type="button"
-                        className="btn small danger-outline"
-                        onClick={() => {
-                          if (window.confirm("Leave " + l.name + " as your coach?")) {
-                            void respondCoach(l.relationship_id, "end");
-                          }
-                        }}
+                        className="btn small primary"
+                        onClick={() => void respondCoach(w.member_id, "accept")}
                       >
-                        Leave
+                        Accept again
                       </button>
                     </span>
                   </li>
@@ -2460,8 +3826,105 @@ function WorkoutApp({
             />
           )}
 
-          {screen === "clients" && currentUser.role === "trainer" && (
+          {screen === "schedule" && isCoachWorkspace && activeWorkspace && (
+            <TrainerCalendarScreen
+              trainerId={currentUser.id}
+              timezone={timezone}
+              workspaceId={activeWorkspace.id}
+              selectedDate={selectedDate}
+              onSelectDate={setSelectedDate}
+              slots={trainerSlots}
+              onChanged={loadTrainerCalendar}
+            />
+          )}
+
+          {screen === "business" && isCoachWorkspace && activeWorkspace && (
+            <TrainerBusinessScreen trainerId={currentUser.id} workspaceId={activeWorkspace.id} currency={currency} onCurrency={changeCurrency} />
+          )}
+
+          {screen === "invoice" && selectedInvoiceId !== null && (
+            <InvoiceDetailPage
+              invoiceId={selectedInvoiceId}
+              mode={isCoachWorkspace ? "trainer" : "client"}
+              onBack={() => {
+                if (window.history.length > 1) window.history.back();
+                else setScreen(isCoachWorkspace ? "business" : "billing");
+              }}
+              onChanged={() => window.dispatchEvent(new Event("gymnote:billing-changed"))}
+            />
+          )}
+
+          {screen === "settings" && (
+            <SettingsScreen
+              defaultUnit={defaultUnit}
+              defaultRest={defaultRest}
+              warnMinutes={warnMinutes}
+              activeWorkspace={activeWorkspace}
+              canSetBookingPolicy={currentUser.workspaces.some(
+                (w) => w.status === "active" && w.kind !== "personal" && (w.role === "owner" || w.role === "coach"),
+              )}
+              trainerId={currentUser.id}
+              timezone={timezone}
+              onTimezone={changeTimezone}
+              theme={theme}
+              onTheme={changeTheme}
+              onRefreshWorkspaces={refreshWorkspaces}
+              onUnit={changeDefaultUnit}
+              onRest={changeDefaultRest}
+              onWarn={changeWarnMinutes}
+            />
+          )}
+
+          {screen === "billing" && <ClientBillingScreen />}
+
+          {screen === "dashboard" && isCoachWorkspace && activeWorkspace && (
+            <TrainerDashboardScreen
+              workspaceId={activeWorkspace.id}
+              currentUser={currentUser}
+              onOpenClients={() => setScreen("clients")}
+              onOpenCalendar={(date) => {
+                if (date) setSelectedDate(date);
+                else setSelectedDate(todayIso());
+                setScreen("schedule");
+              }}
+              onOpenClient={(clientId) => {
+                setSelectedClientId(clientId);
+                setScreen("client");
+              }}
+            />
+          )}
+
+          {screen === "reviews" && isCoachWorkspace && activeWorkspace && (
+            <TrainerReviewsScreen
+              workspaceId={activeWorkspace.id}
+              onOpenReview={(sessionId) => {
+                setReviewSessionId(sessionId);
+                setReviewBackScreen("reviews");
+                setScreen("review");
+              }}
+            />
+          )}
+
+          {screen === "review" && isCoachWorkspace && activeWorkspace && reviewSessionId !== null && (
+            <TrainerReviewScreen
+              sessionId={reviewSessionId}
+              workspaceId={activeWorkspace.id}
+              currentUser={currentUser}
+              defaultUnit={defaultUnit}
+              warnMinutes={warnMinutes}
+              backLabel={reviewBackScreen === "client" ? "← Back to client" : reviewBackScreen === "clients" ? "← Clients" : "← Reviews"}
+              onBack={() => setScreen(reviewBackScreen)}
+            />
+          )}
+
+          {screen === "invites" && isCoachWorkspace && activeWorkspace && (
+            <TrainerInvitesScreen workspaceId={activeWorkspace.id} currentUser={currentUser} />
+          )}
+
+          {screen === "clients" && isCoachWorkspace && activeWorkspace && (
             <TrainerClientsScreen
+              trainerId={currentUser.id}
+              workspaceId={activeWorkspace.id}
               onOpenClient={(c) => {
                 setSelectedClientId(c.id);
                 setScreen("client");
@@ -2469,17 +3932,28 @@ function WorkoutApp({
             />
           )}
 
-          {screen === "client" && currentUser.role === "trainer" && selectedClientId !== null && (
+          {screen === "client" && isCoachWorkspace && activeWorkspace && selectedClientId !== null && (
             <TrainerClientScreen
+              trainerId={currentUser.id}
+              workspaceId={activeWorkspace.id}
               clientId={selectedClientId}
-              currentUser={currentUser}
               defaultUnit={defaultUnit}
-              warnMinutes={warnMinutes}
               onBack={() => setScreen("clients")}
+              onOpenReview={(sessionId) => {
+                setReviewSessionId(sessionId);
+                setReviewBackScreen("client");
+                setScreen("review");
+              }}
             />
           )}
 
-          {screen === "programs" && currentUser.role === "trainer" && <TrainerProgramsScreen />}
+          {screen === "programs" && isCoachWorkspace && activeWorkspace && (
+            <TrainerProgramsScreen workspaceId={activeWorkspace.id} />
+          )}
+
+          {screen === "sessions" && (
+            <ClientSessionsScreen currentUser={currentUser} />
+          )}
 
           {screen === "templates" && (
             <TemplatesScreen
@@ -2500,7 +3974,7 @@ function WorkoutApp({
             />
           )}
 
-          {screen === "exercises" && <ExercisesScreen />}
+          {screen === "exercises" && <ExercisesScreen currentUserId={currentUser.id} />}
         </main>
       </div>
 
@@ -2537,32 +4011,11 @@ function WorkoutApp({
       {accountOpen && (
         <AccountModal
           user={currentUser}
+          coachLinks={coachLinks}
+          onRespondCoach={respondCoach}
           onClose={() => setAccountOpen(false)}
           onUserUpdated={onUserUpdated}
           onLoggedOut={onLoggedOut}
-        />
-      )}
-
-      {settingsOpen && (
-        <SettingsModal
-          defaultUnit={defaultUnit}
-          defaultRest={defaultRest}
-          warnMinutes={warnMinutes}
-          isTrainer={currentUser.role === "trainer"}
-          onUnit={changeDefaultUnit}
-          onRest={changeDefaultRest}
-          onWarn={changeWarnMinutes}
-          onEnableTrainer={async () => {
-            const updated = await updateMe({ role: "trainer" });
-            onUserUpdated(updated);
-            setScreen("clients");
-          }}
-          onDisableTrainer={async () => {
-            const updated = await updateMe({ role: "client" });
-            onUserUpdated(updated);
-            setScreen("today");
-          }}
-          onClose={() => setSettingsOpen(false)}
         />
       )}
     </div>
@@ -2582,19 +4035,99 @@ function assignmentMatchesDate(a: Assignment, date: string): boolean {
   return true;
 }
 
+function ItemCommentThread({
+  comments,
+  onPost,
+  placeholder,
+  draftKey,
+}: {
+  comments: ItemComment[];
+  onPost: (body: string) => Promise<void>;
+  placeholder: string;
+  draftKey: string;
+}) {
+  const [draft, setDraft] = useDraftState<{ open: boolean; text: string }>(draftKey, {
+    open: false,
+    text: "",
+  });
+  const open = draft.open;
+  const text = draft.text;
+  const setOpen = (v: boolean) => setDraft((d) => ({ ...d, open: v }));
+  const setText = (v: string) => setDraft((d) => ({ ...d, text: v }));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (!text.trim()) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await onPost(text.trim());
+      setDraft({ open: false, text: "" });
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="item-comments">
+      {comments.map((c) => (
+        <div key={c.id} className={"item-comment" + (c.author_role === "trainer" ? " coach" : "")}>
+          <strong>{c.author_name}</strong>
+          {c.author_role === "trainer" && <span className="badge"> Coach</span>}
+          <span className="muted small"> · {c.created_at}</span>
+          <p>{c.body}</p>
+        </div>
+      ))}
+      {open ? (
+        <form className="item-comment-form" onSubmit={(e) => void submit(e)}>
+          <input
+            className="input"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            placeholder={placeholder}
+            aria-label={placeholder}
+            autoFocus
+          />
+          <button type="submit" className="btn small primary" disabled={saving || !text.trim()}>
+            {saving ? "Posting…" : "Post"}
+          </button>
+          <button type="button" className="btn small" onClick={() => setOpen(false)}>
+            Cancel
+          </button>
+        </form>
+      ) : (
+        <button type="button" className="btn link small item-comment-toggle" onClick={() => setOpen(true)}>
+          {comments.length > 0 ? "Reply / add comment" : "+ Comment"}
+        </button>
+      )}
+      {error && <p className="error-text">{error}</p>}
+    </div>
+  );
+}
+
 function SessionFeedbackPanel({
   sessionId,
   currentUser,
+  canReview = false,
 }: {
   sessionId: number;
   currentUser: User;
+  canReview?: boolean;
 }) {
   const [feedback, setFeedback] = useState<SessionFeedback | null>(null);
   const [error, setError] = useState<unknown>(null);
-  const [text, setText] = useState("");
+  const [text, setText] = useDraftState<string>(
+    `gymnote:draft:session-feedback:v1:${sessionId}`,
+    "",
+  );
   const [saving, setSaving] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editText, setEditText] = useState("");
+  const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -2625,11 +4158,15 @@ function SessionFeedbackPanel({
     }
   }
 
-  async function toggleReviewed(reviewed: boolean) {
+  async function updateReview(body: { reviewed?: boolean; grade?: "excellent" | "good" | "needs_improvement" | ""; feedback_shared?: boolean }) {
+    setBusy(true);
+    setError(null);
     try {
-      setFeedback(await setSessionReviewed(sessionId, reviewed));
+      setFeedback(await updateSessionReview(sessionId, body));
     } catch (err) {
       setError(err);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -2653,18 +4190,26 @@ function SessionFeedbackPanel({
     }
   }
 
-  const isTrainer = currentUser.role === "trainer";
+  const isTrainer = canReview;
   const comments = feedback?.comments ?? [];
+  const gradeLabels: Record<string, string> = {
+    excellent: "Excellent",
+    good: "Good",
+    needs_improvement: "Needs Improvement",
+  };
+
+  if (!isTrainer && (!feedback || !feedback.feedback_shared)) return null;
 
   return (
     <div className="card session-feedback-card">
       <div className="session-feedback-head">
-        <h3 className="section-title">Coach Feedback</h3>
+        <h3 className="section-title">{isTrainer ? "Trainer notes & overall feedback" : "Coach Feedback"}</h3>
         {isTrainer ? (
           <button
             type="button"
             className={"btn small" + (feedback?.reviewed_at ? " primary" : "")}
-            onClick={() => void toggleReviewed(!feedback?.reviewed_at)}
+            disabled={busy}
+            onClick={() => void updateReview({ reviewed: !feedback?.reviewed_at })}
           >
             {feedback?.reviewed_at ? "✓ Reviewed" : "Mark reviewed"}
           </button>
@@ -2672,6 +4217,38 @@ function SessionFeedbackPanel({
           <span className="badge">Reviewed by coach</span>
         ) : null}
       </div>
+      {isTrainer && (
+        <div className="review-controls">
+          <div className="grade-picker" role="group" aria-label="Session grade">
+            <span className="muted small">Grade:</span>
+            {(["excellent", "good", "needs_improvement"] as const).map((g) => (
+              <button
+                key={g}
+                type="button"
+                className={"pill" + (feedback?.grade === g ? " active" : "")}
+                disabled={busy}
+                onClick={() => void updateReview({ grade: feedback?.grade === g ? "" : g })}
+              >
+                {gradeLabels[g]}
+              </button>
+            ))}
+          </div>
+          <label className="review-share-toggle">
+            <input
+              type="checkbox"
+              checked={feedback?.feedback_shared ?? false}
+              disabled={busy}
+              onChange={(e) => void updateReview({ feedback_shared: e.target.checked })}
+            />
+            Share overall feedback &amp; grade with client
+          </label>
+        </div>
+      )}
+      {!isTrainer && feedback?.grade && (
+        <p className="small review-grade-badge">
+          Grade: <span className="badge">{gradeLabels[feedback.grade] ?? feedback.grade}</span>
+        </p>
+      )}
       {comments.length === 0 && <p className="muted small">No feedback yet.</p>}
       {comments.length > 0 && (
         <ul className="feedback-list">
@@ -2721,33 +4298,1050 @@ function SessionFeedbackPanel({
         <textarea
           value={text}
           onChange={(e) => setText(e.target.value)}
-          placeholder={isTrainer ? "Leave feedback for this workout…" : "Reply to your coach…"}
+          placeholder={isTrainer ? "Add your overall notes/feedback for this session…" : "Reply to your coach…"}
           rows={2}
         />
         <button type="submit" className="btn small primary" disabled={saving || !text.trim()}>
-          {saving ? "Sending…" : "Post"}
+          {saving ? "Saving…" : isTrainer ? "Post note" : "Post"}
         </button>
       </form>
     </div>
   );
 }
 
-function TrainerClientsScreen({
-  onOpenClient,
+function slotTimeRange(slot: TrainerSlot): string {
+  const startDay = slot.starts_at.slice(0, 10);
+  const endDay = slot.ends_at.slice(0, 10);
+  const start = slot.starts_at.slice(11, 16);
+  const end = slot.ends_at.slice(11, 16);
+  return startDay === endDay ? `${start}–${end}` : `${start}–${end} (+1 day)`;
+}
+
+function buildSlotDateTimes(
+  date: string,
+  startTime: string,
+  durationMin: number,
+): { starts_at: string; ends_at: string } {
+  const [hh, mm] = startTime.split(":").map(Number);
+  const [y, m, d] = date.split("-").map(Number);
+  const start = new Date(y, m - 1, d, hh || 0, mm || 0);
+  const end = new Date(start.getTime() + durationMin * 60000);
+  const fmt = (dt: Date) =>
+    `${toIsoDate(dt)}T${pad2(dt.getHours())}:${pad2(dt.getMinutes())}:00`;
+  return { starts_at: fmt(start), ends_at: fmt(end) };
+}
+
+function TrainerSlotCard({
+  slot,
+  trainerId,
+  clients,
+  timezone = "",
+  onChanged,
 }: {
-  onOpenClient: (client: RosterClient) => void;
+  slot: TrainerSlot;
+  trainerId: number;
+  clients: RosterClient[];
+  timezone?: string;
+  onChanged: () => Promise<void>;
 }) {
-  const [roster, setRoster] = useState<RosterClient[]>([]);
+  const [clientId, setClientId] = useState<number | "">("");
+  const [error, setError] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+  const [spotsInput, setSpotsInput] = useState(String(slot.capacity));
+  const [savingSpots, setSavingSpots] = useState(false);
+
+  useEffect(() => {
+    setSpotsInput(String(slot.capacity));
+  }, [slot.capacity]);
+
+  async function saveSpots(e: FormEvent) {
+    e.preventDefault();
+    const next = Number(spotsInput);
+    if (!Number.isFinite(next) || next < 1 || next > 50) {
+      setError(new Error("Spots must be between 1 and 50."));
+      return;
+    }
+    setSavingSpots(true);
+    setError(null);
+    try {
+      await updateTrainerSlotCapacity(trainerId, slot.id, Math.round(next));
+      await onChanged();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSavingSpots(false);
+    }
+  }
+
+  const clientName = (id: number) =>
+    clients.find((c) => c.id === id)?.name ?? `Client #${id}`;
+  const bookings = slot.bookings ?? [];
+  const activeBookings = bookings.filter(
+    (b) =>
+      b.status === "pending_approval" ||
+      b.status === "confirmed" ||
+      b.status === "cancel_requested",
+  );
+  const bookedIds = new Set(activeBookings.map((b) => b.client_id));
+  const availableClients = clients.filter((c) => !bookedIds.has(c.id));
+  const isFull = slot.status === "open" && slot.confirmed_count >= slot.capacity;
+  const nowStamp = nowNaiveInTimezone(timezone);
+  const isPast = slot.starts_at.replace("T", " ") <= nowStamp.replace("T", " ");
+
+  async function run(action: () => Promise<unknown>) {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+      await onChanged();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function bookClient(e: FormEvent) {
+    e.preventDefault();
+    if (clientId === "") return;
+    setBusy(true);
+    setError(null);
+    try {
+      await createSlotBooking(slot.id, { client_id: Number(clientId), booked_by: trainerId });
+      setClientId("");
+      await onChanged();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setError(
+          new Error(
+            "Could not book: this slot is full, or this client already has a booking at the same time.",
+          ),
+        );
+      } else {
+        setError(err);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelSlot() {
+    if (!window.confirm("Cancel this slot and all active bookings on it?")) return;
+    await run(() => cancelTrainerSlot(trainerId, slot.id));
+  }
+
+  return (
+    <div className="card schedule-slot-card">
+      <div className="schedule-slot-head">
+        <div>
+          <strong>{slotTimeRange(slot)}</strong>{" "}
+          <span className="muted small">
+            {slot.confirmed_count}/{slot.capacity} confirmed
+            {slot.pending_count ? ` · ${slot.pending_count} pending` : ""}
+          </span>
+          {slot.status !== "open" && <span className="badge muted-badge"> {slot.status}</span>}
+        </div>
+        {slot.status === "open" && (
+          <button
+            type="button"
+            className="btn small danger-outline"
+            disabled={busy}
+            onClick={() => void cancelSlot()}
+          >
+            Cancel slot
+          </button>
+        )}
+      </div>
+      {isPast && (
+        <p className="cal-past-warning">
+          This slot is in the past — you can still add clients for records/billing, but clients
+          cannot self-book it.
+        </p>
+      )}
+      {slot.status === "open" && (
+        <form className="schedule-book-form" onSubmit={(e) => void saveSpots(e)}>
+          <label className="small">
+            Spots
+            <input
+              type="number"
+              min={Math.max(1, slot.confirmed_count)}
+              max="50"
+              className="input tiny"
+              value={spotsInput}
+              onChange={(e) => setSpotsInput(e.target.value)}
+            />
+          </label>
+          <button
+            type="submit"
+            className="btn small"
+            disabled={savingSpots || Number(spotsInput) === slot.capacity}
+          >
+            {savingSpots ? "Saving…" : "Update spots"}
+          </button>
+        </form>
+      )}
+      {bookings.length === 0 && <p className="muted small">No bookings yet.</p>}
+      {bookings.length > 0 && (
+        <ul className="schedule-booking-list">
+          {bookings.map((b: SlotBooking) => (
+            <li key={b.id} className="schedule-booking-row">
+              <span>
+                <strong>{clientName(b.client_id)}</strong>{" "}
+                <span className={"badge" + (b.status === "cancel_requested" ? " at-risk-badge" : b.status === "pending_approval" ? " pending" : "")}>
+                  {b.status === "pending_approval"
+                    ? b.reschedule_from_starts_at
+                      ? "Reschedule request"
+                      : "Pending approval"
+                    : b.status === "cancel_requested"
+                      ? "Late cancellation request"
+                      : capitalize(b.status)}
+                </span>
+                {b.reschedule_from_starts_at && (
+                  <span className="muted small">
+                    {" "}· from {formatShortDate(b.reschedule_from_starts_at.slice(0, 10))} {b.reschedule_from_starts_at.slice(11, 16)}
+                  </span>
+                )}
+                {b.cancel_reason && <span className="muted small"> · reason: {b.cancel_reason}</span>}
+              </span>
+              {slot.status === "open" && (
+                <span className="coach-link-actions">
+                  {b.status === "pending_approval" && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn small primary"
+                        disabled={busy}
+                        onClick={() => void run(() => updateBooking(b.id, "approve", trainerId))}
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        className="btn small"
+                        disabled={busy}
+                        onClick={() => void run(() => updateBooking(b.id, "decline", trainerId))}
+                      >
+                        Decline
+                      </button>
+                    </>
+                  )}
+                  {b.status === "cancel_requested" && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn small primary"
+                        disabled={busy}
+                        onClick={() => void run(() => updateBooking(b.id, "approve", trainerId))}
+                      >
+                        Approve cancellation
+                      </button>
+                      <button
+                        type="button"
+                        className="btn small"
+                        disabled={busy}
+                        onClick={() => void run(() => updateBooking(b.id, "decline", trainerId))}
+                      >
+                        Keep session
+                      </button>
+                    </>
+                  )}
+                  {(b.status === "confirmed" || b.status === "cancel_requested") && (
+                    <button
+                      type="button"
+                      className="btn small danger-outline"
+                      disabled={busy}
+                      onClick={() => {
+                        const reason = window.prompt("Reason for cancellation (optional)") ?? "";
+                        const scope =
+                          b.recurring_booking_id !== null &&
+                          window.confirm("Also cancel all future sessions in this recurring series?")
+                            ? "future"
+                            : "this";
+                        void run(() => updateBooking(b.id, "cancel", trainerId, { reason, scope }));
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {slot.status === "open" && isFull && (
+        <p className="muted small">
+          Slot is full ({slot.confirmed_count}/{slot.capacity}). Cancel an existing booking first.
+        </p>
+      )}
+      {slot.status === "open" && !isFull && availableClients.length === 0 && (
+        <p className="muted small">All active clients already have a booking on this slot.</p>
+      )}
+      {slot.status === "open" && !isFull && availableClients.length > 0 && (
+        <form className="schedule-book-form" onSubmit={(e) => void bookClient(e)}>
+          <select
+            className="input"
+            value={clientId}
+            onChange={(e) => setClientId(e.target.value === "" ? "" : Number(e.target.value))}
+            aria-label={"Book a client in this slot"}
+          >
+            <option value="">Add client to slot…</option>
+            {availableClients.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+          <button type="submit" className="btn small primary" disabled={busy || clientId === ""}>
+            Book
+          </button>
+        </form>
+      )}
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+    </div>
+  );
+}
+
+function slotMinutes(slot: TrainerSlot): { start: number; end: number } {
+  const start = Number(slot.starts_at.slice(11, 13)) * 60 + Number(slot.starts_at.slice(14, 16));
+  let end = Number(slot.ends_at.slice(11, 13)) * 60 + Number(slot.ends_at.slice(14, 16));
+  if (end <= start) end = start + 60;
+  return { start, end };
+}
+
+function slotEventClass(slot: TrainerSlot): string {
+  const bookings = slot.bookings ?? [];
+  if (slot.status !== "open") return "canceled";
+  if (bookings.some((b) => b.status === "pending_approval" || b.status === "cancel_requested")) return "pending";
+  if (slot.confirmed_count > 0) return "booked";
+  return "open";
+}
+
+function TrainerCalendarScreen({
+  trainerId,
+  timezone,
+  workspaceId,
+  selectedDate,
+  onSelectDate,
+  slots,
+  onChanged,
+}: {
+  trainerId: number;
+  timezone: string;
+  workspaceId: number;
+  selectedDate: string;
+  onSelectDate: (date: string) => void;
+  slots: TrainerSlot[];
+  onChanged: () => Promise<void>;
+}) {
+  const [clients, setClients] = useState<RosterClient[]>([]);
+  const [error, setError] = useState<unknown>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<"day" | "week" | "month">("week");
+  const [selectedSlotId, setSelectedSlotId] = useState<number | null>(null);
+  const [slotModalId, setSlotModalId] = useState<number | null>(null);
+  const [selectedCell, setSelectedCell] = useState<{ day: string; minutes: number } | null>(null);
+  const [busyBooking, setBusyBooking] = useState<number | null>(null);
+  const [startTime, setStartTime] = useState("09:00");
+  const [duration, setDuration] = useState(60);
+  const [spots, setSpots] = useState(1);
+  const [newSlotClientId, setNewSlotClientId] = useState<number | "">("");
+  const [repeatWeekly, setRepeatWeekly] = useState(false);
+  const [addingSlot, setAddingSlot] = useState(false);
+  const [newSlotDate, setNewSlotDate] = useState<string | null>(null);
+  const [availability, setAvailability] = useState<AvailabilityRule[]>([]);
+  const [recurring, setRecurring] = useState<RecurringBooking[]>([]);
+  const autoGenWeekRef = useRef("");
+  const syncKeyRef = useRef("");
+  const calendarRef = useRef<any>(null);
+  const lastClickRef = useRef<{ key: string; time: number }>({ key: "", time: 0 });
+  const [calTitle, setCalTitle] = useState("");
+  const [viewAnchor, setViewAnchor] = useState(selectedDate);
+  const [syncRange, setSyncRange] = useState<{ from: string; to: string } | null>(null);
+
+  const loadSupport = useCallback(async () => {
+    try {
+      const [roster, avail, rec] = await Promise.all([
+        getWorkspaceClients(workspaceId),
+        listTrainerAvailability(trainerId),
+        listRecurringBookings(trainerId),
+      ]);
+      setClients(Array.isArray(roster) ? roster.filter((c) => c.status === "active") : []);
+      setAvailability(Array.isArray(avail) ? avail : []);
+      setRecurring(Array.isArray(rec) ? rec : []);
+    } catch (err) {
+      setError(err);
+    }
+  }, [workspaceId, trainerId]);
+
+  useEffect(() => {
+    function onAvailabilityChanged() {
+      syncKeyRef.current = "";
+      void loadSupport();
+      void onChanged();
+    }
+    window.addEventListener("gymnote:availability-changed", onAvailabilityChanged);
+    return () => window.removeEventListener("gymnote:availability-changed", onAvailabilityChanged);
+  }, [loadSupport, onChanged]);
+
+  useEffect(() => {
+    void loadSupport();
+  }, [loadSupport]);
+
+  const clientName = (id: number) =>
+    clients.find((c) => c.id === id)?.name ?? `Client #${id}`;
+
+  const { minHour, maxHour } = useMemo(() => {
+    const nowHour = new Date().getHours();
+    let min = 7;
+    let max = 21;
+    for (const slot of slots) {
+      const { start, end } = slotMinutes(slot);
+      min = Math.min(min, Math.floor(start / 60));
+      max = Math.max(max, Math.ceil(end / 60));
+    }
+    min = Math.min(min, nowHour - 1);
+    max = Math.max(max, nowHour + 2);
+    min = Math.max(0, min);
+    max = Math.min(24, Math.max(max, min + 1));
+    return { minHour: min, maxHour: max };
+  }, [slots]);
+
+  const nowStamp = nowNaiveInTimezone(timezone);
+
+  const pendingRequests = useMemo(() => {
+    const out: { slot: TrainerSlot; booking: SlotBooking }[] = [];
+    for (const slot of slots) {
+      if (slot.ends_at.replace("T", " ") <= nowStamp.replace("T", " ")) continue;
+      for (const booking of slot.bookings ?? []) {
+        if (booking.status === "pending_approval" || booking.status === "cancel_requested") {
+          out.push({ slot, booking });
+        }
+      }
+    }
+    out.sort((a, b) => a.slot.starts_at.localeCompare(b.slot.starts_at));
+    return out;
+  }, [slots, nowStamp]);
+
+  const selectedSlot =
+    slotModalId === null ? null : slots.find((s) => s.id === slotModalId) ?? null;
+
+  function goToday() {
+    calendarRef.current?.getApi().today();
+  }
+
+  function shiftView(delta: number) {
+    const api = calendarRef.current?.getApi();
+    if (!api) return;
+    if (delta < 0) api.prev();
+    else api.next();
+  }
+
+  function changeViewMode(mode: "day" | "week" | "month") {
+    setViewMode(mode);
+    const api = calendarRef.current?.getApi();
+    if (!api) return;
+    api.changeView(
+      mode === "day" ? "timeGridDay" : mode === "month" ? "dayGridMonth" : "timeGridWeek",
+    );
+  }
+
+  function detectDouble(key: string): boolean {
+    const nowMs = Date.now();
+    if (lastClickRef.current.key === key && nowMs - lastClickRef.current.time < 400) {
+      lastClickRef.current = { key: "", time: 0 };
+      return true;
+    }
+    lastClickRef.current = { key, time: nowMs };
+    return false;
+  }
+
+  const viewTitle = calTitle;
+
+  async function addSlot(e: FormEvent) {
+    e.preventDefault();
+    if (!newSlotDate || !startTime || duration <= 0 || spots < 1) return;
+    setError(null);
+    setMessage(null);
+    if (repeatWeekly && newSlotClientId === "") {
+      setError("Choose a client for a recurring session.");
+      return;
+    }
+    setAddingSlot(true);
+    try {
+      const times = buildSlotDateTimes(newSlotDate, startTime, duration);
+      if (repeatWeekly) {
+        const dow = (parseIsoDate(newSlotDate).getDay() + 6) % 7;
+        await createRecurringSeries(trainerId, {
+          day_of_week: dow,
+          start_time: startTime,
+          duration_min: duration,
+          capacity: 1,
+          client_ids: [Number(newSlotClientId)],
+          start_date: newSlotDate,
+        });
+        autoGenWeekRef.current = "";
+        setMessage("Recurring 1:1 session added.");
+        await loadSupport();
+      } else {
+        const created = await createTrainerSlot(trainerId, { ...times, capacity: spots });
+        if (newSlotClientId !== "") {
+          await createSlotBooking(created.id, {
+            client_id: Number(newSlotClientId),
+            booked_by: trainerId,
+          });
+        }
+        setMessage(newSlotClientId !== "" ? "Slot created and client booked." : "Slot added.");
+      }
+      setNewSlotDate(null);
+      setNewSlotClientId("");
+      setRepeatWeekly(false);
+      setSpots(1);
+      await onChanged();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setAddingSlot(false);
+    }
+  }
+
+  function openNewSlot(day: string, time = "09:00") {
+    setStartTime(time);
+    setDuration(60);
+    setSpots(1);
+    setNewSlotClientId("");
+    setRepeatWeekly(false);
+    setNewSlotDate(day);
+  }
+
+  function timestampIsPast(day: string, time: string): boolean {
+    const stamp = `${day}T${time.length === 5 ? `${time}:00` : time}`;
+    return stamp.replace("T", " ") <= nowNaiveInTimezone(timezone).replace("T", " ");
+  }
+
+  const newSlotIsPast = newSlotDate ? timestampIsPast(newSlotDate, startTime) : false;
+
+  const selectedParsed = parseIsoDate(selectedDate);
+  const selDow = (selectedParsed.getDay() + 6) % 7;
+  const fallbackFrom =
+    viewMode === "month"
+      ? toIsoDate(new Date(selectedParsed.getFullYear(), selectedParsed.getMonth(), 1))
+      : shiftIsoDate(selectedDate, -selDow);
+  const fallbackTo =
+    viewMode === "month"
+      ? toIsoDate(new Date(selectedParsed.getFullYear(), selectedParsed.getMonth() + 1, 0))
+      : shiftIsoDate(selectedDate, 6 - selDow);
+  const syncFrom = syncRange?.from ?? fallbackFrom;
+  const syncTo = syncRange?.to ?? fallbackTo;
+
+  // Populate/clean auto-generated slots from working hours + breaks + time off.
+  useEffect(() => {
+    const key = `${trainerId}:${syncFrom}:${syncTo}:${availability.length}`;
+    if (syncKeyRef.current === key) return;
+    syncKeyRef.current = key;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await syncTrainerAvailability(trainerId, { from: syncFrom, to: syncTo });
+        if (!cancelled && (res.slots_created > 0 || res.slots_removed > 0)) {
+          await onChanged();
+        }
+      } catch (err) {
+        if (!cancelled) setError(err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trainerId, syncFrom, syncTo, availability.length]);
+
+  const viewAnchorDow = (parseIsoDate(viewAnchor).getDay() + 6) % 7;
+  const weekStartForView = shiftIsoDate(viewAnchor, -viewAnchorDow);
+
+  // Recurring 1:1 sessions auto-generate each week as private capacity-1 slots.
+  useEffect(() => {
+    if (recurring.length === 0 || viewMode === "month") return;
+    const key = `${trainerId}:${weekStartForView}`;
+    if (autoGenWeekRef.current === key) return;
+    autoGenWeekRef.current = key;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await generateSchedule(trainerId, {
+          week_start: weekStartForView,
+          default_capacity: 1,
+        });
+        if (!cancelled && (res.slots_created > 0 || res.bookings_created > 0)) {
+          await onChanged();
+        }
+      } catch (err) {
+        if (!cancelled) setError(err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recurring.length, viewMode, weekStartForView, trainerId]);
+
+  async function actOnBooking(bookingId: number, action: "approve" | "decline") {
+    setBusyBooking(bookingId);
+    setError(null);
+    try {
+      await updateBooking(bookingId, action, trainerId);
+      await onChanged();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusyBooking(null);
+    }
+  }
+
+  const fcEvents = useMemo(() => {
+    const events: Record<string, unknown>[] = slots.map((slot) => {
+      const bookings = (slot.bookings ?? []).filter(
+        (b) =>
+          b.status === "confirmed" ||
+          b.status === "pending_approval" ||
+          b.status === "cancel_requested",
+      );
+      const names = bookings.map((b) => clientName(b.client_id));
+      const cls = slotEventClass(slot);
+      const isPast = slot.starts_at.replace("T", " ") <= nowStamp.replace("T", " ");
+      const title =
+        slot.status !== "open"
+          ? slot.status
+          : names.length > 0
+            ? `${names.slice(0, 2).join(", ")}${names.length > 2 ? ` +${names.length - 2}` : ""}`
+            : `Open · ${slot.spots_remaining} spot${slot.spots_remaining === 1 ? "" : "s"}`;
+      return {
+        id: `slot-${slot.id}`,
+        start: slot.starts_at,
+        end: slot.ends_at,
+        title,
+        className: [
+          "cal-fc-event",
+          cls,
+          isPast ? "past" : "",
+          selectedSlotId === slot.id ? "selected" : "",
+        ]
+          .filter(Boolean)
+          .join(" "),
+        extendedProps: { slotId: slot.id, isPast },
+      };
+    });
+    if (selectedCell) {
+      const startMinutes = selectedCell.minutes;
+      const endMinutes = startMinutes + 60;
+      const start = `${selectedCell.day}T${String(Math.floor(startMinutes / 60) % 24).padStart(2, "0")}:${String(startMinutes % 60).padStart(2, "0")}:00`;
+      const endDay = toIsoDate(new Date(parseIsoDate(selectedCell.day).getTime() + Math.floor(endMinutes / 1440) * 86400000));
+      const end = `${endDay}T${String(Math.floor(endMinutes / 60) % 24).padStart(2, "0")}:${String(endMinutes % 60).padStart(2, "0")}:00`;
+      events.push({
+        id: "__selected_cell__",
+        start,
+        end,
+        display: "background",
+        className: "cal-selected-cell-bg",
+        extendedProps: { slotId: null },
+      });
+    }
+    return events;
+  }, [slots, clients, nowStamp, selectedSlotId, selectedCell, clientName]);
+
+  return (
+    <section className="screen trainer-calendar-screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Calendar</h2>
+      </div>
+      {error !== null && (
+        <div className="error-row">
+          <p className="error-text">{errorMessage(error)}</p>
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => {
+              void onChanged();
+              void loadSupport();
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+      {message && <p className="muted small">{message}</p>}
+
+      <div className="cal-toolbar">
+        <div className="cal-toolbar-nav">
+          <button type="button" className="btn small" onClick={goToday}>
+            Today
+          </button>
+          <button type="button" className="btn icon" onClick={() => shiftView(-1)} aria-label="Previous">
+            ‹
+          </button>
+          <button type="button" className="btn icon" onClick={() => shiftView(1)} aria-label="Next">
+            ›
+          </button>
+          <strong className="cal-toolbar-title">{viewTitle}</strong>
+        </div>
+        <div className="cal-toolbar-controls">
+          <div className="cal-view-toggle" role="group" aria-label="Calendar view">
+            {(["day", "week", "month"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                className={"btn small" + (viewMode === mode ? " primary" : "")}
+                onClick={() => changeViewMode(mode)}
+              >
+                {mode === "day" ? "Day" : mode === "week" ? "Week" : "Month"}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="btn small primary"
+            onClick={() => {
+              if (selectedCell) {
+                const hh = String(Math.floor(selectedCell.minutes / 60) % 24).padStart(2, "0");
+                const mm = String(selectedCell.minutes % 60).padStart(2, "0");
+                openNewSlot(selectedCell.day, `${hh}:${mm}`);
+              } else {
+                openNewSlot(selectedDate, "09:00");
+              }
+            }}
+          >
+            + Add slot
+          </button>
+        </div>
+      </div>
+
+      <div className="trainer-calendar-layout">
+        <div className="cal-main">
+          <div className="card cal-fc-card">
+            <FullCalendar
+              ref={calendarRef}
+              plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin, classicThemePlugin]}
+              initialView={
+                viewMode === "day" ? "timeGridDay" : viewMode === "month" ? "dayGridMonth" : "timeGridWeek"
+              }
+              initialDate={selectedDate}
+              firstDay={1}
+              timeZone={timezone || "local"}
+              headerToolbar={false}
+              height="auto"
+              allDaySlot={false}
+              nowIndicator={true}
+              nowIndicatorLineClass="cal-now-line"
+              nowIndicatorDotClass="cal-now-dot"
+              slotDuration="00:30:00"
+              snapDuration="00:30:00"
+              slotMinTime={`${String(minHour).padStart(2, "0")}:00:00`}
+              slotMaxTime={`${String(maxHour).padStart(2, "0")}:00:00`}
+              scrollTime="08:00:00"
+              events={fcEvents}
+              datesSet={(arg) => {
+                const type = arg.view.type;
+                setViewMode(type === "timeGridDay" ? "day" : type === "dayGridMonth" ? "month" : "week");
+                setCalTitle(arg.view.title);
+                const endDate = new Date(arg.end.getTime() - 86400000);
+                const nextFrom = toIsoDate(arg.start);
+                const nextTo = toIsoDate(endDate);
+                setSyncRange((prev) =>
+                  prev && prev.from === nextFrom && prev.to === nextTo
+                    ? prev
+                    : { from: nextFrom, to: nextTo },
+                );
+                setViewAnchor(toIsoDate(arg.view.currentStart));
+              }}
+              dateClick={(arg) => {
+                const dateStr = arg.dateStr || "";
+                const day = dateStr.length >= 10 ? dateStr.slice(0, 10) : toIsoDate(arg.date);
+                const hours = dateStr.length >= 16 ? Number(dateStr.slice(11, 13)) : arg.date.getHours();
+                const mins = dateStr.length >= 16 ? Number(dateStr.slice(14, 16)) : arg.date.getMinutes();
+                const minutes = hours * 60 + mins;
+                const time = `${pad2(hours)}:${pad2(mins)}`;
+                if (detectDouble(`cell:${day}:${minutes}`)) {
+                  setSelectedSlotId(null);
+                  setSelectedCell({ day, minutes });
+                  onSelectDate(day);
+                  openNewSlot(day, time);
+                  return;
+                }
+                setSelectedSlotId(null);
+                setSelectedCell({ day, minutes });
+                onSelectDate(day);
+                setMessage(
+                  timestampIsPast(day, time)
+                    ? "That time is in the past — double-click to add it anyway for records/billing."
+                    : null,
+                );
+              }}
+              eventClick={(arg) => {
+                const slotId = Number((arg.event.extendedProps as { slotId?: number | null }).slotId);
+                const slot = slots.find((sl) => sl.id === slotId);
+                if (!slot) return;
+                const day = slot.starts_at.slice(0, 10);
+                setSelectedCell(null);
+                setSelectedSlotId(slotId);
+                onSelectDate(day);
+                setMessage(
+                  slot.starts_at.replace("T", " ") <= nowStamp.replace("T", " ")
+                    ? "That slot is in the past — double-click to view it or add clients for records/billing."
+                    : null,
+                );
+              }}
+              eventDidMount={(arg) => {
+                const slotId = Number((arg.event.extendedProps as { slotId?: number | null }).slotId);
+                if (!slotId) return;
+                const day = (arg.event.startStr || "").slice(0, 10);
+                arg.el.addEventListener("dblclick", (e) => {
+                  e.stopPropagation();
+                  setSelectedCell(null);
+                  setSelectedSlotId(slotId);
+                  if (day) onSelectDate(day);
+                  setSlotModalId(slotId);
+                });
+              }}
+              eventContent={(arg) => {
+                const slotId = (arg.event.extendedProps as { slotId?: number | null }).slotId;
+                if (!slotId) return null;
+                return (
+                  <div className="fc-cal-event-inner">
+                    <span className="cal-event-time">{arg.timeText}</span>
+                    <span className="cal-event-title">{arg.event.title}</span>
+                  </div>
+                );
+              }}
+            />
+            <p className="muted small cal-week-hint">
+              Click a cell to select it; double-click a free cell or slot to add/edit.
+            </p>
+          </div>
+        </div>
+
+        <aside className="cal-side">
+          <div className="card dashboard-card cal-side-card">
+            <h3 className="section-title">
+              Requests{pendingRequests.length > 0 ? ` (${pendingRequests.length})` : ""}
+            </h3>
+            {pendingRequests.length === 0 ? (
+              <p className="muted small">No pending booking requests.</p>
+            ) : (
+              <ul className="dashboard-list">
+                {pendingRequests.map(({ slot, booking }) => (
+                  <li key={booking.id} className="dashboard-row pending">
+                    <span className="dashboard-row-main">
+                      <strong>{clientName(booking.client_id)}</strong> ·{" "}
+                      {formatShortDate(slot.starts_at.slice(0, 10))} {slot.starts_at.slice(11, 16)}–{slot.ends_at.slice(11, 16)}{" "}
+                      <span className={"badge" + (booking.status === "cancel_requested" ? " at-risk-badge" : " pending")}>
+                        {booking.status === "cancel_requested"
+                          ? "Late cancellation"
+                          : booking.reschedule_from_starts_at
+                            ? "Reschedule"
+                            : "Booking request"}
+                      </span>
+                      {booking.reschedule_from_starts_at && (
+                        <span className="muted small">
+                          {" "}· from {formatShortDate(booking.reschedule_from_starts_at.slice(0, 10))}{" "}
+                          {booking.reschedule_from_starts_at.slice(11, 16)}
+                        </span>
+                      )}
+                      {booking.cancel_reason && (
+                        <span className="muted small"> · {booking.cancel_reason}</span>
+                      )}
+                    </span>
+                    <span className="coach-link-actions">
+                      <button
+                        type="button"
+                        className="btn small primary"
+                        disabled={busyBooking === booking.id}
+                        onClick={() => void actOnBooking(booking.id, "approve")}
+                      >
+                        {booking.status === "cancel_requested" ? "Approve cancel" : "Approve"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn small"
+                        disabled={busyBooking === booking.id}
+                        onClick={() => void actOnBooking(booking.id, "decline")}
+                      >
+                        {booking.status === "cancel_requested" ? "Keep session" : "Decline"}
+                      </button>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+        </aside>
+      </div>
+
+      {newSlotDate && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setNewSlotDate(null)}>
+          <div
+            className="card modal post-workout-modal calendar-slot-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Add slot"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <h3>New slot · {formatDayLong(newSlotDate)}</h3>
+              <button
+                type="button"
+                className="btn icon"
+                onClick={() => setNewSlotDate(null)}
+                aria-label="Close"
+              >
+                ✕
+              </button>
+            </div>
+            {newSlotIsPast && (
+              <p className="cal-past-warning">
+                This time is in the past. You can still add the slot and client for records/billing,
+                but clients cannot self-book it.
+              </p>
+            )}
+            <form className="assignment-form" onSubmit={(e) => void addSlot(e)}>
+              <div className="assignment-form-grid">
+                <label className="small">
+                  Start time
+                  <input
+                    type="time"
+                    className="input"
+                    value={startTime}
+                    onChange={(e) => setStartTime(e.target.value)}
+                  />
+                </label>
+                <label className="small">
+                  Duration (min)
+                  <input
+                    type="number"
+                    min="5"
+                    step="5"
+                    className="input"
+                    value={duration}
+                    onChange={(e) => setDuration(Number(e.target.value))}
+                  />
+                </label>
+                <label className="small">
+                  Spots
+                  <input
+                    type="number"
+                    min="1"
+                    max="50"
+                    className="input"
+                    value={spots}
+                    disabled={repeatWeekly}
+                    onChange={(e) => setSpots(Number(e.target.value))}
+                  />
+                </label>
+                <label className="small">
+                  Client (optional)
+                  <select
+                    className="input"
+                    value={newSlotClientId}
+                    onChange={(e) => setNewSlotClientId(e.target.value === "" ? "" : Number(e.target.value))}
+                  >
+                    <option value="">Open slot (no client)</option>
+                    {clients.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <label className="small checkbox-field">
+                <input
+                  type="checkbox"
+                  className="checkbox"
+                  checked={repeatWeekly}
+                  onChange={(e) => {
+                    setRepeatWeekly(e.target.checked);
+                    if (e.target.checked) setSpots(1);
+                  }}
+                />
+                Repeat weekly (private 1:1 for this client)
+              </label>
+              <p className="muted small">
+                Recurring sessions are capacity 1. To bring a friend to a specific week, update spots
+                on that calendar occurrence (e.g. 1 → 2).
+              </p>
+              <div className="survey-actions">
+                <button type="submit" className="btn primary" disabled={addingSlot}>
+                  {addingSlot ? "Adding…" : "Add slot"}
+                </button>
+                <button type="button" className="btn" onClick={() => setNewSlotDate(null)}>
+                  Cancel
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {selectedSlot && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setSlotModalId(null)}>
+          <div
+            className="card modal post-workout-modal calendar-slot-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Slot ${slotTimeRange(selectedSlot)}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <h3>
+                {formatDayLong(selectedSlot.starts_at.slice(0, 10))} · {slotTimeRange(selectedSlot)}
+              </h3>
+              <button
+                type="button"
+                className="btn icon"
+                onClick={() => setSlotModalId(null)}
+                aria-label="Close"
+              >
+                ✕
+              </button>
+            </div>
+            <TrainerSlotCard
+              slot={selectedSlot}
+              trainerId={trainerId}
+              clients={clients}
+              timezone={timezone}
+              onChanged={onChanged}
+            />
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
+  const [data, setData] = useState<MySessionsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
-  const [email, setEmail] = useState("");
-  const [adding, setAdding] = useState(false);
-  const [addMsg, setAddMsg] = useState<string | null>(null);
-  const [search, setSearch] = useState("");
+  const [message, setMessage] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [rescheduleFor, setRescheduleFor] = useState<ClientBookingRow | null>(null);
+  const [cancelFor, setCancelFor] = useState<ClientBookingRow | null>(null);
+  const [scope, setScope] = useState<"this" | "future">("this");
+  const [reason, setReason] = useState("");
+  const [calYear, setCalYear] = useState(
+    () => parseIsoDate(todayIsoInTimezone(currentUser.timezone ?? "")).getFullYear(),
+  );
+  const [calMonth, setCalMonth] = useState(
+    () => parseIsoDate(todayIsoInTimezone(currentUser.timezone ?? "")).getMonth(),
+  );
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [monthSlots, setMonthSlots] = useState<ClientAvailableSlot[]>([]);
+  const [calLoading, setCalLoading] = useState(false);
+  const [trainerFilter, setTrainerFilter] = useState<number | "all">("all");
 
   const load = useCallback(async () => {
     try {
-      setRoster(await getTrainerRoster());
+      setData(await getMySessions());
       setError(null);
     } catch (err) {
       setError(err);
@@ -2760,315 +5354,1002 @@ function TrainerClientsScreen({
     void load();
   }, [load]);
 
-  async function addClient(e: FormEvent) {
-    e.preventDefault();
-    if (!email.trim()) return;
-    setAdding(true);
-    setAddMsg(null);
-    setError(null);
+  const monthStart = toIsoDate(new Date(calYear, calMonth, 1));
+  const monthEnd = toIsoDate(new Date(calYear, calMonth + 1, 0));
+
+  const loadMonth = useCallback(async () => {
+    setCalLoading(true);
     try {
-      await addRosterClient(email.trim());
-      setEmail("");
-      setAddMsg("Client request sent.");
-      await load();
+      const res = await getMySessions({ from: monthStart, to: monthEnd });
+      setMonthSlots(res.available_slots);
     } catch (err) {
       setError(err);
     } finally {
-      setAdding(false);
+      setCalLoading(false);
+    }
+  }, [monthStart, monthEnd]);
+
+  useEffect(() => {
+    void loadMonth();
+  }, [loadMonth]);
+
+  const filteredMonthSlots = useMemo(
+    () =>
+      trainerFilter === "all"
+        ? monthSlots
+        : monthSlots.filter((sl) => sl.trainer_id === trainerFilter),
+    [monthSlots, trainerFilter],
+  );
+
+  const slotsByDate = useMemo(() => {
+    const map = new Map<string, ClientAvailableSlot[]>();
+    for (const sl of filteredMonthSlots) {
+      const day = sl.starts_at.slice(0, 10);
+      const arr = map.get(day);
+      if (arr) arr.push(sl);
+      else map.set(day, [sl]);
+    }
+    for (const arr of map.values()) {
+      arr.sort((a, b) => a.starts_at.localeCompare(b.starts_at));
+    }
+    return map;
+  }, [filteredMonthSlots]);
+
+  function shiftCalMonth(delta: number) {
+    const d = new Date(calYear, calMonth + delta, 1);
+    setCalYear(d.getFullYear());
+    setCalMonth(d.getMonth());
+    setSelectedDay(null);
+  }
+
+  function goCalToday() {
+    const now = new Date();
+    setCalYear(now.getFullYear());
+    setCalMonth(now.getMonth());
+    setSelectedDay(todayIso());
+  }
+
+  const fmtRange = (starts_at: string, ends_at: string) =>
+    `${formatDayLong(starts_at.slice(0, 10))} · ${starts_at.slice(11, 16)}–${ends_at.slice(11, 16)}`;
+  const hoursUntil = (startsAt: string) =>
+    (naiveInTzToDate(startsAt, currentUser.timezone ?? "").getTime() - Date.now()) / 3600000;
+  const policyFor = (trainerId: number) =>
+    data?.trainers.find((t) => t.trainer_id === trainerId);
+
+  async function book(slot: ClientAvailableSlot) {
+    setBusy(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const res = await createSlotBooking(slot.slot_id, { client_id: currentUser.id });
+      setMessage(
+        res.status === "confirmed"
+          ? `Session booked with ${slot.trainer_name} for ${formatShortDate(slot.starts_at.slice(0, 10))} ${slot.starts_at.slice(11, 16)}.`
+          : `Booking request sent to ${slot.trainer_name} for ${formatShortDate(slot.starts_at.slice(0, 10))} ${slot.starts_at.slice(11, 16)}.`,
+      );
+      await Promise.all([load(), loadMonth()]);
+      setSelectedDay(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
     }
   }
 
-  const q = search.trim().toLowerCase();
-  const matchesSearch = (r: RosterClient) =>
-    !q || r.name.toLowerCase().includes(q) || r.email.toLowerCase().includes(q);
-  const active = roster.filter((r) => r.status === "active" && matchesSearch(r));
-  const pending = roster.filter((r) => r.status === "pending" && matchesSearch(r));
-  const ended = roster.filter((r) => r.status === "ended" && matchesSearch(r));
-
-  function renderClient(c: RosterClient) {
-    return (
-      <li key={c.relationship_id} className="card trainer-client-card">
-        <div>
-          <strong>{c.name}</strong> <span className="muted small">{c.email}</span>
-          <div className="muted small">
-            Last workout: {c.last_session_date ? formatShortDate(c.last_session_date) : "—"} ·{" "}
-            {c.sessions_this_week} this week · {c.total_sessions} total
-            {c.unreviewed_sessions > 0 && (
-              <span className="badge unreviewed"> {c.unreviewed_sessions} unreviewed</span>
-            )}
-          </div>
-        </div>
-        {c.status === "active" && (
-          <span className="coach-link-actions">
-            <button type="button" className="btn small primary" onClick={() => onOpenClient(c)}>
-              Open
-            </button>
-            <button
-              type="button"
-              className="btn small danger-outline"
-              onClick={() => {
-                if (!window.confirm("End coaching access for " + c.name + "?")) return;
-                void respondCoachLink(c.relationship_id, "end").then(() => load());
-              }}
-            >
-              End
-            </button>
-          </span>
-        )}
-        {c.status === "pending" && <span className="badge">Awaiting client</span>}
-        {c.status === "ended" && <span className="badge muted-badge">Ended</span>}
-      </li>
-    );
+  async function submitReschedule(slot: ClientAvailableSlot) {
+    if (!rescheduleFor) return;
+    const b = rescheduleFor;
+    const useScope = b.recurring_booking_id !== null ? scope : "this";
+    setBusy(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const res = await createSlotBooking(slot.slot_id, {
+        client_id: currentUser.id,
+        reschedule_from_booking_id: b.booking_id,
+        scope: useScope,
+      });
+      setMessage(
+        res.status === "confirmed"
+          ? `Session moved to ${formatShortDate(slot.starts_at.slice(0, 10))} ${slot.starts_at.slice(11, 16)}${useScope === "future" ? " (and future sessions)" : ""}.`
+          : `Reschedule request sent to ${slot.trainer_name} — awaiting approval.`,
+      );
+      setRescheduleFor(null);
+      await Promise.all([load(), loadMonth()]);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
   }
 
+  async function submitCancel(e: FormEvent) {
+    e.preventDefault();
+    if (!cancelFor) return;
+    const b = cancelFor;
+    const useScope = b.recurring_booking_id !== null ? scope : "this";
+    setBusy(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const res = await updateBooking(b.booking_id, "cancel", currentUser.id, {
+        reason: reason.trim() || undefined,
+        scope: useScope,
+      });
+      setMessage(
+        res.status === "cancel_requested"
+          ? `Late cancellation request sent to ${b.trainer_name} — awaiting approval.`
+          : res.status === "canceled"
+            ? `Session canceled${useScope === "future" ? " (and future sessions)" : ""}.`
+            : "Cancellation updated.",
+      );
+      setCancelFor(null);
+      setReason("");
+      await Promise.all([load(), loadMonth()]);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const rescheduleSlots = rescheduleFor
+    ? (data?.available_slots ?? []).filter(
+        (sl) =>
+          sl.trainer_id === rescheduleFor.trainer_id &&
+          sl.slot_id !== rescheduleFor.slot_id,
+      )
+    : [];
+
+  const statusLabel = (b: ClientBookingRow) => {
+    if (b.status === "confirmed") return "Confirmed";
+    if (b.status === "pending_approval") return "Awaiting trainer approval";
+    if (b.status === "cancel_requested") return "Late cancellation requested";
+    return b.status;
+  };
+
+  const calFirst = new Date(calYear, calMonth, 1);
+  const calLeadingBlanks = (calFirst.getDay() + 6) % 7;
+  const calDaysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
+  const calCells: (string | null)[] = [];
+  for (let i = 0; i < calLeadingBlanks; i++) calCells.push(null);
+  for (let day = 1; day <= calDaysInMonth; day++) {
+    calCells.push(toIsoDate(new Date(calYear, calMonth, day)));
+  }
+  while (calCells.length % 7 !== 0) calCells.push(null);
+  const calToday = todayIsoInTimezone(currentUser.timezone ?? "");
+  const calMonthLabel = calFirst.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  const selectedDaySlots = selectedDay ? slotsByDate.get(selectedDay) ?? [] : [];
+  const noSharedCalendars = data ? data.trainers.length > 0 && data.trainers.every((t) => !t.calendar_shared) : false;
+  const sharedTrainers = data ? data.trainers.filter((t) => t.calendar_shared) : [];
+  const unsharedTrainers = data ? data.trainers.filter((t) => !t.calendar_shared) : [];
+
   return (
-    <section className="screen">
+    <section className="screen client-sessions-screen">
       <div className="trainer-client-head">
-        <h2 className="screen-title">Clients</h2>
-        <button type="button" className="btn small" onClick={() => void load()}>
-          ↻ Refresh
-        </button>
+        <h2 className="screen-title">Sessions</h2>
       </div>
-      <form className="card roster-add-form" onSubmit={(e) => void addClient(e)}>
-        <input
-          type="email"
-          className="input"
-          placeholder="client@email.com"
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          aria-label="Client email"
-        />
-        <button type="submit" className="btn primary" disabled={adding || !email.trim()}>
-          {adding ? "Sending…" : "Add client"}
-        </button>
-      </form>
-      <input
-        type="search"
-        className="input roster-search"
-        placeholder="Search clients…"
-        value={search}
-        onChange={(e) => setSearch(e.target.value)}
-        aria-label="Search clients"
-      />
-      {addMsg && <p className="muted small">{addMsg}</p>}
       {error !== null && <p className="error-text">{errorMessage(error)}</p>}
-      {loading && <p className="muted">Loading clients…</p>}
-      {!loading && roster.length === 0 && (
-        <p className="muted">No clients yet. Add a client by email to send a coaching request.</p>
-      )}
-      {pending.length > 0 && (
+      {message && <p className="auth-ok">{message}</p>}
+      {loading && data === null && <p className="muted">Loading sessions…</p>}
+      {data && (
         <>
-          <h3 className="section-title">Pending ({pending.length})</h3>
-          <ul className="trainer-client-list">{pending.map(renderClient)}</ul>
-        </>
-      )}
-      <h3 className="section-title">Active ({active.length})</h3>
-      <ul className="trainer-client-list">{active.map(renderClient)}</ul>
-      {ended.length > 0 && (
-        <>
-          <h3 className="section-title">Ended ({ended.length})</h3>
-          <ul className="trainer-client-list">{ended.map(renderClient)}</ul>
+          {data.trainers.length > 0 && (
+            <p className="muted small">
+              Cancellation policy:{" "}
+              {data.trainers
+                .map((t) => `${t.name} ${t.cancel_cutoff_hours}h notice · book up to ${t.advance_booking_days}d ahead${t.calendar_shared ? "" : " (calendar not shared)"}`)
+                .join(" · ")}
+            </p>
+          )}
+
+          {(data.weekly_schedule ?? []).length > 0 && (
+            <div className="card dashboard-card">
+              <h3 className="section-title">Weekly schedule</h3>
+              <ul className="available-slot-list">
+                {(data.weekly_schedule ?? []).map((row) => (
+                  <li key={row.series_id}>
+                    <span>
+                      <strong>{WEEKDAY_NAMES[row.day_of_week] ?? "Day"}</strong>{" "}
+                      {row.start_time} · {row.duration_min} min · {row.trainer_name}
+                      <span className="muted small">
+                        {" "}· {row.participants_count}/{row.capacity} spot
+                        {row.capacity === 1 ? "" : "s"}
+                      </span>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="card dashboard-card">
+            <h3 className="section-title">Upcoming sessions</h3>
+            {data.bookings.length === 0 ? (
+              <p className="muted small">No upcoming sessions.</p>
+            ) : (
+              <ul className="session-booking-list">
+                {data.bookings.map((b) => {
+                  const trainer = policyFor(b.trainer_id);
+                  const late = trainer ? hoursUntil(b.starts_at) < trainer.cancel_cutoff_hours : false;
+                  return (
+                    <li key={b.booking_id} className="card session-booking-card">
+                      <div className="session-booking-head">
+                        <div>
+                          <strong>{b.trainer_name}</strong> · {fmtRange(b.starts_at, b.ends_at)}
+                          <div className="muted small">
+                            <span className={"badge" + (b.status === "confirmed" ? " reviewed-badge" : b.status === "cancel_requested" ? " at-risk-badge" : " pending")}>
+                              {statusLabel(b)}
+                            </span>
+                            {b.reschedule_from_starts_at && (
+                              <span> · moved from {formatShortDate(b.reschedule_from_starts_at.slice(0, 10))} {b.reschedule_from_starts_at.slice(11, 16)}</span>
+                            )}
+                            {b.cancel_reason && <span> · reason: {b.cancel_reason}</span>}
+                            {b.status === "confirmed" && late && (
+                              <span> · within {trainer?.cancel_cutoff_hours ?? 24}h cutoff — changes locked</span>
+                            )}
+                          </div>
+                        </div>
+                        <span className="coach-link-actions">
+                          {b.status === "confirmed" && !late && (
+                            <button
+                              type="button"
+                              className="btn small"
+                              onClick={() => {
+                                setCancelFor(null);
+                                setRescheduleFor(rescheduleFor?.booking_id === b.booking_id ? null : b);
+                                setScope("this");
+                              }}
+                            >
+                              {rescheduleFor?.booking_id === b.booking_id ? "Close" : "Reschedule"}
+                            </button>
+                          )}
+                          {(b.status === "pending_approval" || (b.status === "confirmed" && !late)) && (
+                            <button
+                              type="button"
+                              className="btn small danger-outline"
+                              onClick={() => {
+                                setRescheduleFor(null);
+                                setCancelFor(cancelFor?.booking_id === b.booking_id ? null : b);
+                                setReason("");
+                                setScope("this");
+                              }}
+                            >
+                              {cancelFor?.booking_id === b.booking_id ? "Close" : "Cancel"}
+                            </button>
+                          )}
+                        </span>
+                      </div>
+
+                      {rescheduleFor?.booking_id === b.booking_id && (
+                        <div className="booking-action-panel">
+                          {b.recurring_booking_id !== null && (
+                            <div className="booking-scope">
+                              <label>
+                                <input type="radio" checked={scope === "this"} onChange={() => setScope("this")} /> This session only
+                              </label>
+                              <label>
+                                <input type="radio" checked={scope === "future"} onChange={() => setScope("future")} /> All future sessions
+                              </label>
+                            </div>
+                          )}
+                          {rescheduleSlots.length === 0 ? (
+                            <p className="muted small">No other open slots available from {b.trainer_name}.</p>
+                          ) : (
+                            <ul className="available-slot-list">
+                              {rescheduleSlots.map((sl) => (
+                                <li key={sl.slot_id}>
+                                  <span>{formatShortDate(sl.starts_at.slice(0, 10))} · {sl.starts_at.slice(11, 16)}–{sl.ends_at.slice(11, 16)}</span>
+                                  <button type="button" className="btn small primary" disabled={busy} onClick={() => void submitReschedule(sl)}>
+                                    Move here
+                                  </button>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+
+                      {cancelFor?.booking_id === b.booking_id && (
+                        <form className="booking-action-panel" onSubmit={(e) => void submitCancel(e)}>
+                          <p className="small">
+                            {b.status === "pending_approval"
+                              ? "This pending request will be withdrawn immediately."
+                              : `Outside the ${trainer?.cancel_cutoff_hours ?? 24}h cutoff — this will cancel immediately.`}
+                          </p>
+                          {b.recurring_booking_id !== null && (
+                            <div className="booking-scope">
+                              <label>
+                                <input type="radio" checked={scope === "this"} onChange={() => setScope("this")} /> This session only
+                              </label>
+                              <label>
+                                <input type="radio" checked={scope === "future"} onChange={() => setScope("future")} /> All future sessions
+                              </label>
+                            </div>
+                          )}
+                          <input
+                            className="input"
+                            placeholder="Reason (optional)"
+                            value={reason}
+                            onChange={(e) => setReason(e.target.value)}
+                          />
+                          <div className="survey-actions">
+                            <button type="submit" className="btn small danger" disabled={busy}>
+                              {b.status === "confirmed" && late ? "Request cancellation" : "Confirm cancellation"}
+                            </button>
+                            <button type="button" className="btn small" onClick={() => setCancelFor(null)}>
+                              Keep session
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          <div className="card dashboard-card">
+            <h3 className="section-title">Book a session</h3>
+            {noSharedCalendars ? (
+              <p className="muted small">Ask your coach to share their calendar to see available days and request a booking.</p>
+            ) : (
+              <>
+                <p className="muted small">
+                  Days with availability are marked. Pick a day to see open slots and request a booking.
+                </p>
+                {data.trainers.length > 1 && (
+                  <div className="client-coach-filter" role="group" aria-label="Filter by coach">
+                    <button
+                      type="button"
+                      className={"btn small" + (trainerFilter === "all" ? " primary" : "")}
+                      onClick={() => {
+                        setTrainerFilter("all");
+                        setSelectedDay(null);
+                      }}
+                    >
+                      All coaches
+                    </button>
+                    {sharedTrainers.map((t) => (
+                      <button
+                        key={t.trainer_id}
+                        type="button"
+                        className={"btn small" + (trainerFilter === t.trainer_id ? " primary" : "")}
+                        onClick={() => {
+                          setTrainerFilter(t.trainer_id);
+                          setSelectedDay(null);
+                        }}
+                      >
+                        {t.name}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {unsharedTrainers.length > 0 && !noSharedCalendars && (
+                  <p className="muted small">
+                    Calendar not shared by {unsharedTrainers.map((t) => t.name).join(", ")} — ask them to share it to request sessions.
+                  </p>
+                )}
+                <div className="calendar client-booking-calendar">
+                  <div className="calendar-header">
+                    <button type="button" className="btn icon" onClick={() => shiftCalMonth(-1)} aria-label="Previous month">
+                      ‹
+                    </button>
+                    <span className="calendar-title">{calMonthLabel}</span>
+                    <button type="button" className="btn icon" onClick={() => shiftCalMonth(1)} aria-label="Next month">
+                      ›
+                    </button>
+                    <button type="button" className="btn small" onClick={goCalToday}>
+                      Today
+                    </button>
+                  </div>
+                  <div className="calendar-grid">
+                    {WEEKDAYS.map((w) => (
+                      <div key={w} className="calendar-weekday">
+                        {w}
+                      </div>
+                    ))}
+                    {calCells.map((iso, i) => {
+                      if (iso === null) {
+                        return <div key={"blank-" + i} className="calendar-day blank" />;
+                      }
+                      const count = slotsByDate.get(iso)?.length ?? 0;
+                      if (count === 0) {
+                        return (
+                          <div
+                            key={iso}
+                            className="calendar-day unavailable"
+                            aria-disabled="true"
+                            aria-label={`${iso} no available slots`}
+                          >
+                            <span>{Number(iso.slice(8))}</span>
+                          </div>
+                        );
+                      }
+                      return (
+                        <button
+                          key={iso}
+                          type="button"
+                          className={
+                            "calendar-day available" +
+                            (iso === selectedDay ? " selected" : "") +
+                            (iso === calToday ? " today" : "")
+                          }
+                          onClick={() => setSelectedDay(iso)}
+                          aria-label={`${iso}, ${count} available slot${count === 1 ? "" : "s"}`}
+                        >
+                          <span>{Number(iso.slice(8))}</span>
+                          <span className="dot scheduled" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="calendar-legend muted small">
+                  <span><span className="dot scheduled" /> Available</span>
+                  <span className="calendar-legend-muted">No slots</span>
+                  {calLoading && <span>Loading…</span>}
+                </div>
+              </>
+            )}
+          </div>
+
+          {selectedDay && (
+            <div
+              className="modal-backdrop"
+              role="presentation"
+              onClick={() => setSelectedDay(null)}
+            >
+              <div
+                className="card modal post-workout-modal client-day-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-label={`Available slots on ${formatDayLong(selectedDay)}`}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="modal-head">
+                  <h3>{formatDayLong(selectedDay)}</h3>
+                  <button
+                    type="button"
+                    className="btn icon"
+                    onClick={() => setSelectedDay(null)}
+                    aria-label="Close"
+                  >
+                    ✕
+                  </button>
+                </div>
+                {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+                {selectedDaySlots.length === 0 ? (
+                  <p className="muted small">No open slots on this day anymore.</p>
+                ) : (
+                  <ul className="available-slot-list">
+                    {selectedDaySlots.map((sl) => (
+                      <li key={sl.slot_id}>
+                        <span>
+                          <strong>{sl.trainer_name}</strong> · {sl.starts_at.slice(11, 16)}–{sl.ends_at.slice(11, 16)}
+                          <span className="muted small"> · {sl.spots_remaining} spot{sl.spots_remaining === 1 ? "" : "s"} left</span>
+                        </span>
+                        <button
+                          type="button"
+                          className="btn small primary"
+                          disabled={busy}
+                          onClick={() => void book(sl)}
+                        >
+                          Request booking
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          )}
         </>
       )}
     </section>
   );
 }
 
-function TrainerClientScreen({
-  clientId,
+function TrainerDashboardScreen({
+  workspaceId,
   currentUser,
-  defaultUnit,
-  warnMinutes,
-  onBack,
+  onOpenClients,
+  onOpenCalendar,
+  onOpenClient,
 }: {
-  clientId: number;
+  workspaceId: number;
   currentUser: User;
-  defaultUnit: WeightUnit;
-  warnMinutes: number;
-  onBack: () => void;
+  onOpenClients: () => void;
+  onOpenCalendar: (date?: string) => void;
+  onOpenClient: (clientId: number) => void;
 }) {
-  const [client, setClient] = useState<RosterClient | null>(null);
-  const [tab, setTab] = useState<"overview" | "sessions" | "stats" | "program">("overview");
-  const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [data, setData] = useState<WorkspaceDashboard | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
-  const [assignments, setAssignments] = useState<Assignment[]>([]);
-  const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
-  const [wizardOpen, setWizardOpen] = useState(false);
-  const [presetTemplate, setPresetTemplate] = useState<WorkoutTemplate | null>(null);
-  const [postSurveySession, setPostSurveySession] = useState<SessionDetail | null>(null);
+  const [busyBooking, setBusyBooking] = useState<number | null>(null);
 
-  const loadClient = useCallback(async () => {
+  const load = useCallback(async () => {
     try {
-      const [roster, sessionList, assignmentList, templateList, clientTemplateList] = await Promise.all([
-        getTrainerRoster(),
-        listSessions({ user_id: clientId }),
-        listAssignments(clientId),
-        listTemplates(),
-        listTemplates({ user_id: clientId }),
-      ]);
-      setClient(roster.find((r) => r.id === clientId) ?? null);
-      setSessions(Array.isArray(sessionList) ? sessionList.map((s) => ({ ...s, session_date: safeDate(s.session_date, s.created_at) })) : []);
-      setAssignments(Array.isArray(assignmentList) ? assignmentList : []);
-      const merged = new Map<number, WorkoutTemplate>();
-      for (const t of [...(Array.isArray(templateList) ? templateList : []), ...(Array.isArray(clientTemplateList) ? clientTemplateList : [])]) {
-        merged.set(t.id, t);
-      }
-      setTemplates(Array.from(merged.values()));
+      setData(await getWorkspaceDashboard(workspaceId));
       setError(null);
     } catch (err) {
       setError(err);
     } finally {
       setLoading(false);
     }
-  }, [clientId]);
+  }, [workspaceId]);
 
   useEffect(() => {
-    void loadClient();
-  }, [loadClient]);
+    setLoading(true);
+    void load();
+  }, [load]);
 
-  async function refreshDetail(id: number) {
-    try {
-      const fresh = normalizeDetail(await getSession(id));
-      setDetail(fresh);
-    } catch (err) {
-      setError(err);
-    }
-    await loadClient();
-  }
-
-  async function openSession(id: number) {
+  async function actOnBooking(bookingId: number, action: "approve" | "decline") {
+    setBusyBooking(bookingId);
     setError(null);
     try {
-      setDetail(normalizeDetail(await getSession(id)));
+      await updateBooking(bookingId, action, currentUser.id);
+      await load();
     } catch (err) {
       setError(err);
+    } finally {
+      setBusyBooking(null);
     }
   }
 
-  async function deleteClientSession(s: SessionSummary) {
-    try {
-      await deleteSession(s.id);
-      if (detail?.id === s.id) setDetail(null);
-      await loadClient();
-    } catch (err) {
-      setError(err);
-    }
-  }
-
-  const ordered = [...sessions].sort((a, b) =>
-    a.session_date === b.session_date ? b.id - a.id : a.session_date < b.session_date ? 1 : -1,
-  );
+  const now = new Date();
+  const nowStamp = `${toIsoDate(now)}T${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+  const money = (cents: number) => (cents / 100).toLocaleString(undefined, { style: "currency", currency: "USD" });
+  const bookingTime = (b: { starts_at: string; ends_at: string }) => `${b.starts_at.slice(11, 16)}–${b.ends_at.slice(11, 16)}`;
+  const todayRemaining = data
+    ? data.today_bookings
+        .filter(
+          (b) =>
+            b.status !== "cancel_requested" &&
+            b.ends_at.replace("T", " ") > nowStamp.replace("T", " "),
+        )
+        .sort((a, b) => a.starts_at.localeCompare(b.starts_at))
+    : [];
 
   return (
-    <section className="screen trainer-client-screen">
+    <section className="screen trainer-dashboard">
       <div className="trainer-client-head">
-        <button type="button" className="btn small" onClick={onBack}>
-          ← Clients
-        </button>
-        <div>
-          <h2 className="screen-title">{client?.name ?? "Client"}</h2>
-          {client && <p className="muted small">{client.email}</p>}
-        </div>
-        <button
-          type="button"
-          className="btn primary"
-          onClick={() => {
-            setPresetTemplate(null);
-            setWizardOpen(true);
-          }}
-        >
-          + Start session
-        </button>
+        <h2 className="screen-title">Dashboard</h2>
       </div>
       {error !== null && <p className="error-text">{errorMessage(error)}</p>}
-      {loading && <p className="muted">Loading client…</p>}
-      <div className="plan-tabs" role="tablist">
-        {([["overview", "Overview"], ["sessions", "Sessions"], ["stats", "Stats & History"], ["program", "Program"]] as const).map(
-          ([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              role="tab"
-              aria-selected={tab === key}
-              className={"pill" + (tab === key ? " active" : "")}
-              onClick={() => setTab(key)}
-            >
-              {label}
+      {loading && data === null && <p className="muted">Loading dashboard…</p>}
+      {data && (
+        <>
+          <div className="stats-grid dashboard-stats dashboard-kpis">
+            <button type="button" className="card stat stat-link" onClick={onOpenClients}>
+              <span className="stat-value">{data.clients_active}</span>
+              <span className="muted small">Active clients</span>
             </button>
-          ),
-        )}
-      </div>
-
-      {tab === "overview" && (
-        <div className="card trainer-overview">
-          <div className="stats-grid">
+            <button type="button" className="card stat stat-link" onClick={() => onOpenCalendar()}>
+              <span className="stat-value">{data.sessions_left_this_week}</span>
+              <span className="muted small">Next up (this week)</span>
+            </button>
+            <button type="button" className="card stat stat-link" onClick={onOpenClients}>
+              <span className="stat-value">{data.active_goals}</span>
+              <span className="muted small">Active goals</span>
+            </button>
             <div className="card stat">
-              <span className="stat-value">{client?.sessions_this_week ?? 0}</span>
-              <span className="muted small">Sessions this week</span>
-            </div>
-            <div className="card stat">
-              <span className="stat-value">{client?.total_sessions ?? sessions.length}</span>
-              <span className="muted small">Total sessions</span>
-            </div>
-            <div className="card stat">
-              <span className="stat-value">{client?.unreviewed_sessions ?? 0}</span>
-              <span className="muted small">Unreviewed</span>
-            </div>
-            <div className="card stat">
-              <span className="stat-value">
-                {client?.last_session_date ? formatShortDate(client.last_session_date) : "—"}
-              </span>
-              <span className="muted small">Last workout</span>
+              <span className="stat-value">{money(data.business.mrr_cents)}</span>
+              <span className="muted small">Monthly value</span>
             </div>
           </div>
-          <h3 className="section-title">Recent sessions</h3>
-          <ul className="history-list">
-            {ordered.slice(0, 5).map((s) => (
-              <li key={s.id}>
-                <button
-                  type="button"
-                  className="history-item"
-                  onClick={() => {
-                    setTab("sessions");
-                    void openSession(s.id);
-                  }}
-                >
-                  <span>
-                    <strong>{s.title}</strong>
-                    <span className="muted small"> · {formatDayLong(s.session_date)}</span>
-                  </span>
-                  {!s.finished_at && <span className="badge">In progress</span>}
-                </button>
-              </li>
-            ))}
-            {ordered.length === 0 && <li className="muted small">No sessions logged yet.</li>}
-          </ul>
-          <h3 className="section-title">Assignments</h3>
-          <p className="small">
-            {assignments.length} assigned · {assignments.filter((a) => a.completed_at).length} completed
-          </p>
+
+          {(data.scheduling_requests.length > 0 || data.scheduling_notifications.length > 0) && (
+            <div className="card dashboard-card">
+              <h3 className="section-title">Scheduling requests &amp; notifications</h3>
+              {data.scheduling_requests.length > 0 && (
+                <ul className="dashboard-list">
+                  {data.scheduling_requests.map((b) => (
+                    <li key={b.booking_id} className="dashboard-row pending">
+                      <span className="dashboard-row-main">
+                        <strong>{b.client_name}</strong> · {formatShortDate(b.starts_at.slice(0, 10))} {bookingTime(b)}{" "}
+                        <span className={"badge" + (b.status === "cancel_requested" ? " at-risk-badge" : " pending")}>
+                          {b.status === "cancel_requested" ? "Late cancellation" : b.reschedule_from_starts_at ? "Reschedule" : "Booking request"}
+                        </span>
+                        {b.reschedule_from_starts_at && (
+                          <span className="muted small">
+                            {" "}· from {formatShortDate(b.reschedule_from_starts_at.slice(0, 10))} {b.reschedule_from_starts_at.slice(11, 16)}
+                          </span>
+                        )}
+                        {b.cancel_reason && <span className="muted small"> · {b.cancel_reason}</span>}
+                      </span>
+                      <span className="coach-link-actions">
+                        <button
+                          type="button"
+                          className="btn small primary"
+                          disabled={busyBooking === b.booking_id}
+                          onClick={() => void actOnBooking(b.booking_id, "approve")}
+                        >
+                          {b.status === "cancel_requested" ? "Approve cancel" : "Approve"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn small"
+                          disabled={busyBooking === b.booking_id}
+                          onClick={() => void actOnBooking(b.booking_id, "decline")}
+                        >
+                          {b.status === "cancel_requested" ? "Keep session" : "Decline"}
+                        </button>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {data.scheduling_notifications.length > 0 && (
+                <ul className="dashboard-list compact scheduling-notif-list">
+                  {data.scheduling_notifications.map((n) => (
+                    <li key={n.id}>
+                      <button
+                        type="button"
+                        className={"dashboard-link-row notif-row" + (n.read_at ? "" : " unread")}
+                        onClick={() => void markNotificationRead(n.id).then(load).catch(() => {})}
+                      >
+                        <span>
+                          <strong>{n.title}</strong>
+                          {n.body && <span className="muted small"> · {n.body}</span>}
+                        </span>
+                        {!n.read_at && <span className="badge pending">New</span>}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          <div className="card dashboard-card">
+            <div className="dashboard-card-head">
+              <h3 className="section-title">Upcoming today</h3>
+              <button type="button" className="btn small" onClick={() => onOpenCalendar()}>Calendar</button>
+            </div>
+            {todayRemaining.length === 0 ? (
+              <p className="muted small">Nothing else scheduled today.</p>
+            ) : (
+              <ul className="dashboard-list">
+                {todayRemaining.map((b) => {
+                  const isPending = b.status === "pending_approval";
+                  return (
+                    <li key={b.booking_id} className={"dashboard-row" + (isPending ? " pending" : "")}>
+                      <span className="dashboard-row-main">
+                        <strong>{bookingTime(b)}</strong> · {b.client_name}{" "}
+                        <span className={"badge" + (isPending ? " pending" : "")}>
+                          {isPending ? "Awaiting approval" : "Confirmed"}
+                        </span>
+                      </span>
+                      {isPending && (
+                        <span className="coach-link-actions">
+                          <button type="button" className="btn small primary" disabled={busyBooking === b.booking_id} onClick={() => void actOnBooking(b.booking_id, "approve")}>
+                            Approve
+                          </button>
+                          <button type="button" className="btn small" disabled={busyBooking === b.booking_id} onClick={() => void actOnBooking(b.booking_id, "decline")}>
+                            Decline
+                          </button>
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          <div className="card dashboard-card business-card">
+            <h3 className="section-title">Business snapshot</h3>
+            <div className="business-metrics">
+              <div className="business-metric">
+                <span className="business-metric-value">
+                  {data.business.subscribed_clients} of {data.clients_active}
+                </span>
+                <span className="muted small">
+                  Paying clients{data.business.unsubscribed_active_clients > 0 ? ` · ${data.business.unsubscribed_active_clients} without a plan` : ""}
+                </span>
+              </div>
+              <div className="business-metric">
+                <span className="business-metric-value">{money(data.business.mrr_cents)}</span>
+                <span className="muted small">
+                  Monthly revenue{data.business.paused_value_cents > 0 ? ` · ${money(data.business.paused_value_cents)} paused` : ""}
+                </span>
+              </div>
+              <div className="business-metric">
+                <span className="business-metric-value">{data.business.upcoming_renewals_count}</span>
+                <span className="muted small">
+                  Ending ≤30 days ({money(data.business.upcoming_renewals_value_cents)})
+                </span>
+              </div>
+              <div className="business-metric">
+                <span className="business-metric-value">{data.business.quota_utilization_percent}%</span>
+                <span className="muted small">
+                  Weekly session quota used ({data.business.quota_used_sessions}/{data.business.quota_included_sessions})
+                </span>
+              </div>
+            </div>
+            {(data.business.clients_over_quota > 0 || data.business.clients_under_quota > 0) && (
+              <p className="muted small">
+                Quota: {data.business.clients_over_quota} client{data.business.clients_over_quota === 1 ? "" : "s"} at/over limit
+                · {data.business.clients_under_quota} using under half
+              </p>
+            )}
+            {data.business.plan_mix.length > 0 && (
+              <>
+                <h4 className="dashboard-subhead">Plan mix</h4>
+                <ul className="dashboard-list">
+                  {data.business.plan_mix.map((p) => (
+                    <li key={p.plan_id} className="dashboard-row">
+                      <span><strong>{p.plan_name}</strong> · {p.active_clients} client{p.active_clients === 1 ? "" : "s"}</span>
+                      <span className="muted small">{money(p.monthly_revenue_cents)}/mo</span>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+            <h4 className="dashboard-subhead">Upcoming renewals &amp; endings (next 30 days)</h4>
+            {data.business.upcoming_renewals.length === 0 ? (
+              <p className="muted small">No subscriptions ending in the next 30 days.</p>
+            ) : (
+              <ul className="dashboard-list">
+                {data.business.upcoming_renewals.map((r) => (
+                  <li key={r.subscription_id} className="dashboard-row">
+                    <span><strong>{r.client_name}</strong> · {r.plan_name}</span>
+                    <span className="muted small">
+                      {money(r.final_price_cents)}/{r.billing_interval} · ends {formatShortDate(r.ends_at.slice(0, 10))}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <p className="muted small">Payments not connected yet — figures come from internal plans/subscriptions.</p>
+          </div>
+
+          <div className="card dashboard-card">
+            <h3 className="section-title">Recent client activity</h3>
+            {data.recent_activity.length === 0 ? (
+              <p className="muted small">No activity yet.</p>
+            ) : (
+              <ul className="dashboard-list">
+                {data.recent_activity.slice(0, 5).map((row) => (
+                  <li key={row.session_id}>
+                    <button type="button" className="dashboard-link-row" onClick={() => onOpenClient(row.client_id)}>
+                      <span>
+                        <strong>{row.client_name}</strong> · {row.title}
+                        <span className="muted small"> · {formatShortDate(row.session_date)}</span>
+                      </span>
+                      <span className="coach-link-actions">
+                        {row.finished_at === null ? (
+                          <span className="badge muted-badge">In progress</span>
+                        ) : row.reviewed_at ? (
+                          <span className="badge reviewed-badge">Reviewed</span>
+                        ) : (
+                          <span className="badge unreviewed">Needs review</span>
+                        )}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function TrainerReviewsScreen({
+  workspaceId,
+  onOpenReview,
+}: {
+  workspaceId: number;
+  onOpenReview: (sessionId: number) => void;
+}) {
+  const [data, setData] = useState<WorkspaceReviews | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setData(await getWorkspaceReviews(workspaceId));
+      setError(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [workspaceId]);
+
+  useEffect(() => {
+    setLoading(true);
+    void load();
+  }, [load]);
+
+  function renderRows(rows: WorkspaceReviews["pending"], label: string, reviewed = false) {
+    if (rows.length === 0) {
+      return <p className="muted small">{label}</p>;
+    }
+    return (
+      <ul className="review-list">
+        {rows.map((row) => (
+          <li key={row.session_id}>
+            <button
+              type="button"
+              className={"review-row" + (reviewed ? " reviewed" : "")}
+              onClick={() => onOpenReview(row.session_id)}
+            >
+              <span className="dashboard-session-main">
+                <strong>{row.client_name}</strong>
+                <span className="muted small">
+                  {" "}· {row.title} · {formatShortDate(row.session_date)}
+                </span>
+              </span>
+              <span className="muted review-row-arrow" aria-hidden="true">
+                →
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    );
+  }
+
+  return (
+    <section className="screen trainer-reviews">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Reviews</h2>
+      </div>
+      {error !== null && (
+        <div className="error-row">
+          <p className="error-text">{errorMessage(error)}</p>
+          <button type="button" className="btn small" onClick={() => void load()}>
+            Retry
+          </button>
         </div>
       )}
+      {loading && data === null && <p className="muted">Loading reviews…</p>}
+      {data && (
+        <>
+          <div className="card dashboard-card">
+            <h3 className="section-title">Pending reviews ({data.pending_count})</h3>
+            {renderRows(data.pending, "No sessions waiting for review.")}
+          </div>
+          <div className="card dashboard-card">
+            <h3 className="section-title">Reviewed sessions ({data.reviewed_count})</h3>
+            {renderRows(data.recently_reviewed, "No reviewed sessions yet.", true)}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
 
-      {tab === "sessions" && (detail ? (
-        <div>
-          <button type="button" className="btn small" onClick={() => setDetail(null)}>
-            ← Sessions
+function TrainerReviewScreen({
+  sessionId,
+  workspaceId,
+  currentUser,
+  defaultUnit,
+  warnMinutes,
+  backLabel,
+  onBack,
+}: {
+  sessionId: number;
+  workspaceId: number;
+  currentUser: User;
+  defaultUnit: WeightUnit;
+  warnMinutes: number;
+  backLabel: string;
+  onBack: () => void;
+}) {
+  const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [clientName, setClientName] = useState<string>("Client");
+  const [clientGoals, setClientGoals] = useState<ClientGoal[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [editsEnabled, setEditsEnabled] = useState(false);
+
+  const refresh = useCallback(async () => {
+    try {
+      const safe = normalizeDetail(await getSession(sessionId));
+      setDetail(safe);
+      setError(null);
+    } catch (err) {
+      setError(err);
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    setEditsEnabled(false);
+    (async () => {
+      try {
+        const [session, roster] = await Promise.all([
+          getSession(sessionId),
+          workspaceId > 0 ? getWorkspaceClients(workspaceId) : Promise.resolve([]),
+        ]);
+        if (cancelled) return;
+        const safe = normalizeDetail(session);
+        setDetail(safe);
+        const client = roster.find((r) => r.id === safe.user_id);
+        setClientName(client?.name ?? "Client");
+        const goalRows = await listClientGoals(workspaceId, safe.user_id).catch(() => []);
+        if (!cancelled) setClientGoals(Array.isArray(goalRows) ? goalRows : []);
+      } catch (err) {
+        if (!cancelled) setError(err);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, workspaceId]);
+
+  const reviewable =
+    !!detail && detail.finished_at !== null && detail.session_date <= todayIso();
+
+  return (
+    <section className="screen trainer-review-screen">
+      <div className="trainer-client-head">
+        <button type="button" className="btn small" onClick={onBack}>
+          {backLabel}
+        </button>
+        <div className="trainer-client-head-info">
+          <h2 className="screen-title">Session review</h2>
+          {detail && (
+            <p className="muted small">
+              {clientName} · {formatDayLong(detail.session_date)} · {detail.title}
+            </p>
+          )}
+        </div>
+        {detail && (
+          <button
+            type="button"
+            className={"btn small" + (editsEnabled ? " primary" : "")}
+            onClick={() => setEditsEnabled((v) => !v)}
+          >
+            {editsEnabled ? "Editing enabled" : "Enable edits"}
           </button>
+        )}
+      </div>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {loading && detail === null && <p className="muted">Loading session…</p>}
+      {detail && (
+        <>
+          {clientGoals.filter((g) => g.status === "active").length > 0 && (
+            <div className="card dashboard-card">
+              <h3 className="section-title">Client goals</h3>
+              <div className="goals-list">
+                {clientGoals.filter((g) => g.status === "active").map((g) => (
+                  <GoalProgressView key={g.id} goal={g} />
+                ))}
+              </div>
+            </div>
+          )}
+          {reviewable ? (
+            <SessionFeedbackPanel sessionId={detail.id} currentUser={currentUser} canReview />
+          ) : (
+            <p className="muted small">
+              Trainer notes, grading and sharing are available once the workout is finished and its date has passed. Open a finished session from Reviews to review it.
+            </p>
+          )}
           <SessionView
             detail={detail}
             defaultUnit={defaultUnit}
             warnMinutes={warnMinutes}
             overtimeAsk={false}
             onDismissOvertime={() => {}}
-            onFinishWorkout={() => setPostSurveySession(detail)}
+            onFinishWorkout={() => {}}
             onBlockUpdated={(block) =>
               setDetail((d) =>
                 d ? { ...d, blocks: (d.blocks ?? []).map((b) => (b.id === block.id ? { ...b, ...block } : b)) } : d,
               )
             }
+            onBlocksReordered={(blocks) => setDetail((d) => (d ? { ...d, blocks } : d))}
             onSetUpdated={(set) =>
               setDetail((d) =>
                 d
@@ -3082,101 +6363,3593 @@ function TrainerClientScreen({
                   : d,
               )
             }
-            onChanged={() => refreshDetail(detail.id)}
-            onSessionNotesSaved={(id, notes) =>
-              setDetail((d) => (d && d.id === id ? { ...d, notes } : d))
-            }
-            onMoved={async (moved) => {
-              await loadClient();
-              await refreshDetail(moved.id);
+            onChanged={refresh}
+            onSessionNotesSaved={(id, notes) => setDetail((d) => (d && d.id === id ? { ...d, notes } : d))}
+            onMoved={async () => {
+              await refresh();
             }}
-            onDelete={deleteClientSession}
+            onDelete={async () => {}}
+            readOnly={!editsEnabled}
+            reviewMode
           />
-          <SessionFeedbackPanel sessionId={detail.id} currentUser={currentUser} />
-        </div>
-      ) : (
-        <>
-          <ul className="history-list trainer-session-list">
-            {ordered.length === 0 && <li className="muted">No sessions logged yet.</li>}
-            {ordered.map((s) => (
-              <li key={s.id}>
-                <button type="button" className="history-item" onClick={() => void openSession(s.id)}>
-                  <span>
-                    <strong>{s.title}</strong>
-                    <span className="muted small"> · {formatDayLong(s.session_date)}</span>
-                  </span>
-                  {!s.finished_at && <span className="badge">In progress</span>}
-                </button>
-              </li>
-            ))}
-          </ul>
         </>
-      ))}
-
-      {tab === "stats" && (
-        <HistoryScreen
-          userId={clientId}
-          clientId={clientId}
-          unit={defaultUnit}
-          sessions={sessions}
-          onOpenSession={(s) => {
-            setTab("sessions");
-            void openSession(s.id);
-          }}
-          onRestored={() => loadClient()}
-        />
-      )}
-
-      {tab === "program" && (
-        <ClientProgramPanel
-          clientId={clientId}
-          templates={templates}
-          assignments={assignments}
-          onChanged={loadClient}
-        />
-      )}
-
-      {wizardOpen && (
-        <PreSessionWizard
-          date={todayIso()}
-          defaultUnit={defaultUnit}
-          userId={clientId}
-          sessions={sessions}
-          presetTemplate={presetTemplate}
-          onCancel={() => {
-            setWizardOpen(false);
-            setPresetTemplate(null);
-          }}
-          onStarted={async (created) => {
-            setWizardOpen(false);
-            setPresetTemplate(null);
-            setTab("sessions");
-            await loadClient();
-            await openSession(created.id);
-          }}
-        />
-      )}
-
-      {postSurveySession && (
-        <PostWorkoutModal
-          session={postSurveySession}
-          initialElapsedSec={0}
-          onClose={() => setPostSurveySession(null)}
-          onSaved={async () => {
-            if (postSurveySession) await refreshDetail(postSurveySession.id);
-          }}
-        />
       )}
     </section>
   );
 }
 
+function RowMenu({
+  children,
+  label = "Actions",
+}: {
+  children: React.ReactNode;
+  label?: string;
+}) {
+  return (
+    <details className="row-menu">
+      <summary className="btn small row-menu-btn" aria-label={label} title={label}>
+        ⋯
+      </summary>
+      <div className="row-menu-list">{children}</div>
+    </details>
+  );
+}
+
+function TrainerInvitesScreen({ workspaceId, currentUser }: { workspaceId: number; currentUser: User }) {
+  const [roster, setRoster] = useState<RosterClient[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [busyId, setBusyId] = useState<number | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setRoster(await getWorkspaceClients(workspaceId));
+      setError(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [workspaceId]);
+
+  useEffect(() => {
+    setLoading(true);
+    void load();
+  }, [load]);
+
+  const inviterOf = (c: RosterClient) => c.invited_by_name?.trim() || "Workspace owner";
+  const pendingInvites: RosterClient[] = [];
+  const historyInvites: RosterClient[] = [];
+  for (const c of roster) {
+    if (c.status !== "pending" && c.status !== "active" && c.status !== "declined" && c.status !== "ended") {
+      continue;
+    }
+    if (c.invited_by !== currentUser.id) continue;
+    if (c.status === "pending") pendingInvites.push(c);
+    else historyInvites.push(c);
+  }
+  pendingInvites.sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+  historyInvites.sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
+
+  function statusLabel(c: RosterClient): string {
+    switch (c.status) {
+      case "pending":
+        return `Invite pending — awaiting ${c.name}`;
+      case "active":
+        return `Accepted by ${c.name}`;
+      case "declined":
+        return `Declined by ${c.name}`;
+      case "ended":
+        return "Ended";
+      default:
+        return c.status;
+    }
+  }
+
+  async function cancelInvite(c: RosterClient) {
+    if (!window.confirm("Cancel invite for " + c.name + "?")) return;
+    setBusyId(c.relationship_id);
+    setError(null);
+    try {
+      await respondCoachLink(c.relationship_id, "end");
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  function renderRow(c: RosterClient) {
+    return (
+      <li key={c.relationship_id} className="card trainer-client-card">
+        <div>
+          <strong>{c.name}</strong> <span className="muted small">{c.email}</span>
+          <div className="muted small">
+            Invited by {inviterOf(c)} · {formatShortDate(c.created_at.slice(0, 10))}
+          </div>
+        </div>
+        <span className="coach-link-actions">
+          <span className={"badge" + (c.status === "declined" ? " unreviewed" : c.status === "ended" ? " muted-badge" : "")}>
+            {statusLabel(c)}
+          </span>
+          {c.status === "pending" && (
+            <RowMenu label="Invite actions">
+              <button
+                type="button"
+                className="row-menu-item danger"
+                disabled={busyId === c.relationship_id}
+                onClick={() => void cancelInvite(c)}
+              >
+                {busyId === c.relationship_id ? "Cancelling…" : "Cancel invite"}
+              </button>
+            </RowMenu>
+          )}
+        </span>
+      </li>
+    );
+  }
+
+  return (
+    <section className="screen trainer-invites">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Invites</h2>
+      </div>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {loading && roster.length === 0 && <p className="muted">Loading invites…</p>}
+      {!loading && pendingInvites.length === 0 && historyInvites.length === 0 && (
+        <p className="muted small">No invites yet.</p>
+      )}
+      {!loading && (
+        <>
+          <div className="card dashboard-card invite-group">
+            <h3 className="section-title">Pending invites ({pendingInvites.length})</h3>
+            {pendingInvites.length === 0 ? (
+              <p className="muted small">No pending invites.</p>
+            ) : (
+              <ul className="trainer-client-list">{pendingInvites.map(renderRow)}</ul>
+            )}
+          </div>
+          <div className="card dashboard-card invite-group">
+            <h3 className="section-title">Invite history ({historyInvites.length})</h3>
+            {historyInvites.length === 0 ? (
+              <p className="muted small">No invite history.</p>
+            ) : (
+              <ul className="trainer-client-list">{historyInvites.map(renderRow)}</ul>
+            )}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function TrainerClientsScreen({
+  trainerId,
+  workspaceId,
+  onOpenClient,
+}: {
+  trainerId: number;
+  workspaceId: number;
+  onOpenClient: (client: RosterClient) => void;
+}) {
+  const [roster, setRoster] = useState<RosterClient[]>([]);
+  const [plans, setPlans] = useState<TrainerPlan[]>([]);
+  const [planId, setPlanId] = useState<number | "">("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [email, setEmail] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [addMsg, setAddMsg] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      const [rosterList, planList] = await Promise.all([
+        workspaceId > 0 ? getWorkspaceClients(workspaceId) : getTrainerRoster(),
+        listTrainerPlans(trainerId),
+      ]);
+      setRoster(rosterList);
+      setPlans(Array.isArray(planList) ? planList.filter((p) => p.active) : []);
+      setError(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [workspaceId, trainerId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function addClient(e: FormEvent) {
+    e.preventDefault();
+    if (!email.trim()) return;
+    setAdding(true);
+    setAddMsg(null);
+    setError(null);
+    try {
+      if (workspaceId > 0) {
+        const invited = await inviteWorkspaceClient(workspaceId, email.trim());
+        if (planId !== "" && invited && invited.user_id) {
+          await createSubscription({ plan_id: Number(planId), client_id: invited.user_id });
+        }
+      } else {
+        await addRosterClient(email.trim());
+      }
+      setEmail("");
+      setPlanId("");
+      setAddMsg(
+        planId !== ""
+          ? "Invite sent with plan assigned — collect payment from Billing."
+          : "Invite sent — see Invites for pending requests.",
+      );
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setAdding(false);
+    }
+  }
+
+  const q = search.trim().toLowerCase();
+  const matchesSearch = (r: RosterClient) =>
+    !q ||
+    r.name.toLowerCase().includes(q) ||
+    r.email.toLowerCase().includes(q) ||
+    (r.tags ?? "").toLowerCase().includes(q);
+  const current = roster.filter((r) => r.status === "active" && matchesSearch(r));
+  const past = roster.filter((r) => r.status === "ended" && matchesSearch(r));
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const allTags = Array.from(
+    new Set(
+      roster.flatMap((r) =>
+        (r.tags ?? "")
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean),
+      ),
+    ),
+  );
+  const suggestions = (() => {
+    const names = Array.from(new Set(roster.map((r) => r.name)));
+    const items: { type: "client" | "tag"; value: string }[] = [
+      ...names.map((n) => ({ type: "client" as const, value: n })),
+      ...allTags.map((t) => ({ type: "tag" as const, value: t })),
+    ];
+    const filtered = q
+      ? items.filter((i) => i.value.toLowerCase().includes(q))
+      : items;
+    return filtered.slice(0, 12);
+  })();
+
+  function renderCard(c: RosterClient) {
+    return (
+      <li key={c.relationship_id} className="card client-card">
+        <button type="button" className="client-card-main" onClick={() => onOpenClient(c)}>
+          <span className="client-card-top">
+            <strong>{c.name}</strong>
+            {c.unreviewed_sessions > 0 && (
+              <span className="badge unreviewed">{c.unreviewed_sessions} needs review</span>
+            )}
+          </span>
+          {c.tags && c.tags.trim().length > 0 && (
+            <span className="client-card-tags">
+              {c.tags.split(",").map((t) => t.trim()).filter(Boolean).map((t) => (
+                <span className="badge tag-badge" key={t} style={tagStyle(t)}>{t}</span>
+              ))}
+            </span>
+          )}
+        </button>
+      </li>
+    );
+  }
+
+  return (
+    <section className="screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Clients</h2>
+      </div>
+      <form className="card roster-add-form" onSubmit={(e) => void addClient(e)}>
+        <input
+          type="email"
+          className="input"
+          placeholder="client@email.com"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          aria-label="Client email"
+        />
+        <select
+          className="input"
+          value={planId}
+          onChange={(e) => setPlanId(e.target.value === "" ? "" : Number(e.target.value))}
+          aria-label="Optional plan for new client"
+        >
+          <option value="">No plan yet</option>
+          {plans.map((plan) => (
+            <option key={plan.id} value={plan.id}>
+              {plan.name} · ${(plan.price_cents / 100).toFixed(0)}/{plan.billing_interval}
+            </option>
+          ))}
+        </select>
+        <button type="submit" className="btn primary" disabled={adding || !email.trim()}>
+          {adding ? "Sending…" : "Add client"}
+        </button>
+      </form>
+      <div className="client-search-wrap">
+        <input
+          type="search"
+          className="input roster-search"
+          placeholder="Search clients or tags…"
+          value={search}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setSearchOpen(true);
+          }}
+          onFocus={() => setSearchOpen(true)}
+          onBlur={() => window.setTimeout(() => setSearchOpen(false), 150)}
+          aria-label="Search clients or tags"
+          autoComplete="off"
+        />
+        {searchOpen && suggestions.length > 0 && (
+          <ul className="client-search-suggestions card" role="listbox">
+            {suggestions.map((sg) => (
+              <li key={sg.type + ":" + sg.value}>
+                <button
+                  type="button"
+                  className="client-search-suggestion"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setSearch(sg.value);
+                    setSearchOpen(false);
+                  }}
+                >
+                  {sg.type === "tag" ? (
+                    <span className="badge tag-badge" style={tagStyle(sg.value)}>{sg.value}</span>
+                  ) : (
+                    <span>{sg.value}</span>
+                  )}
+                  <span className="muted small">{sg.type === "tag" ? "tag" : "client"}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+      {addMsg && <p className="muted small">{addMsg}</p>}
+      {error !== null && (
+        <div className="error-row">
+          <p className="error-text">{errorMessage(error)}</p>
+          <button type="button" className="btn small" onClick={() => void load()}>
+            Retry
+          </button>
+        </div>
+      )}
+      {loading && roster.length === 0 && <p className="muted">Loading clients…</p>}
+      {!loading && roster.length === 0 && (
+        <p className="muted">No clients yet. Add a client by email to send a coaching request.</p>
+      )}
+      <h3 className="section-title">Current clients ({current.length})</h3>
+      <ul className="client-card-grid">{current.map(renderCard)}</ul>
+      {past.length > 0 && (
+        <>
+          <h3 className="section-title">Past clients ({past.length})</h3>
+          <ul className="client-card-grid">{past.map(renderCard)}</ul>
+        </>
+      )}
+    </section>
+  );
+}
+
+function ClientSchedulePanel({
+  trainerId,
+  clientId,
+}: {
+  trainerId: number;
+  clientId: number;
+}) {
+  const [series, setSeries] = useState<RecurringSeries[]>([]);
+  const [error, setError] = useState<unknown>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    listRecurringSeries(trainerId)
+      .then((all) => {
+        if (cancelled) return;
+        setSeries(
+          (Array.isArray(all) ? all : []).filter((s) =>
+            s.participants.some((p) => p.client_id === clientId),
+          ),
+        );
+        setError(null);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [trainerId, clientId]);
+
+  return (
+    <div className="card dashboard-card client-schedule-panel">
+      <h3 className="section-title">Weekly schedule</h3>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {loading ? (
+        <p className="muted small">Loading schedule…</p>
+      ) : series.length === 0 ? (
+        <p className="muted small">No recurring sessions set on the calendar yet.</p>
+      ) : (
+        <ul className="coach-link-list cal-recurring-list">
+          {series.map((s) => (
+            <li key={s.id}>
+              <span>
+                <strong>{WEEKDAY_NAMES[s.day_of_week] ?? "Day"}</strong> {s.start_time} ·{" "}
+                {s.duration_min} min · {s.capacity} spot{s.capacity === 1 ? "" : "s"}
+                <span className="muted small">
+                  {" "}· {s.participants.map((p) => p.client_name).join(", ")}
+                  {s.start_date ? ` · from ${s.start_date}` : ""}
+                  {s.end_date ? ` · until ${s.end_date}` : ""}
+                </span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function TrainerClientScreen({
+  trainerId,
+  workspaceId,
+  clientId,
+  defaultUnit,
+  onBack,
+  onOpenReview,
+}: {
+  trainerId: number;
+  workspaceId: number;
+  clientId: number;
+  defaultUnit: WeightUnit;
+  onBack: () => void;
+  onOpenReview: (sessionId: number) => void;
+}) {
+  const [client, setClient] = useState<RosterClient | null>(null);
+  const [tab, setTab] = useState<ClientTab>(() => readClientTab(clientId));
+  useEffect(() => {
+    setTab(readClientTab(clientId));
+  }, [clientId]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(`gymnote:client-tab:v1:${clientId}`, tab);
+    } catch {
+      // ignore storage errors
+    }
+  }, [clientId, tab]);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [assignments, setAssignments] = useState<Assignment[]>([]);
+  const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
+
+  const loadClient = useCallback(async () => {
+    try {
+      const [roster, sessionList, assignmentList, templateList, clientTemplateList] = await Promise.all([
+        workspaceId > 0 ? getWorkspaceClients(workspaceId) : getTrainerRoster(),
+        listSessions({ user_id: clientId }),
+        listAssignments(clientId, workspaceId > 0 ? workspaceId : undefined),
+        listTemplates(workspaceId > 0 ? { workspace_id: workspaceId } : {}),
+        listTemplates({ user_id: clientId, workspace_id: workspaceId > 0 ? workspaceId : undefined }),
+      ]);
+      setClient(roster.find((r) => r.id === clientId) ?? null);
+      setSessions(
+        Array.isArray(sessionList)
+          ? sessionList.map((s) => ({ ...s, session_date: safeDate(s.session_date, s.created_at) }))
+          : [],
+      );
+      setAssignments(Array.isArray(assignmentList) ? assignmentList : []);
+      const merged = new Map<number, WorkoutTemplate>();
+      for (const t of [
+        ...(Array.isArray(templateList) ? templateList : []),
+        ...(Array.isArray(clientTemplateList) ? clientTemplateList : []),
+      ]) {
+        merged.set(t.id, t);
+      }
+      setTemplates(Array.from(merged.values()));
+      setError(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [clientId, workspaceId]);
+
+  useEffect(() => {
+    void loadClient();
+  }, [loadClient]);
+
+  const ordered = [...sessions].sort((a, b) =>
+    a.session_date === b.session_date ? b.id - a.id : a.session_date < b.session_date ? 1 : -1,
+  );
+
+  return (
+    <section className="screen trainer-client-screen">
+      <div className="trainer-client-head">
+        <button type="button" className="btn small" onClick={onBack}>
+          ← Clients
+        </button>
+        <div className="trainer-client-head-info">
+          <h2 className="screen-title">{client?.name ?? "Client"}</h2>
+          {client && <p className="muted small">{client.email}</p>}
+        </div>
+        {client && (
+          <span className="coach-link-actions">
+            <span className={"badge" + (client.status === "ended" ? " muted-badge" : "")}>
+              {client.status === "active" ? "Current client" : client.status === "ended" ? "Past client" : client.status}
+            </span>
+            {client.status === "active" && (
+              <RowMenu label="Client actions">
+                <button
+                  type="button"
+                  className="row-menu-item danger"
+                  onClick={() => {
+                    if (!window.confirm("End coaching access for " + client.name + "?")) return;
+                    void respondCoachLink(client.relationship_id, "end").then(() => onBack());
+                  }}
+                >
+                  End coaching
+                </button>
+              </RowMenu>
+            )}
+          </span>
+        )}
+      </div>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {loading && <p className="muted">Loading client…</p>}
+      <div className="plan-tabs" role="tablist">
+        {([
+          ["overview", "Overview"],
+          ["training", "Training"],
+          ["growth", "Growth"],
+          ["notes", "Notes"],
+          ["reports", "Reports"],
+          ["billing", "Billing"],
+        ] as const).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={tab === key}
+            className={"pill" + (tab === key ? " active" : "")}
+            onClick={() => setTab(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === "overview" && (
+        <ClientOverviewPanel
+          trainerId={trainerId}
+          workspaceId={workspaceId}
+          clientId={clientId}
+          client={client}
+          defaultUnit={defaultUnit}
+          sessions={ordered}
+          assignments={assignments}
+          onOpenReview={onOpenReview}
+          onChanged={loadClient}
+        />
+      )}
+
+      {tab === "training" && (
+        <>
+          <div className="card">
+            <h3 className="section-title">Session history</h3>
+            <ul className="history-list trainer-session-list">
+              {ordered.length === 0 && <li className="muted">No sessions logged yet.</li>}
+              {ordered.map((s) => (
+                <li key={s.id}>
+                  <button type="button" className="history-item" onClick={() => onOpenReview(s.id)}>
+                    <span>
+                      <strong>{s.title}</strong>
+                      <span className="muted small"> · {formatDayLong(s.session_date)}</span>
+                    </span>
+                    <span className="coach-link-actions">
+                      {sessionStatusBadge(s)}
+                      <span className="muted small">→</span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <ClientProgramPanel
+            workspaceId={workspaceId}
+            clientId={clientId}
+            templates={templates}
+            assignments={assignments}
+            onChanged={loadClient}
+          />
+        </>
+      )}
+
+      {tab === "growth" && (
+        <ClientGrowthPanel
+          workspaceId={workspaceId}
+          clientId={clientId}
+          defaultUnit={defaultUnit}
+          sessions={sessions}
+          onOpenReview={onOpenReview}
+          onRestored={loadClient}
+        />
+      )}
+
+      {tab === "notes" && <ClientNotesPanel workspaceId={workspaceId} clientId={clientId} />}
+      {tab === "reports" && <ClientReportsPanel workspaceId={workspaceId} clientId={clientId} />}
+      {tab === "billing" && <ClientBillingPanel workspaceId={workspaceId} clientId={clientId} trainerId={trainerId} />}
+    </section>
+  );
+}
+
+function ClientOverviewPanel({
+  trainerId,
+  workspaceId,
+  clientId,
+  client,
+  defaultUnit,
+  sessions,
+  assignments,
+  onOpenReview,
+  onChanged,
+}: {
+  trainerId: number;
+  workspaceId: number;
+  clientId: number;
+  client: RosterClient | null;
+  defaultUnit: WeightUnit;
+  sessions: SessionSummary[];
+  assignments: Assignment[];
+  onOpenReview: (sessionId: number) => void;
+  onChanged: () => Promise<void>;
+}) {
+  const [profile, setProfile] = useState<ClientProfile | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const profileDraftKey = `gymnote:draft:client-profile:v1:${workspaceId}:${clientId}`;
+  const [form, setForm] = useDraftState(profileDraftKey, {
+    phone: "",
+    date_of_birth: "",
+    address: "",
+    emergency_contact_name: "",
+    emergency_contact_phone: "",
+    tags: "",
+  });
+
+  const loadProfile = useCallback(async () => {
+    try {
+      const p = await getClientProfile(workspaceId, clientId);
+      setProfile(p);
+      let hasDraft = false;
+      try {
+        hasDraft = localStorage.getItem(profileDraftKey) !== null;
+      } catch {
+        hasDraft = false;
+      }
+      if (!hasDraft) {
+        setForm({
+          phone: p.phone ?? "",
+          date_of_birth: p.date_of_birth ?? "",
+          address: p.address ?? "",
+          emergency_contact_name: p.emergency_contact_name ?? "",
+          emergency_contact_phone: p.emergency_contact_phone ?? "",
+          tags: p.tags ?? "",
+        });
+      }
+      setError(null);
+    } catch (err) {
+      setError(err);
+    }
+  }, [workspaceId, clientId]);
+
+  useEffect(() => {
+    void loadProfile();
+  }, [loadProfile]);
+
+  const [goals, setGoals] = useState<ClientGoal[]>([]);
+  const [goalsError, setGoalsError] = useState<unknown>(null);
+  const [showGoalForm, setShowGoalForm] = useState(false);
+  const [goalBusy, setGoalBusy] = useState(false);
+  const [exercises, setExercises] = useState<Exercise[]>([]);
+  const [goalForm, setGoalForm] = useDraftState(
+    `gymnote:draft:client-goal:v2:${workspaceId}:${clientId}`,
+    {
+      title: "",
+      metric_type: "exercise_e1rm",
+      exercise_id: "",
+      rep_target: "",
+      start_value: "",
+      target_value: "",
+      unit: defaultUnit as string,
+      target_mode: "relative" as "relative" | "custom",
+      target_n: "1",
+      target_unit: "months" as "weeks" | "months" | "years",
+      target_date: "",
+      notes: "",
+    },
+  );
+  const [goalCurrent, setGoalCurrent] = useState<number | null | undefined>(undefined);
+  const [baselineWeight, setBaselineWeight] = useState("");
+  const [baselineReps, setBaselineReps] = useState("");
+  const [baselineBusy, setBaselineBusy] = useState(false);
+  const [baselineMsg, setBaselineMsg] = useState<string | null>(null);
+
+  const loadGoals = useCallback(async () => {
+    try {
+      const rows = await listClientGoals(workspaceId, clientId);
+      setGoals(Array.isArray(rows) ? rows : []);
+      setGoalsError(null);
+    } catch (err) {
+      setGoalsError(err);
+    }
+  }, [workspaceId, clientId]);
+
+  useEffect(() => {
+    void loadGoals();
+  }, [loadGoals]);
+
+  useEffect(() => {
+    if (!showGoalForm || exercises.length > 0) return;
+    listExercises()
+      .then((rows) => setExercises(Array.isArray(rows) ? rows : []))
+      .catch(() => {});
+  }, [showGoalForm, exercises.length]);
+
+  const goalMetricMeta = GOAL_METRIC_OPTIONS.find((m) => m.value === goalForm.metric_type);
+  const goalExercise = exercises.find((ex) => ex.id === Number(goalForm.exercise_id));
+
+  useEffect(() => {
+    if (!showGoalForm) {
+      setGoalCurrent(undefined);
+      return;
+    }
+    if (goalMetricMeta?.exercise && !goalExercise) {
+      setGoalCurrent(undefined);
+      return;
+    }
+    if (goalMetricMeta?.needsReps && !goalForm.rep_target) {
+      setGoalCurrent(undefined);
+      return;
+    }
+    if (goalForm.metric_type === "custom") {
+      setGoalCurrent(null);
+      return;
+    }
+    let cancelled = false;
+    getGoalCurrent(workspaceId, clientId, {
+      metric_type: goalForm.metric_type,
+      exercise_id: goalMetricMeta?.exercise && goalExercise ? goalExercise.id : undefined,
+      exercise_name: goalMetricMeta?.exercise && goalExercise ? goalExercise.name : undefined,
+      unit: goalForm.unit || undefined,
+      rep_target:
+        goalMetricMeta?.needsReps && goalForm.rep_target
+          ? Number(goalForm.rep_target)
+          : undefined,
+    })
+      .then((res) => {
+        if (!cancelled) setGoalCurrent(res.current_value);
+      })
+      .catch(() => {
+        if (!cancelled) setGoalCurrent(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    showGoalForm,
+    goalForm.metric_type,
+    goalForm.exercise_id,
+    goalForm.rep_target,
+    goalForm.unit,
+    exercises,
+    workspaceId,
+    clientId,
+  ]);
+
+  async function logBaselineSet(e: FormEvent) {
+    e.preventDefault();
+    if (!goalExercise || !baselineWeight || !baselineReps) return;
+    setBaselineBusy(true);
+    setGoalsError(null);
+    setBaselineMsg(null);
+    try {
+      const session = await createSession({
+        title: `${goalExercise.name} Baseline Test`,
+        user_id: clientId,
+      });
+      const block = await createBlock(session.id, {
+        exercise_id: goalExercise.id,
+        exercise_name: goalExercise.name,
+        block_type: "strength",
+      });
+      await createSet(block.id, {
+        weight: Number(baselineWeight),
+        reps: Number(baselineReps),
+        completed: true,
+        set_type: "working",
+      });
+      setBaselineMsg(`Baseline set saved: ${baselineWeight} × ${baselineReps}.`);
+      setBaselineWeight("");
+      setBaselineReps("");
+      const res = await getGoalCurrent(workspaceId, clientId, {
+        metric_type: goalForm.metric_type,
+        exercise_id: goalExercise.id,
+        exercise_name: goalExercise.name,
+        unit: goalForm.unit || undefined,
+        rep_target: goalMetricMeta?.needsReps && goalForm.rep_target ? Number(goalForm.rep_target) : undefined,
+      });
+      setGoalCurrent(res.current_value);
+      await onChanged();
+    } catch (err) {
+      setGoalsError(err);
+    } finally {
+      setBaselineBusy(false);
+    }
+  }
+
+  async function addGoal(e: FormEvent) {
+    e.preventDefault();
+    if (!goalForm.title.trim()) return;
+    const metricMeta = GOAL_METRIC_OPTIONS.find((m) => m.value === goalForm.metric_type);
+    if (metricMeta?.exercise && !goalForm.exercise_id) return;
+    if (metricMeta?.needsReps && !goalForm.rep_target) return;
+    if (!goalForm.target_value) return;
+    if (goalForm.metric_type !== "custom" && goalCurrent === null && !goalForm.start_value) return;
+    const targetDate =
+      goalForm.target_mode === "relative"
+        ? addRelativeDateIso(Number(goalForm.target_n), goalForm.target_unit)
+        : goalForm.target_date || undefined;
+    setGoalBusy(true);
+    setGoalsError(null);
+    try {
+      const ex = exercises.find((x) => x.id === Number(goalForm.exercise_id));
+      await createClientGoal(workspaceId, clientId, {
+        title: goalForm.title.trim(),
+        category: metricMeta?.exercise ? "strength" : goalForm.metric_type.startsWith("body") ? "body" : "custom",
+        metric_type: goalForm.metric_type as ClientGoal["metric_type"],
+        exercise_id: metricMeta?.exercise && ex ? ex.id : undefined,
+        exercise_name: metricMeta?.exercise && ex ? ex.name : undefined,
+        rep_target:
+          metricMeta?.needsReps && goalForm.rep_target ? Number(goalForm.rep_target) : undefined,
+        start_value:
+          goalCurrent === null && goalForm.start_value !== ""
+            ? Number(goalForm.start_value)
+            : undefined,
+        target_value: Number(goalForm.target_value),
+        unit: goalForm.unit || undefined,
+        target_date: targetDate,
+        notes: goalForm.notes.trim() || undefined,
+      });
+      setShowGoalForm(false);
+      setGoalForm({
+        title: "",
+        metric_type: "exercise_e1rm",
+        exercise_id: "",
+        rep_target: "",
+        start_value: "",
+        target_value: "",
+        unit: defaultUnit,
+        target_mode: "relative",
+        target_n: "1",
+        target_unit: "months",
+        target_date: "",
+        notes: "",
+      });
+      setBaselineMsg(null);
+      await loadGoals();
+      await onChanged();
+    } catch (err) {
+      setGoalsError(err);
+    } finally {
+      setGoalBusy(false);
+    }
+  }
+
+  async function setGoalStatus(goal: ClientGoal, status: "completed" | "abandoned") {
+    setGoalBusy(true);
+    setGoalsError(null);
+    try {
+      await updateClientGoal(workspaceId, clientId, goal.id, { status });
+      await loadGoals();
+    } catch (err) {
+      setGoalsError(err);
+    } finally {
+      setGoalBusy(false);
+    }
+  }
+
+  async function removeGoal(goal: ClientGoal) {
+    if (!window.confirm("Delete goal \"" + goal.title + "\"?")) return;
+    setGoalBusy(true);
+    setGoalsError(null);
+    try {
+      await deleteClientGoal(workspaceId, clientId, goal.id);
+      await loadGoals();
+      await onChanged();
+    } catch (err) {
+      setGoalsError(err);
+    } finally {
+      setGoalBusy(false);
+    }
+  }
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      const p = await updateClientProfile(workspaceId, clientId, form);
+      setProfile(p);
+      setEditing(false);
+      await onChanged();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const today = todayIso();
+  const upcoming = assignments
+    .filter((a) => (a.scheduled_date ? a.scheduled_date >= today : Boolean(a.end_date && a.end_date >= today)))
+    .sort((a, b) => (a.scheduled_date ?? "").localeCompare(b.scheduled_date ?? ""));
+  const tags = (profile?.tags ?? "").split(",").map((t) => t.trim()).filter(Boolean);
+
+  return (
+    <div className="client-overview-panel">
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      <div className="stats-grid">
+        <div className="card stat">
+          <span className="stat-value">{client?.sessions_this_week ?? 0}</span>
+          <span className="muted small">Sessions this week</span>
+        </div>
+        <div className="card stat">
+          <span className="stat-value">{client?.total_sessions ?? sessions.length}</span>
+          <span className="muted small">Total sessions</span>
+        </div>
+        <div className="card stat">
+          <span className="stat-value">{client?.unreviewed_sessions ?? 0}</span>
+          <span className="muted small">Needs review</span>
+        </div>
+        <div className="card stat">
+          <span className="stat-value">
+            {client?.last_session_date ? formatShortDate(client.last_session_date) : "—"}
+          </span>
+          <span className="muted small">Last workout</span>
+        </div>
+      </div>
+
+      <div className="card dashboard-card">
+        <div className="dashboard-card-head">
+          <h3 className="section-title">Personal details</h3>
+          <button type="button" className="btn small primary" onClick={() => setEditing((v) => !v)}>
+            {editing ? "Cancel" : "Edit details"}
+          </button>
+        </div>
+        {profile && !editing && (
+          <div className="profile-details-grid">
+            <span><span className="muted small">Email</span><br />{profile.email}</span>
+            <span><span className="muted small">Phone</span><br />{profile.phone || "—"}</span>
+            <span><span className="muted small">Joined</span><br />{formatShortDate(profile.joined_at.slice(0, 10))}</span>
+            <span><span className="muted small">Date of birth</span><br />{profile.date_of_birth || "—"}</span>
+            <span><span className="muted small">Address</span><br />{profile.address || "—"}</span>
+            <span>
+              <span className="muted small">Emergency contact</span><br />
+              {profile.emergency_contact_name || "—"}
+              {profile.emergency_contact_phone ? ` · ${profile.emergency_contact_phone}` : ""}
+            </span>
+            <span className="profile-wide">
+              <span className="muted small">Tags</span>
+              <span className="profile-tag-list">
+                {tags.length > 0 ? tags.map((t) => <span className="badge tag-badge" key={t} style={tagStyle(t)}>{t}</span>) : "—"}
+              </span>
+            </span>
+          </div>
+        )}
+        {editing && (
+          <form className="client-profile-form" onSubmit={(e) => void save(e)}>
+            <label className="small">Phone<input className="input" type="tel" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></label>
+            <label className="small">Date of birth<input className="input" type="date" value={form.date_of_birth} onChange={(e) => setForm({ ...form, date_of_birth: e.target.value })} /></label>
+            <label className="small">Address<input className="input" value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} /></label>
+            <label className="small">Emergency contact name<input className="input" value={form.emergency_contact_name} onChange={(e) => setForm({ ...form, emergency_contact_name: e.target.value })} /></label>
+            <label className="small">Emergency contact phone<input className="input" value={form.emergency_contact_phone} onChange={(e) => setForm({ ...form, emergency_contact_phone: e.target.value })} /></label>
+            <label className="small profile-wide">Tags (comma-separated)<input className="input" placeholder="e.g. strength, morning, beginner" value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} /></label>
+            <button type="submit" className="btn primary" disabled={saving}>{saving ? "Saving…" : "Save details"}</button>
+          </form>
+        )}
+      </div>
+
+      <ClientSchedulePanel trainerId={trainerId} clientId={clientId} />
+
+      <div className="card dashboard-card">
+        <div className="dashboard-card-head">
+          <h3 className="section-title">Goals</h3>
+          <button type="button" className="btn small primary" onClick={() => setShowGoalForm((v) => !v)}>
+            {showGoalForm ? "Cancel" : "Add goal"}
+          </button>
+        </div>
+        {goalsError !== null && <p className="error-text">{errorMessage(goalsError)}</p>}
+        {showGoalForm && (
+          <form className="client-profile-form" onSubmit={(e) => void addGoal(e)}>
+            <label className="small profile-wide">Title
+              <input className="input" placeholder="e.g. Bench 5RM 185 lb" value={goalForm.title} onChange={(e) => setGoalForm({ ...goalForm, title: e.target.value })} />
+            </label>
+            <label className="small">Metric
+              <select className="input" value={goalForm.metric_type} onChange={(e) => setGoalForm({ ...goalForm, metric_type: e.target.value })}>
+                {GOAL_METRIC_OPTIONS.map((m) => (
+                  <option key={m.value} value={m.value}>{m.label}</option>
+                ))}
+              </select>
+            </label>
+            {goalMetricMeta?.exercise && (
+              <label className="small">Exercise
+                <select className="input" value={goalForm.exercise_id} onChange={(e) => setGoalForm({ ...goalForm, exercise_id: e.target.value })}>
+                  <option value="">Choose exercise…</option>
+                  {exercises.map((ex) => (
+                    <option key={ex.id} value={ex.id}>{ex.name}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {goalMetricMeta?.needsReps && (
+              <label className="small">Rep target (nRM)
+                <input className="input" type="number" min={1} max={20} value={goalForm.rep_target} onChange={(e) => setGoalForm({ ...goalForm, rep_target: e.target.value })} />
+              </label>
+            )}
+            <label className="small">Target value
+              <input className="input" type="number" step="0.1" value={goalForm.target_value} onChange={(e) => setGoalForm({ ...goalForm, target_value: e.target.value })} />
+            </label>
+            <label className="small">Unit
+              <select className="input" value={goalForm.unit} onChange={(e) => setGoalForm({ ...goalForm, unit: e.target.value })}>
+                <option value="lb">lb</option>
+                <option value="kg">kg</option>
+                <option value="%">%</option>
+                <option value="reps">reps</option>
+              </select>
+            </label>
+            <label className="small">Target timing
+              <select className="input" value={goalForm.target_mode} onChange={(e) => setGoalForm({ ...goalForm, target_mode: e.target.value as "relative" | "custom" })}>
+                <option value="relative">Relative from today</option>
+                <option value="custom">Specific date</option>
+              </select>
+            </label>
+            {goalForm.target_mode === "relative" ? (
+              <>
+                <label className="small">In
+                  <input className="input" type="number" min={1} value={goalForm.target_n} onChange={(e) => setGoalForm({ ...goalForm, target_n: e.target.value })} />
+                </label>
+                <label className="small">Unit
+                  <select className="input" value={goalForm.target_unit} onChange={(e) => setGoalForm({ ...goalForm, target_unit: e.target.value as "weeks" | "months" | "years" })}>
+                    <option value="weeks">weeks</option>
+                    <option value="months">months</option>
+                    <option value="years">years</option>
+                  </select>
+                </label>
+                <p className="muted small profile-wide">
+                  Target date: {addRelativeDateIso(Number(goalForm.target_n), goalForm.target_unit)}
+                </p>
+              </>
+            ) : (
+              <label className="small">Target date
+                <input className="input" type="date" value={goalForm.target_date} onChange={(e) => setGoalForm({ ...goalForm, target_date: e.target.value })} />
+              </label>
+            )}
+            {goalMetricMeta?.exercise && goalExercise && goalForm.metric_type !== "custom" && goalCurrent !== undefined && (
+              <div className="profile-wide goal-baseline-box">
+                {goalCurrent !== null ? (
+                  <p className="small">
+                    Current value: <strong>{goalCurrent} {goalForm.unit}</strong> — this will be saved as the goal baseline.
+                  </p>
+                ) : (
+                  <>
+                    <p className="small">
+                      No history yet for <strong>{goalExercise.name}</strong> ({goalMetricMeta.label}). Log a baseline set now, or enter a baseline value below before saving.
+                    </p>
+                    <div className="goal-baseline-set">
+                      <input className="input" type="number" step="0.5" placeholder={`Weight (${goalForm.unit})`} value={baselineWeight} onChange={(e) => setBaselineWeight(e.target.value)} />
+                      <input className="input" type="number" placeholder="Reps" value={baselineReps} onChange={(e) => setBaselineReps(e.target.value)} />
+                      <button type="button" className="btn small" disabled={baselineBusy || !baselineWeight || !baselineReps} onClick={(e) => void logBaselineSet(e as unknown as FormEvent)}>
+                        {baselineBusy ? "Saving…" : "Log baseline set"}
+                      </button>
+                    </div>
+                    {baselineMsg && <p className="small muted">{baselineMsg}</p>}
+                  </>
+                )}
+              </div>
+            )}
+            {goalForm.metric_type !== "custom" && goalCurrent === null && (
+              <label className="small">Baseline value (required)
+                <input className="input" type="number" step="0.1" value={goalForm.start_value} onChange={(e) => setGoalForm({ ...goalForm, start_value: e.target.value })} />
+              </label>
+            )}
+            <label className="small profile-wide">Notes
+              <input className="input" value={goalForm.notes} onChange={(e) => setGoalForm({ ...goalForm, notes: e.target.value })} />
+            </label>
+            <button type="submit" className="btn primary" disabled={goalBusy}>{goalBusy ? "Saving…" : "Save goal"}</button>
+          </form>
+        )}
+        {goals.length === 0 ? (
+          <p className="muted small">No goals yet. Add a goal to track progress against the client's training.</p>
+        ) : (
+          <div className="goals-list">
+            {goals.map((g) => (
+              <div key={g.id} className="goal-row">
+                <GoalProgressView goal={g} />
+                <RowMenu label="Goal actions">
+                  {g.status === "active" && (
+                    <>
+                      <button type="button" className="row-menu-item" disabled={goalBusy} onClick={() => void setGoalStatus(g, "completed")}>
+                        Mark completed
+                      </button>
+                      <button type="button" className="row-menu-item" disabled={goalBusy} onClick={() => void setGoalStatus(g, "abandoned")}>
+                        Abandon goal
+                      </button>
+                    </>
+                  )}
+                  {g.status !== "active" && (
+                    <button type="button" className="row-menu-item" disabled={goalBusy} onClick={() => void setGoalStatus(g, "completed")}>
+                      Mark completed
+                    </button>
+                  )}
+                  <button type="button" className="row-menu-item danger" disabled={goalBusy} onClick={() => void removeGoal(g)}>
+                    Delete goal
+                  </button>
+                </RowMenu>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="card dashboard-card">
+        <h3 className="section-title">Upcoming sessions &amp; assignments</h3>
+        {upcoming.length === 0 ? (
+          <p className="muted small">No upcoming assignments.</p>
+        ) : (
+          <ul className="history-list">
+            {upcoming.slice(0, 5).map((a) => (
+              <li key={a.id} className="dashboard-session-row">
+                <span><strong>{a.template_name}</strong><span className="muted small"> · {a.scheduled_date ?? `Weekday ${WEEKDAY_NAMES[a.day_of_week ?? 0]}`}</span></span>
+                {a.completed_at && <span className="badge">✓ Done</span>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      <div className="card dashboard-card">
+        <h3 className="section-title">Recent sessions</h3>
+        <ul className="history-list">
+          {sessions.slice(0, 5).map((s) => (
+            <li key={s.id}>
+              <button type="button" className="history-item" onClick={() => onOpenReview(s.id)}>
+                <span><strong>{s.title}</strong><span className="muted small"> · {formatDayLong(s.session_date)}</span></span>
+                <span className="coach-link-actions">
+                  {sessionStatusBadge(s)}
+                  <span className="muted small">→</span>
+                </span>
+              </button>
+            </li>
+          ))}
+          {sessions.length === 0 && <li className="muted small">No sessions logged yet.</li>}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+function ClientGrowthPanel({
+  workspaceId,
+  clientId,
+  defaultUnit,
+  sessions,
+  onOpenReview,
+  onRestored,
+}: {
+  workspaceId: number;
+  clientId: number;
+  defaultUnit: WeightUnit;
+  sessions: SessionSummary[];
+  onOpenReview: (sessionId: number) => void;
+  onRestored: () => Promise<void>;
+}) {
+  const [metrics, setMetrics] = useState<BodyMetric[]>([]);
+  const [photos, setPhotos] = useState<ProgressPhoto[]>([]);
+  const [goals, setGoals] = useState<ClientGoal[]>([]);
+  const [error, setError] = useState<unknown>(null);
+  const [metricForm, setMetricForm] = useDraftState(
+    `gymnote:draft:client-metric:v1:${workspaceId}:${clientId}`,
+    {
+      recorded_on: todayIso(),
+      weight: "",
+      body_fat: "",
+      notes: "",
+    },
+  );
+  const [photoDraft, setPhotoDraft] = useDraftState(
+    `gymnote:draft:client-photo:v1:${workspaceId}:${clientId}`,
+    {
+      date: todayIso(),
+      notes: "",
+    },
+  );
+  const photoDate = photoDraft.date;
+  const photoNotes = photoDraft.notes;
+  const [uploading, setUploading] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const [m, p, g] = await Promise.all([
+        listBodyMetrics(workspaceId, clientId),
+        listProgressPhotos(workspaceId, clientId),
+        listClientGoals(workspaceId, clientId),
+      ]);
+      setMetrics(Array.isArray(m) ? m : []);
+      setPhotos(Array.isArray(p) ? p : []);
+      setGoals(Array.isArray(g) ? g : []);
+      setError(null);
+    } catch (err) {
+      setError(err);
+    }
+  }, [workspaceId, clientId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function addMetric(e: FormEvent) {
+    e.preventDefault();
+    if (!metricForm.weight && !metricForm.body_fat && !metricForm.notes.trim()) return;
+    try {
+      await createBodyMetric(workspaceId, clientId, {
+        recorded_on: metricForm.recorded_on || undefined,
+        weight: metricForm.weight ? Number(metricForm.weight) : undefined,
+        weight_unit: defaultUnit,
+        body_fat: metricForm.body_fat ? Number(metricForm.body_fat) : undefined,
+        notes: metricForm.notes.trim() || undefined,
+      });
+      setMetricForm({ recorded_on: todayIso(), weight: "", body_fat: "", notes: "" });
+      await load();
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  async function addPhoto(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const file = e.currentTarget.elements.namedItem("photo") as HTMLInputElement | null;
+    const f = file?.files?.[0];
+    if (!f) return;
+    setUploading(true);
+    setError(null);
+    try {
+      await uploadProgressPhoto(workspaceId, clientId, f, {
+        taken_on: photoDate || undefined,
+        notes: photoNotes.trim() || undefined,
+      });
+      setPhotoDraft({ date: todayIso(), notes: "" });
+      if (file) file.value = "";
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  return (
+    <div className="client-growth-panel">
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      <HistoryScreen
+        userId={clientId}
+        clientId={clientId}
+        unit={defaultUnit}
+        sessions={sessions}
+        goals={goals}
+        onOpenSession={(s) => onOpenReview(s.id)}
+        onRestored={onRestored}
+      />
+
+      <div className="card dashboard-card">
+        <h3 className="section-title">Body metrics</h3>
+        <form className="client-metric-form" onSubmit={(e) => void addMetric(e)}>
+          <input className="input" type="date" value={metricForm.recorded_on} onChange={(e) => setMetricForm({ ...metricForm, recorded_on: e.target.value })} aria-label="Metric date" />
+          <input className="input" type="number" step="0.1" placeholder={`Weight (${defaultUnit})`} value={metricForm.weight} onChange={(e) => setMetricForm({ ...metricForm, weight: e.target.value })} />
+          <input className="input" type="number" step="0.1" placeholder="Body fat %" value={metricForm.body_fat} onChange={(e) => setMetricForm({ ...metricForm, body_fat: e.target.value })} />
+          <input className="input" placeholder="Notes" value={metricForm.notes} onChange={(e) => setMetricForm({ ...metricForm, notes: e.target.value })} />
+          <button type="submit" className="btn small primary">Add metric</button>
+        </form>
+        {metrics.length === 0 ? (
+          <p className="muted small">No measurements recorded yet.</p>
+        ) : (
+          <ul className="history-list">
+            {metrics.map((m) => (
+              <li key={m.id} className="dashboard-session-row">
+                <span>
+                  <strong>{formatShortDate(m.recorded_on)}</strong>
+                  <span className="muted small">
+                    {m.weight !== null ? ` · ${m.weight} ${m.weight_unit}` : ""}
+                    {m.body_fat !== null ? ` · ${m.body_fat}% body fat` : ""}
+                    {m.notes ? ` · ${m.notes}` : ""}
+                  </span>
+                </span>
+                <RowMenu label="Metric actions">
+                  <button type="button" className="row-menu-item danger" onClick={() => void deleteBodyMetric(workspaceId, clientId, m.id).then(load).catch(setError)}>
+                    Delete metric
+                  </button>
+                </RowMenu>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      <div className="card dashboard-card">
+        <h3 className="section-title">Progress photos</h3>
+        <form className="client-metric-form" onSubmit={(e) => void addPhoto(e)}>
+          <input className="input" type="date" value={photoDate} onChange={(e) => setPhotoDraft({ ...photoDraft, date: e.target.value })} aria-label="Photo date" />
+          <input className="input" placeholder="Notes" value={photoNotes} onChange={(e) => setPhotoDraft({ ...photoDraft, notes: e.target.value })} />
+          <input className="input" type="file" name="photo" accept="image/jpeg,image/png,image/webp" aria-label="Progress photo" />
+          <button type="submit" className="btn small primary" disabled={uploading}>{uploading ? "Uploading…" : "Upload photo"}</button>
+        </form>
+        {photos.length === 0 ? (
+          <p className="muted small">No progress photos yet.</p>
+        ) : (
+          <div className="progress-photo-grid">
+            {photos.map((p) => (
+              <figure key={p.id} className="progress-photo">
+                <img src={progressPhotoUrl(workspaceId, clientId, p.id)} alt={`Progress ${p.taken_on}`} loading="lazy" />
+                <figcaption>
+                  <span className="small">{formatShortDate(p.taken_on)}{p.notes ? ` · ${p.notes}` : ""}</span>
+                  <RowMenu label="Photo actions">
+                    <button type="button" className="row-menu-item danger" onClick={() => void deleteProgressPhoto(workspaceId, clientId, p.id).then(load).catch(setError)}>
+                      Delete photo
+                    </button>
+                  </RowMenu>
+                </figcaption>
+              </figure>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ClientNotesPanel({ workspaceId, clientId }: { workspaceId: number; clientId: number }) {
+  const [notes, setNotes] = useState<ClientNote[]>([]);
+  const [text, setText] = useDraftState<string>(
+    `gymnote:draft:client-note:v1:${workspaceId}:${clientId}`,
+    "",
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const rows = await listClientNotes(workspaceId, clientId);
+      setNotes(Array.isArray(rows) ? rows : []);
+      setError(null);
+    } catch (err) {
+      setError(err);
+    }
+  }, [workspaceId, clientId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function add(e: FormEvent) {
+    e.preventDefault();
+    if (!text.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await createClientNote(workspaceId, clientId, text.trim());
+      setText("");
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="card dashboard-card">
+      <h3 className="section-title">Private trainer notes</h3>
+      <p className="muted small">Only visible to coaches in this workspace — never shown to the client.</p>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      <form className="feedback-form" onSubmit={(e) => void add(e)}>
+        <textarea rows={3} placeholder="Add a private note about this client…" value={text} onChange={(e) => setText(e.target.value)} />
+        <button type="submit" className="btn small primary" disabled={busy || !text.trim()}>
+          {busy ? "Saving…" : "Add note"}
+        </button>
+      </form>
+      {notes.length === 0 ? (
+        <p className="muted small">No trainer notes yet.</p>
+      ) : (
+        <ul className="history-list">
+          {notes.map((n) => (
+            <li key={n.id} className="client-note-item">
+              <div className="muted small"><strong>{n.author_name}</strong> · {n.created_at}</div>
+              <p>{n.body}</p>
+              <RowMenu label="Note actions">
+                <button type="button" className="row-menu-item danger" onClick={() => void deleteClientNote(workspaceId, clientId, n.id).then(load).catch(setError)}>
+                  Delete note
+                </button>
+              </RowMenu>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function ClientReportsPanel({ workspaceId, clientId }: { workspaceId: number; clientId: number }) {
+  const [reportDraft, setReportDraft] = useDraftState(
+    `gymnote:draft:client-report:v1:${workspaceId}:${clientId}`,
+    {
+      startDate: shiftIsoDate(todayIso(), -30),
+      endDate: todayIso(),
+    },
+  );
+  const startDate = reportDraft.startDate;
+  const endDate = reportDraft.endDate;
+  const setStartDate = (v: string) => setReportDraft((d) => ({ ...d, startDate: v }));
+  const setEndDate = (v: string) => setReportDraft((d) => ({ ...d, endDate: v }));
+  const [report, setReport] = useState<ClientReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+
+  async function generate() {
+    setBusy(true);
+    setError(null);
+    try {
+      setReport(await getClientReport(workspaceId, clientId, { start_date: startDate, end_date: endDate }));
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function reportHtml(r: ClientReport): string {
+    const grades = Object.entries(r.grades ?? {}).map(([k, v]) => `${k}: ${v}`).join(", ");
+    return `<!doctype html><html><head><meta charset="utf-8"><title>Progress Report — ${r.client_name}</title>
+<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:32px auto;padding:0 16px;color:#1c2430}h1{font-size:1.5rem}h2{font-size:1rem;text-transform:uppercase;color:#6b7280;margin-top:24px}table{border-collapse:collapse;width:100%}td{padding:6px 8px;border-bottom:1px solid #e3e6ea}</style>
+</head><body>
+<h1>Progress Report — ${r.client_name}</h1>
+<p>${r.client_email} · ${r.start_date} to ${r.end_date}</p>
+<h2>Goals</h2><p>${r.goals || "—"}</p>
+<h2>Training summary</h2><table>
+<tr><td>Sessions logged</td><td>${r.sessions_logged}</td></tr>
+<tr><td>Finished sessions</td><td>${r.finished_sessions}</td></tr>
+<tr><td>Reviewed sessions</td><td>${r.reviewed_sessions}</td></tr>
+<tr><td>Completed sets</td><td>${r.completed_sets}</td></tr>
+<tr><td>Total volume</td><td>${r.total_volume} ${r.volume_unit}</td></tr>
+<tr><td>Assignments completed</td><td>${r.assignments_completed} / ${r.assignments_total}</td></tr>
+<tr><td>Session grades</td><td>${grades || "—"}</td></tr>
+</table>
+<h2>Recent measurements</h2>
+${
+  r.recent_metrics.length === 0
+    ? "<p>—</p>"
+    : `<table>${r.recent_metrics.map((m) => `<tr><td>${m.recorded_on}</td><td>${m.weight !== null ? `${m.weight} ${m.weight_unit}` : ""}</td><td>${m.body_fat !== null ? `${m.body_fat}%` : ""}</td><td>${m.notes ?? ""}</td></tr>`).join("")}</table>`
+}
+</body></html>`;
+  }
+
+  function downloadReport() {
+    if (!report) return;
+    const blob = new Blob([reportHtml(report)], { type: "text/html" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `progress-report-${report.client_name.replace(/\s+/g, "-").toLowerCase()}-${report.start_date}-to-${report.end_date}.html`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function printReport() {
+    if (!report) return;
+    const w = window.open("", "_blank");
+    if (!w) return;
+    w.document.write(reportHtml(report));
+    w.document.close();
+    w.focus();
+    w.print();
+  }
+
+  return (
+    <div className="card dashboard-card">
+      <h3 className="section-title">Progress report</h3>
+      <div className="client-report-controls">
+        <label className="small">From<input className="input" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} /></label>
+        <label className="small">To<input className="input" type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} /></label>
+        <button type="button" className="btn primary" disabled={busy} onClick={() => void generate()}>
+          {busy ? "Generating…" : "Generate report"}
+        </button>
+      </div>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {report && (
+        <div className="client-report">
+          <p><strong>{report.client_name}</strong> · {report.start_date} → {report.end_date}</p>
+          {report.goals && <p className="small"><strong>Goals:</strong> {report.goals}</p>}
+          <div className="stats-grid">
+            <div className="card stat"><span className="stat-value">{report.sessions_logged}</span><span className="muted small">Sessions logged</span></div>
+            <div className="card stat"><span className="stat-value">{report.finished_sessions}</span><span className="muted small">Finished</span></div>
+            <div className="card stat"><span className="stat-value">{report.reviewed_sessions}</span><span className="muted small">Reviewed</span></div>
+            <div className="card stat"><span className="stat-value">{report.completed_sets}</span><span className="muted small">Completed sets</span></div>
+            <div className="card stat"><span className="stat-value">{report.total_volume}</span><span className="muted small">Volume ({report.volume_unit})</span></div>
+            <div className="card stat"><span className="stat-value">{report.assignments_completed}/{report.assignments_total}</span><span className="muted small">Assignments</span></div>
+          </div>
+          <p className="small muted">
+            Grades: {Object.entries(report.grades).map(([k, v]) => `${k.replace("_", " ")} ${v}`).join(" · ") || "—"}
+          </p>
+          <div className="survey-actions">
+            <button type="button" className="btn small primary" onClick={downloadReport}>Download report</button>
+            <button type="button" className="btn small" onClick={printReport}>Print</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function downloadInvoiceFile(html: string, filename: string) {
+  const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function InvoiceDetailPage({
+  invoiceId,
+  mode,
+  onBack,
+  onChanged,
+}: {
+  invoiceId: number;
+  mode: "client" | "trainer";
+  onBack: () => void;
+  onChanged: () => void;
+}) {
+  const [detail, setDetail] = useState<InvoiceDetail | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [payAmount, setPayAmount] = useState("");
+  const [payMethod, setPayMethod] = useState<"cash" | "etransfer" | "other">("cash");
+  const [payNote, setPayNote] = useState("");
+  const [payAt, setPayAt] = useState(nowLocalDateTimeInput);
+
+  const load = useCallback(async () => {
+    try {
+      const d = await getInvoiceDetail(invoiceId);
+      setDetail(d);
+      setError(null);
+      const balance = Math.max(d.amount_cents - d.amount_paid_cents, 0);
+      setPayAmount((balance / 100).toFixed(2));
+    } catch (err) {
+      setError(err);
+    }
+  }, [invoiceId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const money = (cents: number, cur?: string) =>
+    (cents / 100).toLocaleString(undefined, {
+      style: "currency",
+      currency: (cur ?? detail?.currency ?? "USD").toUpperCase(),
+    });
+
+  async function download() {
+    if (!detail) return;
+    try {
+      const html = await fetchInvoiceHtml(detail.id);
+      downloadInvoiceFile(html, `invoice-${detail.invoice_number ?? detail.id}.html`);
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  function printInvoice() {
+    if (!detail) {
+      window.print();
+      return;
+    }
+    void (async () => {
+      try {
+        const html = await fetchInvoiceHtml(detail.id);
+        const iframe = document.createElement("iframe");
+        iframe.setAttribute("aria-hidden", "true");
+        iframe.style.position = "fixed";
+        iframe.style.right = "0";
+        iframe.style.bottom = "0";
+        iframe.style.width = "0";
+        iframe.style.height = "0";
+        iframe.style.border = "0";
+        iframe.srcdoc = html;
+        iframe.onload = () => {
+          window.setTimeout(() => {
+            const win = iframe.contentWindow;
+            if (!win) {
+              iframe.remove();
+              window.print();
+              return;
+            }
+            win.focus();
+            win.print();
+            window.setTimeout(() => iframe.remove(), 1000);
+          }, 150);
+        };
+        document.body.appendChild(iframe);
+      } catch {
+        window.print();
+      }
+    })();
+  }
+
+  async function recordPayment(e: FormEvent) {
+    e.preventDefault();
+    if (!detail) return;
+    const amount = Number(payAmount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setError(new Error("Enter a positive amount."));
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    setError(null);
+    try {
+      await recordClientManualPayment({
+        client_id: detail.client_id,
+        invoice_id: detail.id,
+        amount_cents: Math.round(amount * 100),
+        method: payMethod,
+        ...(payNote.trim() ? { note: payNote.trim() } : {}),
+        ...(payAt ? { paid_at: payAt } : {}),
+      });
+      setMessage("Payment recorded.");
+      await load();
+      onChanged();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const balance = detail ? Math.max(detail.amount_cents - detail.amount_paid_cents, 0) : 0;
+
+  const taxLabel = detail?.tax_label?.trim() || "Tax";
+  const taxConfigured = !!detail && (
+    detail.tax_cents !== 0 ||
+    detail.tax_rate_percent > 0 ||
+    !!detail.tax_label?.trim()
+  );
+  const statusClass = detail
+    ? `invoice-status ${detail.status.toLowerCase().replace(/\s+/g, "-")}`
+    : "invoice-status";
+  const fmtRate = (rate: number) => (Number.isInteger(rate) ? String(rate) : String(rate));
+  const lineItems = detail
+    ? detail.line_items.length > 0
+      ? detail.line_items
+      : [
+          {
+            id: 0,
+            description: detail.description ?? detail.plan_name ?? "Coaching",
+            quantity: 1,
+            unit_amount_cents: detail.subtotal_cents,
+            amount_cents: detail.subtotal_cents,
+            kind: "ad_hoc",
+          },
+        ]
+    : [];
+
+  return (
+    <section className="screen invoice-page">
+      <div className="trainer-client-head">
+        <button type="button" className="btn small" onClick={onBack}>
+          ← Back
+        </button>
+        <h2 className="screen-title">{detail ? `Invoice ${detail.invoice_number ?? detail.id}` : "Invoice"}</h2>
+      </div>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {message && <p className="auth-ok">{message}</p>}
+      {!detail && error === null && <p className="muted small">Loading invoice…</p>}
+      {detail && (
+        <>
+          <div className="card invoice-doc invoice-print-area">
+            <div className="invoice-doc-top">
+              <div>
+                <div className="invoice-doc-seller">{detail.trainer_name}</div>
+                {detail.trainer_address && (
+                  <div className="small invoice-multiline">{detail.trainer_address}</div>
+                )}
+                {(detail.trainer_email || detail.trainer_phone) && (
+                  <div className="small">
+                    {[detail.trainer_email, detail.trainer_phone].filter(Boolean).join(" · ")}
+                  </div>
+                )}
+                {detail.tax_number && (
+                  <div className="small muted">Tax no. {detail.tax_number}</div>
+                )}
+              </div>
+              <div className="invoice-doc-title">
+                <h1>Invoice</h1>
+                <span className={statusClass}>{detail.status}</span>
+              </div>
+            </div>
+
+            <div className="invoice-parties">
+              <div>
+                <div className="invoice-label">Bill to</div>
+                <div className="invoice-party-name">{detail.client_name}</div>
+                {(detail.client_email || detail.client_phone) && (
+                  <div className="small">
+                    {[detail.client_email, detail.client_phone].filter(Boolean).join(" · ")}
+                  </div>
+                )}
+                {detail.client_address && (
+                  <div className="small invoice-multiline">{detail.client_address}</div>
+                )}
+              </div>
+              <div className="invoice-meta">
+                <div>
+                  <span>Invoice number</span>
+                  <span>{detail.invoice_number ?? `INV-${String(detail.id).padStart(4, "0")}`}</span>
+                </div>
+                <div>
+                  <span>Issue date</span>
+                  <span>{formatDateTimeShort(detail.created_at)}</span>
+                </div>
+                <div>
+                  <span>Due date</span>
+                  <span>{detail.due_date ?? "—"}</span>
+                </div>
+                {detail.period_start && (
+                  <div>
+                    <span>Service period</span>
+                    <span>
+                      {detail.period_start}
+                      {detail.period_end ? ` – ${detail.period_end}` : ""}
+                    </span>
+                  </div>
+                )}
+                {detail.paid_at && (
+                  <div>
+                    <span>Paid on</span>
+                    <span>{formatDateTimeShort(detail.paid_at)}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {detail.description && <p className="small invoice-desc">{detail.description}</p>}
+
+            <div className="invoice-line-items">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Description</th>
+                    <th className="num">Qty</th>
+                    <th className="num">Unit price</th>
+                    <th className="num">Tax</th>
+                    <th className="num">Amount</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {lineItems.map((li) => (
+                    <tr key={li.id}>
+                      <td>{li.description}</td>
+                      <td className="num">{li.quantity}</td>
+                      <td className="num">{money(li.unit_amount_cents, detail.currency)}</td>
+                      <td className="num">
+                        {detail.tax_rate_percent > 0 && li.kind !== "discount" && li.amount_cents > 0
+                          ? `${fmtRate(detail.tax_rate_percent)}%`
+                          : "—"}
+                      </td>
+                      <td className="num">{money(li.amount_cents, detail.currency)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="invoice-summary-wrap">
+                <div className="invoice-totals">
+                  <div>
+                    <span>Subtotal</span>
+                    <span>{money(detail.subtotal_cents, detail.currency)}</span>
+                  </div>
+                  {detail.discount_cents !== 0 && (
+                    <div>
+                      <span>Discount</span>
+                      <span>-{money(detail.discount_cents, detail.currency)}</span>
+                    </div>
+                  )}
+                  {taxConfigured && (
+                    <div>
+                      <span>
+                        {taxLabel} ({fmtRate(detail.tax_rate_percent)}%,{" "}
+                        {detail.tax_inclusive ? "included" : "added"})
+                      </span>
+                      <span>{money(detail.tax_cents, detail.currency)}</span>
+                    </div>
+                  )}
+                  <div className="invoice-total-row">
+                    <strong>Total</strong>
+                    <strong>{money(detail.amount_cents, detail.currency)}</strong>
+                  </div>
+                  {detail.amount_paid_cents > 0 && (
+                    <div>
+                      <span>Amount paid</span>
+                      <span>{money(detail.amount_paid_cents, detail.currency)}</span>
+                    </div>
+                  )}
+                  <div className="invoice-balance-row">
+                    <strong>Amount due</strong>
+                    <strong>{money(balance, detail.currency)}</strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {detail.notes && (
+              <div className="invoice-notes">
+                <div className="invoice-label">Notes</div>
+                <p className="small invoice-multiline">{detail.notes}</p>
+              </div>
+            )}
+
+            <div className="invoice-payments">
+              <div className="invoice-label">Payments applied</div>
+              {detail.payments.length === 0 ? (
+                <p className="muted small">No payments recorded yet.</p>
+              ) : (
+                <table className="invoice-payments-table">
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Method</th>
+                      <th className="num">Amount</th>
+                      <th>Note</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {detail.payments.map((p) => (
+                      <tr key={p.id}>
+                        <td>{formatDateTimeShort(p.paid_at)}</td>
+                        <td>{p.method}</td>
+                        <td className="num">{money(p.amount_cents, p.currency.toUpperCase())}</td>
+                        <td>{p.note ?? ""}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            <div className="invoice-doc-footer">Thank you for your business.</div>
+          </div>
+
+          {mode === "trainer" && balance > 0 && (
+            <div className="card dashboard-card invoice-actions-panel">
+              <form className="assignment-form" onSubmit={(e) => void recordPayment(e)}>
+                <h4 className="invite-subhead">Record payment</h4>
+                <div className="assignment-form-grid">
+                  <label className="small">
+                    Method
+                    <select
+                      className="input"
+                      value={payMethod}
+                      onChange={(e) => setPayMethod(e.target.value as "cash" | "etransfer" | "other")}
+                    >
+                      <option value="cash">Cash</option>
+                      <option value="etransfer">E-transfer</option>
+                      <option value="other">Other</option>
+                    </select>
+                  </label>
+                  <label className="small">
+                    Amount
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      className="input"
+                      value={payAmount}
+                      onChange={(e) => setPayAmount(e.target.value)}
+                    />
+                  </label>
+                  <label className="small">
+                    Payment date &amp; time
+                    <input
+                      type="datetime-local"
+                      className="input"
+                      value={payAt}
+                      onChange={(e) => setPayAt(e.target.value)}
+                    />
+                  </label>
+                  <label className="small">
+                    Note (optional)
+                    <input
+                      className="input"
+                      value={payNote}
+                      onChange={(e) => setPayNote(e.target.value)}
+                    />
+                  </label>
+                </div>
+                <div className="survey-actions">
+                  <button type="submit" className="btn small primary" disabled={busy}>
+                    {busy ? "Saving…" : "Save payment"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+          <div className="survey-actions invoice-page-actions">
+            <button type="button" className="btn small primary" onClick={() => printInvoice()}>
+              Print
+            </button>
+            <button type="button" className="btn small" onClick={() => printInvoice()}>
+              Save as PDF
+            </button>
+            <button type="button" className="btn small" onClick={() => void download()}>
+              Download HTML
+            </button>
+            <button type="button" className="btn small" onClick={onBack}>
+              Back
+            </button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function InvoiceListPanel({
+  mode,
+  clientId,
+}: {
+  mode: "client" | "trainer";
+  clientId?: number;
+}) {
+  const [tab, setTab] = useState<"open" | "history">("open");
+  const [page, setPage] = useState(1);
+  const [items, setItems] = useState<(BillingInvoice | TrainerBillingInvoice)[]>([]);
+  const [total, setTotal] = useState(0);
+  const [limit, setLimit] = useState(25);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const params = { status: tab, page, limit: 25, client_id: clientId } as const;
+      if (mode === "client") {
+        const res = await getMyInvoices(params);
+        setItems(res.items);
+        setTotal(res.total);
+        setLimit(res.limit);
+      } else {
+        const res = await getTrainerInvoices(params);
+        setItems(res.items);
+        setTotal(res.total);
+        setLimit(res.limit);
+      }
+      setError(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [mode, tab, page, refreshTick, clientId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    function onBillingChanged() {
+      setRefreshTick((v) => v + 1);
+    }
+    window.addEventListener("gymnote:billing-changed", onBillingChanged);
+    return () => window.removeEventListener("gymnote:billing-changed", onBillingChanged);
+  }, []);
+
+  const totalPages = Math.max(1, Math.ceil(total / Math.max(limit, 1)));
+
+  return (
+    <div className="card dashboard-card invoice-list-panel">
+      <div className="dashboard-card-head">
+        <h3 className="section-title">Invoices</h3>
+        <div className="cal-view-toggle" role="group" aria-label="Invoice filter">
+          <button
+            type="button"
+            className={"btn small" + (tab === "open" ? " primary" : "")}
+            onClick={() => {
+              setTab("open");
+              setPage(1);
+            }}
+          >
+            Open / unpaid
+          </button>
+          <button
+            type="button"
+            className={"btn small" + (tab === "history" ? " primary" : "")}
+            onClick={() => {
+              setTab("history");
+              setPage(1);
+            }}
+          >
+            History
+          </button>
+        </div>
+      </div>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {loading && items.length === 0 && <p className="muted small">Loading invoices…</p>}
+      {!loading && items.length === 0 && (
+        <p className="muted small">
+          {tab === "open" ? "No open invoices." : "No historical invoices yet."}
+        </p>
+      )}
+      {items.length > 0 && (
+        <div className="client-schedule-list">
+          {items.map((inv) => {
+            const cur = (inv.currency || "USD").toUpperCase();
+            const paid = inv.amount_paid_cents ?? 0;
+            const due = Math.max(inv.amount_cents - paid, 0);
+            const money = (cents: number) =>
+              (cents / 100).toLocaleString(undefined, { style: "currency", currency: cur });
+            const clientName = "client_name" in inv ? inv.client_name : "";
+            return (
+              <div key={inv.id} className="card client-schedule-row">
+                <div>
+                  <strong>{inv.invoice_number ?? inv.stripe_invoice_id}</strong>
+                  {clientName ? ` · ${clientName}` : ""} · {inv.kind}
+                  <div className="muted small">
+                    {inv.description ?? "Coaching"}
+                    {inv.period_start ? ` · ${inv.period_start} → ${inv.period_end ?? "—"}` : ""}
+                    {` · Total ${money(inv.amount_cents)} · Paid ${money(paid)}`}
+                  </div>
+                  <div className="small">
+                    <strong>Amount due: {money(due)}</strong>
+                    <span className={"badge" + (inv.status === "paid" ? " reviewed-badge" : inv.status === "overdue" ? " at-risk-badge" : " pending")}>
+                      {" "}{inv.status}
+                    </span>
+                    <span className="muted small">
+                      {" "}· issued {formatDateTimeShort(inv.created_at)}
+                      {inv.due_date ? ` · due ${inv.due_date}` : ""}
+                      {inv.paid_at ? ` · paid ${formatDateTimeShort(inv.paid_at)}` : ""}
+                    </span>
+                  </div>
+                </div>
+                <span className="coach-link-actions">
+                  <button
+                    type="button"
+                    className="btn small primary"
+                    onClick={() => {
+                      window.location.hash = `#/invoice/${inv.id}`;
+                    }}
+                  >
+                    View
+                  </button>
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {total > limit && (
+        <div className="survey-actions">
+          <button
+            type="button"
+            className="btn small"
+            disabled={page <= 1}
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+          >
+            ← Previous
+          </button>
+          <span className="muted small">
+            Page {page} of {totalPages} ({total} invoices)
+          </span>
+          <button
+            type="button"
+            className="btn small"
+            disabled={page >= totalPages}
+            onClick={() => setPage((p) => p + 1)}
+          >
+            Next →
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ClientBillingScreen() {
+  const [billing, setBilling] = useState<ClientBilling | null>(null);
+  const [error, setError] = useState<unknown>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setBilling(await getMyBilling());
+      setError(null);
+    } catch (err) {
+      setError(err);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const money = (cents: number, currency = "USD") =>
+    (cents / 100).toLocaleString(undefined, { style: "currency", currency });
+
+  return (
+    <section className="screen client-billing-screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Billing &amp; Plan</h2>
+      </div>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      <div className="card dashboard-card">
+        <h3 className="section-title">My subscriptions</h3>
+        {!billing && error === null && <p className="muted small">Loading billing…</p>}
+        {billing && billing.subscriptions.length === 0 && (
+          <p className="muted small">No plan assigned yet. Your trainer will assign one.</p>
+        )}
+        {billing && billing.subscriptions.map((s) => (
+          <div key={s.id} className="card stat billing-card">
+            <div className="billing-head">
+              <strong>{s.plan_name}</strong>
+              <span className={"badge" + (s.status !== "active" ? " muted-badge" : "")}>{s.status}</span>
+            </div>
+            <div className="small">
+              {money(s.final_price_cents, (s.currency || "USD").toUpperCase())} / {s.billing_interval}
+            </div>
+            <div className="muted small">
+              {s.sessions_per_week} sessions/week · {s.sessions_used_this_week} used ·{" "}
+              {s.sessions_remaining_this_week} remaining this week
+            </div>
+            <div className="muted small">
+              Billing cycle: {s.billing_period_start ?? "—"} → {s.billing_period_end ?? "—"} · next invoice {s.next_invoice_date ?? "—"}
+            </div>
+          </div>
+        ))}
+      </div>
+      <InvoiceListPanel mode="client" />
+      <div className="card dashboard-card">
+        <h3 className="section-title">Unapplied payments</h3>
+        {!billing || (billing.payments ?? []).filter((p) => !p.invoice_id).length === 0 ? (
+          <p className="muted small">No unapplied payments/credits.</p>
+        ) : (
+          <ul className="coach-link-list cal-recurring-list">
+            {(billing.payments ?? []).filter((p) => !p.invoice_id).map((p: BillingPayment) => (
+              <li key={p.id}>
+                <span>
+                  <strong>{money(p.amount_cents, p.currency.toUpperCase())}</strong> · {p.method} ·{" "}
+                  {formatDateTimeShort(p.paid_at)}
+                  {p.note ? ` · ${p.note}` : ""}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function TrainerBusinessScreen({
+  trainerId,
+  workspaceId,
+  currency,
+  onCurrency,
+}: {
+  trainerId: number;
+  workspaceId: number;
+  currency: string;
+  onCurrency: (currency: string) => void;
+}) {
+  const [plans, setPlans] = useState<TrainerPlan[]>([]);
+  const [billing, setBilling] = useState<TrainerBillingResponse | null>(null);
+  const [roster, setRoster] = useState<RosterClient[]>([]);
+  const [error, setError] = useState<unknown>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const [taxSettings, setTaxSettings] = useState<TaxSettings>({
+    tax_label: "",
+    tax_rate_percent: 0,
+    tax_inclusive: false,
+    tax_number: "",
+    business_name: "",
+    business_email: "",
+    business_phone: "",
+    business_address: "",
+  });
+  const [taxLabel, setTaxLabel] = useState("");
+  const [taxRate, setTaxRate] = useState("0");
+  const [taxInclusive, setTaxInclusive] = useState(false);
+  const [taxNumber, setTaxNumber] = useState("");
+  const [bizName, setBizName] = useState("");
+  const [bizEmail, setBizEmail] = useState("");
+  const [bizPhone, setBizPhone] = useState("");
+  const [bizAddress, setBizAddress] = useState("");
+  const [bizClientId, setBizClientId] = useState<number | "">("");
+  const [bizPayAmount, setBizPayAmount] = useState("");
+  const [bizPayMethod, setBizPayMethod] = useState<"cash" | "etransfer" | "other">("etransfer");
+  const [bizPayNote, setBizPayNote] = useState("");
+  const [bizPaidAt, setBizPaidAt] = useState(nowLocalDateTimeInput);
+  const [bizInvAmount, setBizInvAmount] = useState("");
+  const [bizInvQty, setBizInvQty] = useState("1");
+  const [bizInvDesc, setBizInvDesc] = useState("");
+  const [bizInvDue, setBizInvDue] = useState("");
+  const [bizInvTaxLabel, setBizInvTaxLabel] = useState("");
+  const [bizInvTaxRate, setBizInvTaxRate] = useState("0");
+  const [bizInvTaxInclusive, setBizInvTaxInclusive] = useState(false);
+
+  const [editingPlanId, setEditingPlanId] = useState<number | null>(null);
+  const [planName, setPlanName] = useState("");
+  const [planType, setPlanType] = useState<"one_on_one" | "group">("one_on_one");
+  const [planGroupSize, setPlanGroupSize] = useState(2);
+  const [planSessions, setPlanSessions] = useState(4);
+  const [planPrice, setPlanPrice] = useState("150");
+  const [planInterval, setPlanInterval] = useState<"monthly" | "weekly">("monthly");
+
+  const load = useCallback(async () => {
+    try {
+      const [planList, bill, clients, tax] = await Promise.all([
+        listTrainerPlans(trainerId),
+        getTrainerBilling(),
+        getWorkspaceClients(workspaceId),
+        getTaxSettings(),
+      ]);
+      setTaxSettings(tax);
+      setTaxLabel(tax.tax_label);
+      setTaxRate(String(tax.tax_rate_percent));
+      setTaxInclusive(tax.tax_inclusive);
+      setTaxNumber(tax.tax_number);
+      setBizName(tax.business_name);
+      setBizEmail(tax.business_email);
+      setBizPhone(tax.business_phone);
+      setBizAddress(tax.business_address);
+      setBizInvTaxLabel(tax.tax_label);
+      setBizInvTaxRate(String(tax.tax_rate_percent));
+      setBizInvTaxInclusive(tax.tax_inclusive);
+      setPlans(Array.isArray(planList) ? planList : []);
+      setBilling(bill);
+      setRoster(Array.isArray(clients) ? clients : []);
+      setError(null);
+    } catch (err) {
+      setError(err);
+    }
+  }, [trainerId, workspaceId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const money = (cents: number, cur = currency) =>
+    (cents / 100).toLocaleString(undefined, { style: "currency", currency: cur });
+  const clientName = (id: number) =>
+    roster.find((c) => c.id === id)?.name ?? `Client #${id}`;
+  const planNameById = (id: number) => plans.find((p) => p.id === id)?.name ?? `Plan #${id}`;
+
+  const mrrCents = (billing?.subscriptions ?? [])
+    .filter((s) => s.status === "active")
+    .reduce(
+      (sum, s) =>
+        sum +
+        (s.billing_interval === "weekly"
+          ? Math.round((s.final_price_cents * 52) / 12)
+          : s.final_price_cents),
+      0,
+    );
+  const activeSubs = (billing?.subscriptions ?? []).filter((s) => s.status === "active").length;
+  const attentionSubs = (billing?.subscriptions ?? []).filter((s) => s.status !== "active").length;
+  const openInvoicesNeedingTax = (billing?.invoices ?? []).filter((inv) => {
+    if (!["unpaid", "partial", "overdue", "open"].includes(inv.status)) return false;
+    return (
+      Math.abs(inv.tax_rate_percent - taxSettings.tax_rate_percent) > 1e-6 ||
+      (inv.tax_label ?? "").trim() !== taxSettings.tax_label.trim() ||
+      inv.tax_inclusive !== taxSettings.tax_inclusive ||
+      (inv.tax_number ?? "").trim() !== taxSettings.tax_number.trim()
+    );
+  });
+
+  function resetPlanForm() {
+    setEditingPlanId(null);
+    setPlanName("");
+    setPlanType("one_on_one");
+    setPlanGroupSize(2);
+    setPlanSessions(4);
+    setPlanPrice("150");
+    setPlanInterval("monthly");
+  }
+
+  function beginEditPlan(plan: TrainerPlan) {
+    setEditingPlanId(plan.id);
+    setPlanName(plan.name);
+    setPlanType(plan.session_type === "group" ? "group" : "one_on_one");
+    setPlanGroupSize(plan.group_size);
+    setPlanSessions(plan.sessions_per_week);
+    setPlanPrice((plan.price_cents / 100).toFixed(2));
+    setPlanInterval(plan.billing_interval === "weekly" ? "weekly" : "monthly");
+  }
+
+  async function savePlan(e: FormEvent) {
+    e.preventDefault();
+    const price = Number(planPrice);
+    if (!planName.trim() || !Number.isFinite(price) || price < 0) {
+      setError(new Error("Enter a plan name and a valid price."));
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const payload = {
+        name: planName.trim(),
+        sessions_per_week: planSessions,
+        price_cents: Math.round(price * 100),
+        billing_interval: planInterval,
+        session_type: planType,
+        group_size: planType === "group" ? planGroupSize : 1,
+      };
+      if (editingPlanId !== null) {
+        await updateTrainerPlan(editingPlanId, payload);
+        setMessage("Plan updated.");
+      } else {
+        await createTrainerPlan(trainerId, payload);
+        setMessage("Plan created.");
+      }
+      resetPlanForm();
+      setPlans(await listTrainerPlans(trainerId));
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function togglePlan(plan: TrainerPlan) {
+    setBusy(true);
+    setError(null);
+    try {
+      await updateTrainerPlan(plan.id, { active: !plan.active });
+      setPlans(await listTrainerPlans(trainerId));
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function duplicatePlan(plan: TrainerPlan) {
+    setBusy(true);
+    setError(null);
+    try {
+      await createTrainerPlan(trainerId, {
+        name: `${plan.name} (copy)`,
+        sessions_per_week: plan.sessions_per_week,
+        price_cents: plan.price_cents,
+        billing_interval: plan.billing_interval === "weekly" ? "weekly" : "monthly",
+        session_type: plan.session_type === "group" ? "group" : "one_on_one",
+        group_size: plan.group_size,
+      });
+      setPlans(await listTrainerPlans(trainerId));
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function setSubStatus(sub: Subscription, status: "active" | "paused" | "canceled") {
+    setBusy(true);
+    setError(null);
+    try {
+      await updateSubscription(sub.id, { status });
+      setBilling(await getTrainerBilling());
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveTaxSettings(e: FormEvent) {
+    e.preventDefault();
+    const rate = Number(taxRate);
+    if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+      setError(new Error("Tax rate must be 0–100%."));
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const updated = await updateTaxSettings({
+        tax_label: taxLabel.trim(),
+        tax_rate_percent: rate,
+        tax_inclusive: taxInclusive,
+        tax_number: taxNumber.trim(),
+        business_name: bizName.trim(),
+        business_email: bizEmail.trim(),
+        business_phone: bizPhone.trim(),
+        business_address: bizAddress.trim(),
+      });
+      setTaxSettings(updated);
+      setBizName(updated.business_name);
+      setBizEmail(updated.business_email);
+      setBizPhone(updated.business_phone);
+      setBizAddress(updated.business_address);
+      setMessage("Tax & business settings saved.");
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function applyTaxToOpen() {
+    setBusy(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const res = await applyTaxToOpenInvoices();
+      setMessage(
+        res.updated === 0
+          ? "No open invoices needed tax updates."
+          : `Updated ${res.updated} open invoice${res.updated === 1 ? "" : "s"} with current tax settings.`,
+      );
+      setBilling(await getTrainerBilling());
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitBizPayment(e: FormEvent) {
+    e.preventDefault();
+    if (bizClientId === "") return;
+    const amount = Number(bizPayAmount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setError(new Error("Enter a positive payment amount."));
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const res = await recordClientManualPayment({
+        client_id: Number(bizClientId),
+        amount_cents: Math.round(amount * 100),
+        method: bizPayMethod,
+        ...(bizPayNote.trim() ? { note: bizPayNote.trim() } : {}),
+        ...(bizPaidAt ? { paid_at: bizPaidAt } : {}),
+      });
+      setBizPayAmount("");
+      setBizPayNote("");
+      setBizPaidAt(nowLocalDateTimeInput());
+      setMessage(
+        `Payment recorded: $${(res.allocated_cents / 100).toFixed(2)} applied to invoices` +
+          (res.unallocated_cents > 0
+            ? `, $${(res.unallocated_cents / 100).toFixed(2)} unapplied.`
+            : "."),
+      );
+      setBilling(await getTrainerBilling());
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitBizInvoice(e: FormEvent) {
+    e.preventDefault();
+    if (bizClientId === "") return;
+    const amount = Number(bizInvAmount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setError(new Error("Enter a positive invoice amount."));
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const qty = Math.max(1, Number(bizInvQty) || 1);
+      const taxRateValue = Number(bizInvTaxRate);
+      if (!Number.isFinite(taxRateValue) || taxRateValue < 0 || taxRateValue > 100) {
+        setError(new Error("Tax rate must be 0–100%."));
+        return;
+      }
+      await createManualInvoice({
+        client_id: Number(bizClientId),
+        line_items: [
+          {
+            description: bizInvDesc.trim() || "Ad-hoc charge",
+            quantity: qty,
+            unit_amount_cents: Math.round(amount * 100),
+          },
+        ],
+        ...(bizInvDesc.trim() ? { description: bizInvDesc.trim() } : {}),
+        ...(bizInvDue ? { due_date: bizInvDue } : {}),
+        tax_rate_percent: taxRateValue,
+        tax_label: bizInvTaxLabel.trim(),
+        tax_inclusive: bizInvTaxInclusive,
+      });
+      setBizInvAmount("");
+      setBizInvQty("1");
+      setBizInvDesc("");
+      setBizInvDue("");
+      setMessage("Invoice created.");
+      setBilling(await getTrainerBilling());
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="screen trainer-business-screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Business</h2>
+      </div>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {message && <p className="auth-ok">{message}</p>}
+      <div className="stats-grid dashboard-stats dashboard-kpis">
+        <div className="card stat">
+          <span className="stat-value">{money(mrrCents)}</span>
+          <span className="muted small">Monthly recurring value</span>
+        </div>
+        <div className="card stat">
+          <span className="stat-value">{activeSubs}</span>
+          <span className="muted small">Active subscriptions</span>
+        </div>
+        <div className="card stat">
+          <span className="stat-value">{attentionSubs}</span>
+          <span className="muted small">Paused / canceled</span>
+        </div>
+        <div className="card stat">
+          <span className="stat-value">{(billing?.invoices ?? []).length}</span>
+          <span className="muted small">Invoices</span>
+        </div>
+      </div>
+
+      <div className="card dashboard-card">
+        <h3 className="section-title">Business &amp; tax settings</h3>
+        <p className="muted small">
+          Shown on invoices and applied to new invoices (snapshotted on each invoice).
+          Tax-exclusive adds tax on top; tax-inclusive treats prices as including tax.
+        </p>
+        <form className="assignment-form" onSubmit={(e) => void saveTaxSettings(e)}>
+          <div className="assignment-form-grid business-form-grid">
+            <label className="small">
+              Business name
+              <input
+                className="input"
+                placeholder="Your coaching business"
+                value={bizName}
+                onChange={(e) => setBizName(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Business email
+              <input
+                className="input"
+                type="email"
+                value={bizEmail}
+                onChange={(e) => setBizEmail(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Business phone
+              <input
+                className="input"
+                value={bizPhone}
+                onChange={(e) => setBizPhone(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Currency
+              <select
+                className="input"
+                value={currency}
+                onChange={(e) => onCurrency(e.target.value)}
+                aria-label="Currency"
+              >
+                {["USD", "CAD", "EUR", "GBP", "AUD", "NZD", "INR", "SGD", "AED", "JPY"].map((code) => (
+                  <option key={code} value={code}>
+                    {code}
+                  </option>
+                ))}
+                {!["USD", "CAD", "EUR", "GBP", "AUD", "NZD", "INR", "SGD", "AED", "JPY"].includes(currency) && (
+                  <option value={currency}>{currency}</option>
+                )}
+              </select>
+            </label>
+            <label className="small">
+              Business address
+              <input
+                className="input"
+                placeholder="Street, City, State/Province, Postal code"
+                value={bizAddress}
+                onChange={(e) => setBizAddress(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Tax label
+              <input
+                className="input"
+                placeholder="GST / HST / VAT / Sales tax"
+                value={taxLabel}
+                onChange={(e) => setTaxLabel(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Rate %
+              <input
+                type="number"
+                min="0"
+                max="100"
+                step="0.01"
+                className="input"
+                value={taxRate}
+                onChange={(e) => setTaxRate(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Tax number (optional)
+              <input
+                className="input"
+                value={taxNumber}
+                onChange={(e) => setTaxNumber(e.target.value)}
+              />
+            </label>
+            <label className="small checkbox-field">
+              <input
+                type="checkbox"
+                className="checkbox"
+                checked={taxInclusive}
+                onChange={(e) => setTaxInclusive(e.target.checked)}
+              />
+              Prices include tax
+            </label>
+          </div>
+          <div className="survey-actions">
+            <button type="submit" className="btn small primary" disabled={busy}>
+              Save business &amp; tax settings
+            </button>
+            {taxSettings.tax_rate_percent > 0 && (
+              <span className="muted small">
+                Current: {taxSettings.tax_label || "Tax"} {taxSettings.tax_rate_percent}%
+                {taxSettings.tax_inclusive ? " (inclusive)" : " (exclusive)"}
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn small"
+              disabled={busy || openInvoicesNeedingTax.length === 0}
+              title={
+                openInvoicesNeedingTax.length === 0
+                  ? "No open invoices need tax updates"
+                  : undefined
+              }
+              onClick={() => void applyTaxToOpen()}
+            >
+              Apply tax to open invoices
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div className="card dashboard-card">
+        <h3 className="section-title">Plans &amp; packages</h3>
+        {plans.length === 0 ? (
+          <p className="muted small">No plans yet — create one below.</p>
+        ) : (
+          <div className="client-schedule-list">
+            {plans.map((plan) => (
+              <div key={plan.id} className="card client-schedule-row">
+                <div>
+                  <strong>{plan.name}</strong>
+                  <div className="muted small">
+                    {plan.session_type === "group" ? `Group · up to ${plan.group_size}` : "1:1"} ·{" "}
+                    {plan.sessions_per_week} sessions/week · {money(plan.price_cents, (plan.currency || currency).toUpperCase())}/
+                    {plan.billing_interval}
+                    {!plan.active ? " · inactive" : ""}
+                  </div>
+                </div>
+                <span className="coach-link-actions">
+                  <button type="button" className="btn small" onClick={() => beginEditPlan(plan)}>
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={busy}
+                    onClick={() => void duplicatePlan(plan)}
+                  >
+                    Duplicate
+                  </button>
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={busy}
+                    onClick={() => void togglePlan(plan)}
+                  >
+                    {plan.active ? "Archive" : "Activate"}
+                  </button>
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+        <form className="assignment-form" onSubmit={(e) => void savePlan(e)}>
+          <h4 className="invite-subhead">{editingPlanId !== null ? "Edit plan" : "Create plan"}</h4>
+          <div className="assignment-form-grid">
+            <label className="small">
+              Name
+              <input
+                className="input"
+                placeholder="4x/month 1:1"
+                value={planName}
+                onChange={(e) => setPlanName(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Type
+              <select
+                className="input"
+                value={planType}
+                onChange={(e) => setPlanType(e.target.value as "one_on_one" | "group")}
+              >
+                <option value="one_on_one">1:1</option>
+                <option value="group">Group</option>
+              </select>
+            </label>
+            {planType === "group" && (
+              <label className="small">
+                Group size
+                <input
+                  type="number"
+                  min="1"
+                  max="50"
+                  className="input"
+                  value={planGroupSize}
+                  onChange={(e) => setPlanGroupSize(Number(e.target.value))}
+                />
+              </label>
+            )}
+            <label className="small">
+              Sessions/week
+              <input
+                type="number"
+                min="1"
+                className="input"
+                value={planSessions}
+                onChange={(e) => setPlanSessions(Number(e.target.value))}
+              />
+            </label>
+            <label className="small">
+              Price
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                className="input"
+                value={planPrice}
+                onChange={(e) => setPlanPrice(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Interval
+              <select
+                className="input"
+                value={planInterval}
+                onChange={(e) => setPlanInterval(e.target.value as "monthly" | "weekly")}
+              >
+                <option value="monthly">Monthly</option>
+                <option value="weekly">Weekly</option>
+              </select>
+            </label>
+          </div>
+          <div className="survey-actions">
+            <button type="submit" className="btn small primary" disabled={busy}>
+              {busy ? "Saving…" : editingPlanId !== null ? "Save plan" : "Create plan"}
+            </button>
+            {editingPlanId !== null && (
+              <button type="button" className="btn small" onClick={resetPlanForm}>
+                Cancel
+              </button>
+            )}
+          </div>
+        </form>
+      </div>
+
+      <div className="card dashboard-card">
+        <h3 className="section-title">Subscriptions</h3>
+        {!billing || billing.subscriptions.length === 0 ? (
+          <p className="muted small">No subscriptions yet. Assign a plan from a client’s Billing tab.</p>
+        ) : (
+          <div className="client-schedule-list">
+            {billing.subscriptions.map((sub) => (
+              <div key={sub.id} className="card client-schedule-row">
+                <div>
+                  <strong>{clientName(sub.client_id)}</strong> · {planNameById(sub.plan_id)}
+                  <div className="muted small">
+                    {money(sub.final_price_cents, (sub.currency || currency).toUpperCase())}/{sub.billing_interval} · {sub.status} ·{" "}
+                    {sub.billing_method} · {sub.sessions_per_week} sessions/week
+                    {sub.billing_period_start && sub.billing_period_end
+                      ? ` · cycle ${sub.billing_period_start} → ${sub.billing_period_end}`
+                      : ""}
+                    {sub.next_invoice_date ? ` · next invoice ${sub.next_invoice_date}` : ""}
+                    {sub.cancel_at_period_end ? " · cancels at period end" : ""}
+                  </div>
+                </div>
+                <span className="coach-link-actions">
+                  {sub.status === "active" && (
+                    <button
+                      type="button"
+                      className="btn small"
+                      disabled={busy}
+                      onClick={() => void setSubStatus(sub, "paused")}
+                    >
+                      Pause
+                    </button>
+                  )}
+                  {sub.status === "paused" && (
+                    <button
+                      type="button"
+                      className="btn small"
+                      disabled={busy}
+                      onClick={() => void setSubStatus(sub, "active")}
+                    >
+                      Resume
+                    </button>
+                  )}
+                  {sub.status !== "canceled" && (
+                    <button
+                      type="button"
+                      className="btn small danger-outline"
+                      disabled={busy}
+                      onClick={() => {
+                        if (window.confirm(`Cancel subscription for ${clientName(sub.client_id)}?`)) {
+                          void setSubStatus(sub, "canceled");
+                        }
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <InvoiceListPanel mode="trainer" />
+      <div className="card dashboard-card">
+        <h3 className="section-title">Create ad-hoc charge</h3>
+        <form className="assignment-form" onSubmit={(e) => void submitBizInvoice(e)}>
+          <div className="assignment-form-grid">
+            <label className="small">
+              Client
+              <select
+                className="input"
+                value={bizClientId}
+                onChange={(e) => setBizClientId(e.target.value === "" ? "" : Number(e.target.value))}
+              >
+                <option value="">Choose client…</option>
+                {roster
+                  .filter((c) => c.status === "active" || c.status === "pending")
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <label className="small">
+              Unit price
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                className="input"
+                value={bizInvAmount}
+                onChange={(e) => setBizInvAmount(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Quantity
+              <input
+                type="number"
+                min="1"
+                step="1"
+                className="input"
+                value={bizInvQty}
+                onChange={(e) => setBizInvQty(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Due date
+              <input
+                type="date"
+                className="input"
+                value={bizInvDue}
+                onChange={(e) => setBizInvDue(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Description
+              <input
+                className="input"
+                placeholder="December coaching"
+                value={bizInvDesc}
+                onChange={(e) => setBizInvDesc(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Tax label
+              <input
+                className="input"
+                placeholder="Tax"
+                value={bizInvTaxLabel}
+                onChange={(e) => setBizInvTaxLabel(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Tax rate %
+              <input
+                type="number"
+                min="0"
+                max="100"
+                step="0.01"
+                className="input"
+                value={bizInvTaxRate}
+                onChange={(e) => setBizInvTaxRate(e.target.value)}
+              />
+            </label>
+            <label className="small checkbox-field">
+              <input
+                type="checkbox"
+                className="checkbox"
+                checked={bizInvTaxInclusive}
+                onChange={(e) => setBizInvTaxInclusive(e.target.checked)}
+              />
+              Price includes tax
+            </label>
+          </div>
+          <div className="survey-actions">
+            <button type="submit" className="btn small primary" disabled={busy || bizClientId === ""}>
+              Create invoice
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div className="card dashboard-card">
+        <h3 className="section-title">Record payment received</h3>
+        <p className="muted small">
+          Cash or e-transfer from any client — automatically applies to oldest open manual invoices.
+        </p>
+        <form className="assignment-form" onSubmit={(e) => void submitBizPayment(e)}>
+          <div className="assignment-form-grid">
+            <label className="small">
+              Client
+              <select
+                className="input"
+                value={bizClientId}
+                onChange={(e) => setBizClientId(e.target.value === "" ? "" : Number(e.target.value))}
+              >
+                <option value="">Choose client…</option>
+                {roster
+                  .filter((c) => c.status === "active" || c.status === "pending")
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <label className="small">
+              Amount
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                className="input"
+                value={bizPayAmount}
+                onChange={(e) => setBizPayAmount(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Method
+              <select
+                className="input"
+                value={bizPayMethod}
+                onChange={(e) => setBizPayMethod(e.target.value as "cash" | "etransfer" | "other")}
+              >
+                <option value="cash">Cash</option>
+                <option value="etransfer">E-transfer</option>
+                <option value="other">Other</option>
+              </select>
+            </label>
+            <label className="small">
+              Note (optional)
+              <input
+                className="input"
+                value={bizPayNote}
+                onChange={(e) => setBizPayNote(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Payment date &amp; time
+              <input
+                type="datetime-local"
+                className="input"
+                value={bizPaidAt}
+                onChange={(e) => setBizPaidAt(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="survey-actions">
+            <button type="submit" className="btn small primary" disabled={busy || bizClientId === ""}>
+              Record payment received
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div className="card dashboard-card">
+        <h3 className="section-title">Unapplied payments</h3>
+        {!billing || (billing.payments ?? []).filter((p) => !p.invoice_id).length === 0 ? (
+          <p className="muted small">No unapplied payments/credits.</p>
+        ) : (
+          <>
+            <p className="muted small">
+              Unapplied credit:{" "}
+              <strong>
+                {money(
+                  (billing.payments ?? [])
+                    .filter((p) => !p.invoice_id)
+                    .reduce((sum, p) => sum + p.amount_cents, 0),
+                )}
+              </strong>{" "}
+              — auto-applies to the oldest open invoice when a new invoice or payment is recorded.{" "}
+              {(() => {
+                const openClients = new Set(
+                  (billing.invoices ?? [])
+                    .filter(
+                      (inv) =>
+                        inv.status !== "paid" &&
+                        inv.status !== "void" &&
+                        inv.amount_paid_cents < inv.amount_cents,
+                    )
+                    .map((inv) => inv.client_id),
+                );
+                const hasOpen = (billing.payments ?? [])
+                  .filter((p) => !p.invoice_id)
+                  .some((p) => openClients.has(p.client_id));
+                return hasOpen ? "" : "No open invoices to apply it to right now.";
+              })()}
+            </p>
+            <ul className="coach-link-list cal-recurring-list">
+              {(billing.payments ?? []).filter((p) => !p.invoice_id).map((p) => (
+                <li key={p.id}>
+                  <span>
+                    <strong>{p.client_name}</strong> · {money(p.amount_cents, p.currency.toUpperCase())} ·{" "}
+                    {p.method} · {formatDateTimeShort(p.paid_at)}
+                    {p.note ? ` · ${p.note}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function ClientBillingPanel({
+  workspaceId,
+  clientId,
+  trainerId,
+}: {
+  workspaceId: number;
+  clientId: number;
+  trainerId: number;
+}) {
+  const [billing, setBilling] = useState<ClientBilling | null>(null);
+  const [plans, setPlans] = useState<TrainerPlan[]>([]);
+  const [planId, setPlanId] = useState<number | "">("");
+  const [discountPercent, setDiscountPercent] = useState("0");
+  const [discountCents, setDiscountCents] = useState("0");
+  const [billingMethod, setBillingMethod] = useState<"cash" | "etransfer" | "other">("cash");
+  const [invAmount, setInvAmount] = useState("");
+  const [invQty, setInvQty] = useState("1");
+  const [invDesc, setInvDesc] = useState("");
+  const [invDue, setInvDue] = useState("");
+  const [invTaxLabel, setInvTaxLabel] = useState("");
+  const [invTaxRate, setInvTaxRate] = useState("0");
+  const [invTaxInclusive, setInvTaxInclusive] = useState(false);
+  const [clientPayAmount, setClientPayAmount] = useState("");
+  const [clientPayMethod, setClientPayMethod] = useState<"cash" | "etransfer" | "other">("etransfer");
+  const [clientPayNote, setClientPayNote] = useState("");
+  const [clientPayPaidAt, setClientPayPaidAt] = useState(nowLocalDateTimeInput);
+  const [error, setError] = useState<unknown>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const [b, planList, tax] = await Promise.all([
+        getClientBilling(workspaceId, clientId),
+        listTrainerPlans(trainerId),
+        getTaxSettings().catch(() => null),
+      ]);
+      setBilling(b);
+      setPlans(Array.isArray(planList) ? planList.filter((p) => p.active) : []);
+      if (tax) {
+        setInvTaxLabel(tax.tax_label);
+        setInvTaxRate(String(tax.tax_rate_percent));
+        setInvTaxInclusive(tax.tax_inclusive);
+      }
+      setError(null);
+    } catch (err) {
+      setError(err);
+    }
+  }, [workspaceId, clientId, trainerId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const money = (cents: number, currency = "USD") =>
+    (cents / 100).toLocaleString(undefined, { style: "currency", currency });
+
+  async function assignPlan(e: FormEvent) {
+    e.preventDefault();
+    if (planId === "") return;
+    setBusy(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const discount = Number(discountPercent);
+      const flat = Number(discountCents);
+      await createSubscription({
+        plan_id: Number(planId),
+        client_id: clientId,
+        billing_method: billingMethod,
+        ...(Number.isFinite(discount) && discount > 0 ? { discount_percent: discount } : {}),
+        ...(Number.isFinite(flat) && flat > 0 ? { discount_cents: Math.round(flat * 100) } : {}),
+      });
+      setPlanId("");
+      setDiscountPercent("0");
+      setDiscountCents("0");
+      setMessage("Subscription created. Use Collect payment to send the client to Stripe Checkout.");
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitNewInvoice(e: FormEvent) {
+    e.preventDefault();
+    const amount = Number(invAmount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setError(new Error("Enter a positive invoice amount."));
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const qty = Math.max(1, Number(invQty) || 1);
+      const taxRateValue = Number(invTaxRate);
+      if (!Number.isFinite(taxRateValue) || taxRateValue < 0 || taxRateValue > 100) {
+        setError(new Error("Tax rate must be 0–100%."));
+        return;
+      }
+      await createManualInvoice({
+        client_id: clientId,
+        line_items: [
+          {
+            description: invDesc.trim() || "Ad-hoc charge",
+            quantity: qty,
+            unit_amount_cents: Math.round(amount * 100),
+          },
+        ],
+        ...(invDesc.trim() ? { description: invDesc.trim() } : {}),
+        ...(invDue ? { due_date: invDue } : {}),
+        tax_rate_percent: taxRateValue,
+        tax_label: invTaxLabel.trim(),
+        tax_inclusive: invTaxInclusive,
+      });
+      setInvAmount("");
+      setInvQty("1");
+      setInvDesc("");
+      setInvDue("");
+      setMessage("Invoice created.");
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitClientPayment(e: FormEvent) {
+    e.preventDefault();
+    const amount = Number(clientPayAmount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setError(new Error("Enter a positive payment amount."));
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const res = await recordClientManualPayment({
+        client_id: clientId,
+        amount_cents: Math.round(amount * 100),
+        method: clientPayMethod,
+        ...(clientPayNote.trim() ? { note: clientPayNote.trim() } : {}),
+        ...(clientPayPaidAt ? { paid_at: clientPayPaidAt } : {}),
+      });
+      setClientPayAmount("");
+      setClientPayNote("");
+      setClientPayPaidAt(nowLocalDateTimeInput());
+      setMessage(
+        `Payment recorded: $${(res.allocated_cents / 100).toFixed(2)} applied to invoices` +
+          (res.unallocated_cents > 0
+            ? `, $${(res.unallocated_cents / 100).toFixed(2)} unapplied.`
+            : "."),
+      );
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="client-billing-panel">
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {message && <p className="auth-ok">{message}</p>}
+      <div className="card dashboard-card">
+        <h3 className="section-title">Assign plan</h3>
+        {plans.length === 0 ? (
+          <p className="muted small">
+            No active plans yet. Create plans in Settings → Payments (Stripe).
+          </p>
+        ) : (
+          <form className="assignment-form" onSubmit={(e) => void assignPlan(e)}>
+            <div className="assignment-form-grid">
+              <label className="small">
+                Plan
+                <select
+                  className="input"
+                  value={planId}
+                  onChange={(e) => setPlanId(e.target.value === "" ? "" : Number(e.target.value))}
+                >
+                  <option value="">Choose plan…</option>
+                  {plans.map((plan) => (
+                    <option key={plan.id} value={plan.id}>
+                      {plan.name} · {money(plan.price_cents, (plan.currency || "USD").toUpperCase())}/{plan.billing_interval} ·{" "}
+                      {plan.session_type === "group" ? `Group ${plan.group_size}` : "1:1"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="small">
+                Discount %
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.5"
+                  className="input"
+                  value={discountPercent}
+                  onChange={(e) => setDiscountPercent(e.target.value)}
+                />
+              </label>
+              <label className="small">
+                Discount amount
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  className="input"
+                  value={discountCents}
+                  onChange={(e) => setDiscountCents(e.target.value)}
+                />
+              </label>
+              <label className="small">
+                Payment method
+                <select
+                  className="input"
+                  value={billingMethod}
+                  onChange={(e) =>
+                    setBillingMethod(e.target.value as "cash" | "etransfer" | "other")
+                  }
+                >
+                  <option value="cash">Cash</option>
+                  <option value="etransfer">E-transfer</option>
+                  <option value="other">Other</option>
+                </select>
+              </label>
+            </div>
+            <div className="survey-actions">
+              <button type="submit" className="btn small primary" disabled={busy || planId === ""}>
+                {busy ? "Assigning…" : "Assign plan"}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+      <div className="card dashboard-card">
+        <h3 className="section-title">Current plan &amp; subscription</h3>
+        {!billing && error === null && <p className="muted small">Loading billing…</p>}
+        {billing && billing.subscriptions.length === 0 && (
+          <p className="muted small">No subscription on file for this client.</p>
+        )}
+        {billing && billing.subscriptions.map((s) => (
+          <div key={s.id} className="card stat billing-card">
+            <div className="billing-head">
+              <strong>{s.plan_name}</strong>
+              <span className={"badge" + (s.status !== "active" ? " muted-badge" : "")}>{s.status}</span>
+            </div>
+            <div className="small">
+              {money(s.final_price_cents, (s.currency || "USD").toUpperCase())} / {s.billing_interval}
+              {s.discount_percent > 0 || s.discount_cents > 0
+                ? ` (base ${money(s.base_price_cents, (s.currency || "USD").toUpperCase())}; discount ${s.discount_percent}% / ${money(s.discount_cents, (s.currency || "USD").toUpperCase())})`
+                : ""}
+            </div>
+            <div className="muted small">
+              {s.sessions_per_week} sessions/week · {s.sessions_used_this_week} used · {s.sessions_remaining_this_week} remaining this week
+            </div>
+            <div className="muted small">
+              Started {formatShortDate(s.started_at.slice(0, 10))}
+              {s.ends_at ? ` · Ends ${formatShortDate(s.ends_at.slice(0, 10))}` : ""}
+            </div>
+            <div className="muted small">
+              Billing cycle: {s.billing_period_start ?? "—"} → {s.billing_period_end ?? "—"} · next invoice {s.next_invoice_date ?? "—"} · method: {s.billing_method}
+            </div>
+          </div>
+        ))}
+      </div>
+      <InvoiceListPanel mode="trainer" clientId={clientId} />
+      <div className="card dashboard-card">
+        <h3 className="section-title">Create ad-hoc charge</h3>
+        <p className="muted small">For cash / e-transfer or offline billing.</p>
+        <form className="assignment-form" onSubmit={(e) => void submitNewInvoice(e)}>
+          <div className="assignment-form-grid">
+            <label className="small">
+              Unit price
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                className="input"
+                value={invAmount}
+                onChange={(e) => setInvAmount(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Quantity
+              <input
+                type="number"
+                min="1"
+                step="1"
+                className="input"
+                value={invQty}
+                onChange={(e) => setInvQty(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Due date
+              <input
+                type="date"
+                className="input"
+                value={invDue}
+                onChange={(e) => setInvDue(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Description
+              <input
+                className="input"
+                placeholder="December coaching"
+                value={invDesc}
+                onChange={(e) => setInvDesc(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Tax label
+              <input
+                className="input"
+                placeholder="Tax"
+                value={invTaxLabel}
+                onChange={(e) => setInvTaxLabel(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Tax rate %
+              <input
+                type="number"
+                min="0"
+                max="100"
+                step="0.01"
+                className="input"
+                value={invTaxRate}
+                onChange={(e) => setInvTaxRate(e.target.value)}
+              />
+            </label>
+            <label className="small checkbox-field">
+              <input
+                type="checkbox"
+                className="checkbox"
+                checked={invTaxInclusive}
+                onChange={(e) => setInvTaxInclusive(e.target.checked)}
+              />
+              Price includes tax
+            </label>
+          </div>
+          <div className="survey-actions">
+            <button type="submit" className="btn small primary" disabled={busy}>
+              Create invoice
+            </button>
+          </div>
+        </form>
+      </div>
+      <div className="card dashboard-card">
+        <h3 className="section-title">Record payment received from client</h3>
+        <p className="muted small">
+          Applies automatically to oldest open manual invoices first; extra goes to unapplied credit.
+        </p>
+        <form className="assignment-form" onSubmit={(e) => void submitClientPayment(e)}>
+          <div className="assignment-form-grid">
+            <label className="small">
+              Amount
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                className="input"
+                value={clientPayAmount}
+                onChange={(e) => setClientPayAmount(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Method
+              <select
+                className="input"
+                value={clientPayMethod}
+                onChange={(e) => setClientPayMethod(e.target.value as "cash" | "etransfer" | "other")}
+              >
+                <option value="cash">Cash</option>
+                <option value="etransfer">E-transfer</option>
+                <option value="other">Other</option>
+              </select>
+            </label>
+            <label className="small">
+              Note (optional)
+              <input
+                className="input"
+                value={clientPayNote}
+                onChange={(e) => setClientPayNote(e.target.value)}
+              />
+            </label>
+            <label className="small">
+              Payment date &amp; time
+              <input
+                type="datetime-local"
+                className="input"
+                value={clientPayPaidAt}
+                onChange={(e) => setClientPayPaidAt(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="survey-actions">
+            <button type="submit" className="btn small primary" disabled={busy}>
+              Record payment
+            </button>
+          </div>
+        </form>
+      </div>
+      <div className="card dashboard-card">
+        <h3 className="section-title">Unapplied payments</h3>
+        {!billing || (billing.payments ?? []).filter((p) => !p.invoice_id).length === 0 ? (
+          <p className="muted small">No unapplied payments/credits.</p>
+        ) : (
+          <>
+            <p className="muted small">
+              Unapplied credit:{" "}
+              <strong>
+                {money(
+                  (billing.payments ?? [])
+                    .filter((p) => !p.invoice_id)
+                    .reduce((sum, p) => sum + p.amount_cents, 0),
+                )}
+              </strong>{" "}
+              — auto-applies to the oldest open invoice when a new invoice or payment is recorded.
+              {(() => {
+                const hasOpen = (billing.invoices ?? []).some(
+                  (inv) =>
+                    inv.status !== "paid" &&
+                    inv.status !== "void" &&
+                    inv.amount_paid_cents < inv.amount_cents,
+                );
+                return hasOpen ? "" : " No open invoices to apply it to right now.";
+              })()}
+            </p>
+            <ul className="coach-link-list cal-recurring-list">
+              {(billing.payments ?? []).filter((p) => !p.invoice_id).map((p: BillingPayment) => (
+                <li key={p.id}>
+                  <span>
+                    <strong>{money(p.amount_cents, p.currency.toUpperCase())}</strong> · {p.method} ·{" "}
+                    {formatDateTimeShort(p.paid_at)}
+                    {p.note ? ` · ${p.note}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ClientProgramPanel({
+  workspaceId,
   clientId,
   templates,
   assignments,
   onChanged,
 }: {
+  workspaceId: number;
   clientId: number;
   templates: WorkoutTemplate[];
   assignments: Assignment[];
@@ -3192,6 +9965,20 @@ function ClientProgramPanel({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [goals, setGoals] = useState<ClientGoal[]>([]);
+
+  useEffect(() => {
+    listClientGoals(workspaceId, clientId)
+      .then((rows) => setGoals(Array.isArray(rows) ? rows : []))
+      .catch(() => {});
+  }, [workspaceId, clientId, assignments.length]);
+
+  const activeGoals = goals.filter((g) => g.status === "active");
+  const focusNames = activeGoals
+    .map((g) => g.exercise_name?.toLowerCase())
+    .filter(Boolean) as string[];
+  const templateMatchesGoal = (t: WorkoutTemplate) =>
+    (t.blocks ?? []).some((b) => focusNames.includes(b.exercise_name.toLowerCase()));
 
   function startEdit(a: Assignment) {
     setEditingId(a.id);
@@ -3229,7 +10016,11 @@ function ClientProgramPanel({
       if (editingId !== null) {
         await updateAssignment(editingId, payload);
       } else {
-        await createAssignment({ client_id: clientId, ...payload });
+        await createAssignment({
+          client_id: clientId,
+          workspace_id: workspaceId > 0 ? workspaceId : undefined,
+          ...payload,
+        });
       }
       setEditingId(null);
       setNotes("");
@@ -3243,6 +10034,27 @@ function ClientProgramPanel({
 
   return (
     <div className="client-program-panel">
+      {activeGoals.length > 0 && (
+        <div className="card goal-focus-card">
+          <h3 className="section-title">Client goals to program for</h3>
+          <div className="goals-list">
+            {activeGoals.map((g) => (
+              <GoalProgressView key={g.id} goal={g} />
+            ))}
+          </div>
+          {focusNames.length > 0 && (
+            <p className="muted small">
+              Focus exercises:{" "}
+              {activeGoals
+                .filter((g) => g.exercise_name)
+                .map((g) => g.exercise_name)
+                .filter((v, i, arr) => arr.indexOf(v) === i)
+                .join(", ")}
+              {" "}— templates marked ★ include a goal exercise.
+            </p>
+          )}
+        </div>
+      )}
       <form className="card assignment-form" onSubmit={(e) => void addAssignment(e)}>
         <h3 className="section-title">{editingId !== null ? "Edit assignment" : "Assign a workout"}</h3>
         <div className="assignment-form-grid">
@@ -3252,7 +10064,7 @@ function ClientProgramPanel({
               <option value="">Choose template…</option>
               {templates.map((t) => (
                 <option key={t.id} value={t.id}>
-                  {t.name}{t.is_builtin ? " (starter)" : ""}
+                  {templateMatchesGoal(t) ? "★ " : ""}{t.name}{t.is_builtin ? " (starter)" : ""}
                 </option>
               ))}
             </select>
@@ -3345,24 +10157,48 @@ function ClientProgramPanel({
 }
 
 type EditableTemplateBlock = {
+  exercise_id: number | null;
   exercise_name: string;
   default_sets: number;
   block_type: "strength" | "conditioning";
+  target_reps: string;
+  rest_sec: string;
+  target_weight: string;
+  notes: string;
+  superset_group: string;
 };
 
-function TrainerProgramsScreen() {
+function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
   const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [designClient, setDesignClient] = useState<RosterClient | null>(null);
+  const [clientSelectMode, setClientSelectMode] = useState<
+    { mode: "new" } | { mode: "customize"; template: WorkoutTemplate } | null
+  >(null);
+  const [clientGoals, setClientGoals] = useState<ClientGoal[]>([]);
+  const [clientNotes, setClientNotes] = useState<ClientNote[]>([]);
+  const [clientSessions, setClientSessions] = useState<SessionSummary[]>([]);
+  const [contextLoading, setContextLoading] = useState(false);
+
   const [editingId, setEditingId] = useState<number | "new" | null>(null);
   const [name, setName] = useState("");
   const [goal, setGoal] = useState<Goal>("custom");
+  const [description, setDescription] = useState("");
+  const [durationMin, setDurationMin] = useState("");
+  const [level, setLevel] = useState("");
+  const [tags, setTags] = useState("");
   const [blocks, setBlocks] = useState<EditableTemplateBlock[]>([]);
   const [saving, setSaving] = useState(false);
 
+  const [pickerIdx, setPickerIdx] = useState<number | null>(null);
+  const [previewTemplate, setPreviewTemplate] = useState<WorkoutTemplate | null>(null);
+  const [assignTemplate, setAssignTemplate] = useState<WorkoutTemplate | null>(null);
+
   const load = useCallback(async () => {
     try {
-      const list = await listTemplates();
+      const list = await listTemplates(workspaceId > 0 ? { workspace_id: workspaceId } : {});
       setTemplates(Array.isArray(list) ? list : []);
       setError(null);
     } catch (err) {
@@ -3370,32 +10206,148 @@ function TrainerProgramsScreen() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [workspaceId]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
+  useEffect(() => {
+    if (!designClient || editingId === null) {
+      setClientGoals([]);
+      setClientNotes([]);
+      setClientSessions([]);
+      return;
+    }
+    let cancelled = false;
+    setContextLoading(true);
+    Promise.all([
+      listClientGoals(workspaceId, designClient.id).catch(() => []),
+      listClientNotes(workspaceId, designClient.id).catch(() => []),
+      listSessions({ user_id: designClient.id }).catch(() => []),
+    ])
+      .then(([goals, notes, sessions]) => {
+        if (cancelled) return;
+        setClientGoals(Array.isArray(goals) ? goals.filter((g) => g.status === "active") : []);
+        setClientNotes(Array.isArray(notes) ? notes.slice(0, 4) : []);
+        setClientSessions(Array.isArray(sessions) ? sessions.slice(0, 5) : []);
+      })
+      .finally(() => {
+        if (!cancelled) setContextLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [designClient, editingId, workspaceId]);
+
   const custom = templates.filter((t) => !t.is_builtin);
 
+  function emptyBlock(): EditableTemplateBlock {
+    return {
+      exercise_id: null,
+      exercise_name: "",
+      default_sets: 3,
+      block_type: "strength",
+      target_reps: "",
+      rest_sec: "",
+      target_weight: "",
+      notes: "",
+      superset_group: "",
+    };
+  }
+
   function startNew() {
+    setDesignClient(null);
     setEditingId("new");
     setName("");
     setGoal("custom");
-    setBlocks([{ exercise_name: "", default_sets: 3, block_type: "strength" }]);
+    setDescription("");
+    setDurationMin("");
+    setLevel("");
+    setTags("");
+    setBlocks([emptyBlock()]);
+    setError(null);
+    setMessage(null);
   }
 
   function startEdit(t: WorkoutTemplate) {
+    setDesignClient(null);
     setEditingId(t.id);
     setName(t.name);
     setGoal(t.goal);
+    setDescription(t.description ?? "");
+    setDurationMin(t.duration_min != null ? String(t.duration_min) : "");
+    setLevel(t.level ?? "");
+    setTags(t.tags ?? "");
     setBlocks(
       (t.blocks ?? []).map((b) => ({
+        exercise_id: b.exercise_id,
         exercise_name: b.exercise_name,
         default_sets: b.default_sets,
         block_type: b.block_type === "conditioning" ? "conditioning" : "strength",
+        target_reps: b.target_reps ?? "",
+        rest_sec: b.rest_sec != null ? String(b.rest_sec) : "",
+        target_weight: b.target_weight ?? "",
+        notes: b.notes ?? "",
+        superset_group: b.superset_group != null ? String(b.superset_group) : "",
       })),
     );
+    setError(null);
+    setMessage(null);
+  }
+
+  function prefillFromTemplate(t: WorkoutTemplate, client: RosterClient) {
+    setDesignClient(client);
+    setEditingId("new");
+    setName(`${t.name} — ${client.name}`);
+    setGoal(t.goal);
+    setDescription(t.description ?? "");
+    setDurationMin(t.duration_min != null ? String(t.duration_min) : "");
+    setLevel(t.level ?? "");
+    setTags(t.tags ?? "");
+    setBlocks(
+      (t.blocks ?? []).map((b) => ({
+        exercise_id: b.exercise_id,
+        exercise_name: b.exercise_name,
+        default_sets: b.default_sets,
+        block_type: b.block_type === "conditioning" ? "conditioning" : "strength",
+        target_reps: b.target_reps ?? "",
+        rest_sec: b.rest_sec != null ? String(b.rest_sec) : "",
+        target_weight: b.target_weight ?? "",
+        notes: b.notes ?? "",
+        superset_group: b.superset_group != null ? String(b.superset_group) : "",
+      })),
+    );
+    setError(null);
+    setMessage(null);
+  }
+
+  function startDesignForClient(client: RosterClient, template?: WorkoutTemplate) {
+    setClientSelectMode(null);
+    if (template) {
+      prefillFromTemplate(template, client);
+      return;
+    }
+    setDesignClient(client);
+    setEditingId("new");
+    setName(`${client.name} — Custom template`);
+    setGoal("custom");
+    setDescription("");
+    setDurationMin("");
+    setLevel("");
+    setTags("");
+    setBlocks([emptyBlock()]);
+    setError(null);
+    setMessage(null);
+  }
+
+  function addGoalExercise(name: string) {
+    setBlocks((cur) => {
+      if (cur.some((b) => b.exercise_name.toLowerCase() === name.toLowerCase())) return cur;
+      const fresh = emptyBlock();
+      fresh.exercise_name = name;
+      return [...cur.filter((b) => b.exercise_name.trim()), fresh];
+    });
   }
 
   function updateBlock(idx: number, patch: Partial<EditableTemplateBlock>) {
@@ -3412,26 +10364,56 @@ function TrainerProgramsScreen() {
     });
   }
 
+  function templatePayload() {
+    return {
+      name: name.trim(),
+      goal,
+      description: description.trim(),
+      duration_min: durationMin.trim() ? Math.max(0, Math.round(Number(durationMin))) : undefined,
+      level,
+      tags: tags.trim(),
+      blocks: blocks
+        .filter((b) => b.exercise_name.trim())
+        .map((b) => ({
+          ...(b.exercise_id != null ? { exercise_id: b.exercise_id } : {}),
+          exercise_name: b.exercise_name.trim(),
+          default_sets: Math.max(0, Number(b.default_sets) || 0),
+          block_type: b.block_type,
+          target_reps: b.target_reps.trim(),
+          ...(b.rest_sec.trim() ? { rest_sec: Math.max(0, Math.round(Number(b.rest_sec) || 0)) } : {}),
+          target_weight: b.target_weight.trim(),
+          notes: b.notes.trim(),
+          ...(b.superset_group.trim() ? { superset_group: Math.max(1, Math.round(Number(b.superset_group) || 1)) } : {}),
+        })),
+    };
+  }
+
   async function save(e: FormEvent) {
     e.preventDefault();
     if (!name.trim() || editingId === null) return;
     setSaving(true);
     setError(null);
+    setMessage(null);
     try {
-      const payload = {
-        name: name.trim(),
-        goal,
-        blocks: blocks
-          .filter((b) => b.exercise_name.trim())
-          .map((b) => ({
-            exercise_name: b.exercise_name.trim(),
-            default_sets: Math.max(0, Number(b.default_sets) || 0),
-            block_type: b.block_type,
-          })),
-      };
-      if (editingId === "new") await createTemplate(payload);
-      else await updateTemplate(editingId, payload);
+      const payload = templatePayload();
+      if (designClient) {
+        await createTemplate({
+          ...payload,
+          workspace_id: workspaceId > 0 ? workspaceId : undefined,
+        });
+        setMessage(`Saved new template copy for ${designClient.name}.`);
+      } else if (editingId === "new") {
+        await createTemplate({
+          ...payload,
+          workspace_id: workspaceId > 0 ? workspaceId : undefined,
+        });
+        setMessage("Template created.");
+      } else {
+        await updateTemplate(editingId, payload);
+        setMessage("Template updated.");
+      }
       setEditingId(null);
+      setDesignClient(null);
       await load();
     } catch (err) {
       setError(err);
@@ -3440,93 +10422,130 @@ function TrainerProgramsScreen() {
     }
   }
 
+  async function cloneTemplate(t: WorkoutTemplate) {
+    setError(null);
+    setMessage(null);
+    try {
+      await createTemplate({
+        name: `${t.name} (copy)`,
+        goal: t.goal,
+        description: t.description,
+        duration_min: t.duration_min ?? undefined,
+        level: t.level,
+        tags: t.tags,
+        workspace_id: workspaceId > 0 ? workspaceId : undefined,
+        blocks: (t.blocks ?? []).map((b) => ({
+          ...(b.exercise_id != null ? { exercise_id: b.exercise_id } : {}),
+          exercise_name: b.exercise_name,
+          muscle_group: b.muscle_group ?? undefined,
+          block_type: b.block_type === "conditioning" ? "conditioning" : "strength",
+          default_sets: b.default_sets,
+          target_reps: b.target_reps,
+          ...(b.rest_sec != null ? { rest_sec: b.rest_sec } : {}),
+          target_weight: b.target_weight,
+          notes: b.notes,
+          ...(b.superset_group != null ? { superset_group: b.superset_group } : {}),
+        })),
+      });
+      setMessage(`Duplicated "${t.name}".`);
+      await load();
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  async function archiveTemplate(t: WorkoutTemplate) {
+    if (!window.confirm("Archive template " + t.name + "?")) return;
+    setError(null);
+    try {
+      await deleteTemplate(t.id);
+      await load();
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  const blockSummary = (t: WorkoutTemplate) => {
+    const totalSets = (t.blocks ?? []).reduce((sum, b) => sum + (b.default_sets || 0), 0);
+    return `${(t.blocks ?? []).length} exercise${(t.blocks ?? []).length === 1 ? "" : "s"} · ${totalSets} set${totalSets === 1 ? "" : "s"}`;
+  };
+
   return (
-    <section className="screen">
+    <section className="screen trainer-programs-screen">
       <div className="trainer-client-head">
         <h2 className="screen-title">Programs</h2>
-        <button type="button" className="btn primary" onClick={startNew}>
-          + New template
-        </button>
+        <div className="coach-link-actions">
+          <button type="button" className="btn" onClick={() => setClientSelectMode({ mode: "new" })}>
+            Design for client
+          </button>
+          <button type="button" className="btn primary" onClick={startNew}>
+            + New template
+          </button>
+        </div>
       </div>
       {error !== null && <p className="error-text">{errorMessage(error)}</p>}
-      {editingId !== null && (
-        <form className="card template-editor" onSubmit={(e) => void save(e)}>
-          <h3 className="section-title">{editingId === "new" ? "New Template" : "Edit Template"}</h3>
-          <div className="assignment-form-grid">
-            <label className="small">
-              Name
-              <input className="input" value={name} onChange={(e) => setName(e.target.value)} required />
-            </label>
-            <label className="small">
-              Goal
-              <select className="input" value={goal} onChange={(e) => setGoal(e.target.value as Goal)}>
-                {GOALS.map((g) => (
-                  <option key={g} value={g}>{GOAL_LABELS[g]}</option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <ul className="template-editor-blocks">
-            {blocks.map((b, idx) => (
-              <li key={idx}>
-                <input
-                  className="input"
-                  placeholder="Exercise name"
-                  value={b.exercise_name}
-                  onChange={(e) => updateBlock(idx, { exercise_name: e.target.value })}
-                />
-                <input
-                  className="input"
-                  type="number"
-                  min={0}
-                  max={50}
-                  value={b.default_sets}
-                  onChange={(e) => updateBlock(idx, { default_sets: Number(e.target.value) })}
-                  aria-label="Default sets"
-                />
-                <select
-                  className="input"
-                  value={b.block_type}
-                  onChange={(e) => updateBlock(idx, { block_type: e.target.value as "strength" | "conditioning" })}
-                >
-                  <option value="strength">Strength</option>
-                  <option value="conditioning">Conditioning</option>
-                </select>
-                <button type="button" className="btn icon" onClick={() => moveBlock(idx, -1)} aria-label="Move up">↑</button>
-                <button type="button" className="btn icon" onClick={() => moveBlock(idx, 1)} aria-label="Move down">↓</button>
-                <button type="button" className="btn icon" onClick={() => setBlocks((cur) => cur.filter((_, i) => i !== idx))} aria-label="Remove">✕</button>
-              </li>
-            ))}
-          </ul>
-          <div className="survey-actions">
-            <button
-              type="button"
-              className="btn small"
-              onClick={() => setBlocks((cur) => [...cur, { exercise_name: "", default_sets: 3, block_type: "strength" }])}
-            >
-              + Add exercise
-            </button>
-            <button type="submit" className="btn primary" disabled={saving}>
-              {saving ? "Saving…" : "Save template"}
-            </button>
-            <button type="button" className="btn" onClick={() => setEditingId(null)}>
-              Cancel
-            </button>
-          </div>
-        </form>
-      )}
+      {message && <p className="auth-ok">{message}</p>}
+
       {loading && <p className="muted">Loading templates…</p>}
-      <ul className="template-grid">
+      <ul className="program-grid">
         {custom.map((t) => (
-          <li key={t.id} className="card template-card">
-            <div className="template-card-head">
-              <strong>{t.name}</strong>
-              <span className="badge">{GOAL_LABELS[t.goal] ?? t.goal}</span>
+          <li key={t.id} className="card program-card">
+            <div className="program-card-head">
+              <div>
+                <strong>{t.name}</strong>
+                <div className="program-card-badges">
+                  <span className="badge">{GOAL_LABELS[t.goal] ?? t.goal}</span>
+                  {t.level && <span className="badge">{capitalize(t.level)}</span>}
+                  {t.duration_min != null && t.duration_min > 0 && (
+                    <span className="badge">{t.duration_min} min</span>
+                  )}
+                  {t.assigned_count > 0 && (
+                    <span className="badge reviewed-badge">Assigned to {t.assigned_count}</span>
+                  )}
+                </div>
+              </div>
+              <RowMenu label="Template actions">
+                <button type="button" className="row-menu-item" onClick={() => setPreviewTemplate(t)}>
+                  Preview
+                </button>
+                <button type="button" className="row-menu-item" onClick={() => void cloneTemplate(t)}>
+                  Duplicate
+                </button>
+                <button
+                  type="button"
+                  className="row-menu-item"
+                  onClick={() => setClientSelectMode({ mode: "customize", template: t })}
+                >
+                  Customize for client
+                </button>
+                <button
+                  type="button"
+                  className="row-menu-item danger"
+                  onClick={() => void archiveTemplate(t)}
+                >
+                  Archive
+                </button>
+              </RowMenu>
             </div>
+            {t.description && <p className="small program-card-desc">{t.description}</p>}
+            <p className="muted small">{blockSummary(t)}</p>
+            {t.tags && (
+              <div className="exercise-detail-tags">
+                {t.tags.split(",").map((tag) => tag.trim()).filter(Boolean).map((tag) => (
+                  <span key={tag} className="badge">{tag}</span>
+                ))}
+              </div>
+            )}
             <ul className="template-exercises">
               {(t.blocks ?? []).map((b) => (
                 <li key={b.id}>
-                  {b.exercise_name} <span className="muted small">×{b.default_sets}</span>
+                  <span>
+                    {b.exercise_name} <span className="muted small">×{b.default_sets}</span>
+                    {b.target_reps && <span className="muted small"> · {b.target_reps} reps</span>}
+                    {b.target_weight && <span className="muted small"> · {b.target_weight}</span>}
+                    {b.rest_sec != null && b.rest_sec > 0 && <span className="muted small"> · {b.rest_sec}s rest</span>}
+                  </span>
+                  {b.superset_group != null && <span className="badge">SS {b.superset_group}</span>}
                 </li>
               ))}
             </ul>
@@ -3534,16 +10553,11 @@ function TrainerProgramsScreen() {
               <button type="button" className="btn small" onClick={() => startEdit(t)}>
                 Edit
               </button>
-              <button
-                type="button"
-                className="btn small danger-outline"
-                onClick={async () => {
-                  if (!window.confirm("Archive template " + t.name + "?")) return;
-                  await deleteTemplate(t.id);
-                  await load();
-                }}
-              >
-                Delete
+              <button type="button" className="btn small" onClick={() => setAssignTemplate(t)}>
+                Assign
+              </button>
+              <button type="button" className="btn small" onClick={() => setPreviewTemplate(t)}>
+                Preview
               </button>
             </div>
           </li>
@@ -3552,53 +10566,845 @@ function TrainerProgramsScreen() {
       {!loading && custom.length === 0 && (
         <p className="muted">No custom templates yet. Create one to assign to clients.</p>
       )}
+
+      {editingId !== null && (
+        <div className="modal-backdrop" role="presentation">
+          <div
+            className="card modal program-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingId === "new" ? "New template" : "Edit template"}
+          >
+            <div className="modal-head">
+              <h3>
+                {designClient
+                  ? `Design for ${designClient.name}`
+                  : editingId === "new"
+                    ? "New template"
+                    : "Edit template"}
+              </h3>
+              <button
+                type="button"
+                className="btn icon"
+                onClick={() => {
+                  setEditingId(null);
+                  setDesignClient(null);
+                }}
+                aria-label="Close template editor"
+              >
+                ✕
+              </button>
+            </div>
+            {designClient && (
+              <div className="program-client-context card">
+                <div className="program-card-head">
+                  <strong>Client context · {designClient.name}</strong>
+                  {contextLoading && <span className="muted small">Loading…</span>}
+                </div>
+                <div className="program-context-section">
+                  <h4 className="section-title">Active goals</h4>
+                  {clientGoals.length === 0 ? (
+                    <p className="muted small">No active goals.</p>
+                  ) : (
+                    <ul className="program-context-list small">
+                      {clientGoals.map((g) => (
+                        <li key={g.id}>
+                          <span>
+                            <strong>{g.title}</strong>
+                            {g.exercise_name ? ` · ${g.exercise_name}` : ""}
+                            {g.current_value != null || g.target_value != null
+                              ? ` · ${g.current_value ?? "—"} / ${g.target_value ?? "—"} ${g.unit ?? ""}`
+                              : ""}
+                            {g.progress_percent != null ? ` (${g.progress_percent}%)` : ""}
+                          </span>
+                          {g.exercise_name && (
+                            <button
+                              type="button"
+                              className="btn small"
+                              onClick={() => addGoalExercise(g.exercise_name as string)}
+                            >
+                              + Add
+                            </button>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                {clientNotes.length > 0 && (
+                  <div className="program-context-section">
+                    <h4 className="section-title">Recent coach notes</h4>
+                    <ul className="program-context-list small">
+                      {clientNotes.map((n) => (
+                        <li key={n.id}>
+                          <span className="muted">{formatShortDate(n.created_at.slice(0, 10))}</span>{" "}
+                          {n.body}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {clientSessions.length > 0 && (
+                  <div className="program-context-section">
+                    <h4 className="section-title">Recent sessions</h4>
+                    <ul className="program-context-list small">
+                      {clientSessions.map((s) => (
+                        <li key={s.id}>
+                          <span>{s.title}</span>
+                          <span className="muted">{formatShortDate(s.session_date)}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+            <form className="assignment-form" onSubmit={(e) => void save(e)}>
+              <div className="exercise-form-grid">
+                <label className="small">
+                  Name
+                  <input className="input" value={name} onChange={(e) => setName(e.target.value)} required />
+                </label>
+                <label className="small">
+                  Goal
+                  <select className="input" value={goal} onChange={(e) => setGoal(e.target.value as Goal)}>
+                    {GOALS.map((g) => (
+                      <option key={g} value={g}>{GOAL_LABELS[g]}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="small">
+                  Level
+                  <select className="input" value={level} onChange={(e) => setLevel(e.target.value)}>
+                    <option value="">Any level</option>
+                    <option value="beginner">Beginner</option>
+                    <option value="intermediate">Intermediate</option>
+                    <option value="advanced">Advanced</option>
+                  </select>
+                </label>
+                <label className="small">
+                  Duration (minutes)
+                  <input
+                    className="input"
+                    type="number"
+                    min={0}
+                    max={1440}
+                    value={durationMin}
+                    onChange={(e) => setDurationMin(e.target.value)}
+                    placeholder="e.g. 60"
+                  />
+                </label>
+                <label className="small wide">
+                  Tags (comma-separated)
+                  <input
+                    className="input"
+                    value={tags}
+                    onChange={(e) => setTags(e.target.value)}
+                    placeholder="e.g. hypertrophy, upper body, 4 weeks"
+                  />
+                </label>
+                <label className="small wide">
+                  Description
+                  <textarea
+                    className="input exercise-textarea"
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    placeholder="What is this template for?"
+                  />
+                </label>
+              </div>
+
+              <div className="program-block-editor">
+                {blocks.map((b, idx) => (
+                  <div key={idx} className="program-block-card">
+                    <div className="program-block-exercise">
+                      <button
+                        type="button"
+                        className="btn small"
+                        onClick={() => setPickerIdx(idx)}
+                      >
+                        {b.exercise_name || "Choose exercise"}
+                      </button>
+                      {b.exercise_name && (
+                        <button
+                          type="button"
+                          className="btn icon"
+                          onClick={() => updateBlock(idx, { exercise_id: null, exercise_name: "" })}
+                          aria-label="Clear exercise"
+                        >
+                          ✕
+                        </button>
+                      )}
+                      <span className="muted small">#{idx + 1}</span>
+                      <span className="program-block-move">
+                        <button type="button" className="btn icon" onClick={() => moveBlock(idx, -1)} aria-label="Move up">↑</button>
+                        <button type="button" className="btn icon" onClick={() => moveBlock(idx, 1)} aria-label="Move down">↓</button>
+                        <button
+                          type="button"
+                          className="btn icon"
+                          onClick={() => setBlocks((cur) => cur.filter((_, i) => i !== idx))}
+                          aria-label="Remove exercise"
+                        >
+                          ✕
+                        </button>
+                      </span>
+                    </div>
+                    <div className="program-block-fields">
+                      <label className="small">
+                        Sets
+                        <input
+                          className="input"
+                          type="number"
+                          min={0}
+                          max={50}
+                          value={b.default_sets}
+                          onChange={(e) => updateBlock(idx, { default_sets: Number(e.target.value) })}
+                          aria-label="Default sets"
+                        />
+                      </label>
+                      <label className="small">
+                        Type
+                        <select
+                          className="input"
+                          value={b.block_type}
+                          onChange={(e) => updateBlock(idx, { block_type: e.target.value as "strength" | "conditioning" })}
+                        >
+                          <option value="strength">Strength</option>
+                          <option value="conditioning">Conditioning</option>
+                        </select>
+                      </label>
+                      <label className="small">
+                        Target reps
+                        <input
+                          className="input"
+                          value={b.target_reps}
+                          onChange={(e) => updateBlock(idx, { target_reps: e.target.value })}
+                          placeholder="8-10"
+                        />
+                      </label>
+                      <label className="small">
+                        Rest (sec)
+                        <input
+                          className="input"
+                          type="number"
+                          min={0}
+                          max={7200}
+                          value={b.rest_sec}
+                          onChange={(e) => updateBlock(idx, { rest_sec: e.target.value })}
+                          placeholder="90"
+                        />
+                      </label>
+                      <label className="small">
+                        Target weight / RPE
+                        <input
+                          className="input"
+                          value={b.target_weight}
+                          onChange={(e) => updateBlock(idx, { target_weight: e.target.value })}
+                          placeholder="RPE 8 / 70% 1RM"
+                        />
+                      </label>
+                      <label className="small">
+                        Superset #
+                        <input
+                          className="input"
+                          type="number"
+                          min={1}
+                          max={20}
+                          value={b.superset_group}
+                          onChange={(e) => updateBlock(idx, { superset_group: e.target.value })}
+                          placeholder="—"
+                        />
+                      </label>
+                      <label className="small program-block-notes">
+                        Notes / cues
+                        <input
+                          className="input"
+                          value={b.notes}
+                          onChange={(e) => updateBlock(idx, { notes: e.target.value })}
+                          placeholder="Tempo or coaching cue"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="survey-actions">
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => setBlocks((cur) => [...cur, emptyBlock()])}
+                >
+                  + Add exercise
+                </button>
+                <button type="submit" className="btn primary" disabled={saving}>
+                  {saving ? "Saving…" : "Save template"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setEditingId(null);
+                    setDesignClient(null);
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {clientSelectMode !== null && (
+        <ProgramClientSelectModal
+          workspaceId={workspaceId}
+          title={clientSelectMode.mode === "new" ? "Design a template for a client" : `Customize “${clientSelectMode.template.name}” for a client`}
+          onClose={() => setClientSelectMode(null)}
+          onSelect={(client) =>
+            startDesignForClient(
+              client,
+              clientSelectMode.mode === "customize" ? clientSelectMode.template : undefined,
+            )
+          }
+        />
+      )}
+
+      {pickerIdx !== null && (
+        <ProgramExercisePicker
+          onPick={(ex) => {
+            updateBlock(pickerIdx, { exercise_id: ex.id, exercise_name: ex.name });
+            setPickerIdx(null);
+          }}
+          onClose={() => setPickerIdx(null)}
+        />
+      )}
+
+      {previewTemplate && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setPreviewTemplate(null)}>
+          <div
+            className="card modal program-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Preview ${previewTemplate.name}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <h3>{previewTemplate.name}</h3>
+              <button type="button" className="btn icon" onClick={() => setPreviewTemplate(null)} aria-label="Close preview">
+                ✕
+              </button>
+            </div>
+            <div className="exercise-detail-tags">
+              <span className="badge">{GOAL_LABELS[previewTemplate.goal] ?? previewTemplate.goal}</span>
+              {previewTemplate.level && <span className="badge">{capitalize(previewTemplate.level)}</span>}
+              {previewTemplate.duration_min != null && previewTemplate.duration_min > 0 && (
+                <span className="badge">{previewTemplate.duration_min} min</span>
+              )}
+            </div>
+            {previewTemplate.description && (
+              <p className="small exercise-multiline">{previewTemplate.description}</p>
+            )}
+            <div className="program-preview-blocks">
+              {(previewTemplate.blocks ?? []).map((b) => (
+                <div key={b.id} className="card program-preview-block">
+                  <div className="program-card-head">
+                    <strong>{b.exercise_name}</strong>
+                    <span className="muted small">
+                      {b.block_type === "conditioning" ? "Conditioning" : "Strength"}
+                    </span>
+                  </div>
+                  <div className="program-preview-meta small">
+                    <span>{b.default_sets} sets</span>
+                    {b.target_reps && <span>· {b.target_reps} reps</span>}
+                    {b.target_weight && <span>· {b.target_weight}</span>}
+                    {b.rest_sec != null && b.rest_sec > 0 && <span>· {b.rest_sec}s rest</span>}
+                    {b.superset_group != null && <span>· Superset {b.superset_group}</span>}
+                  </div>
+                  {b.notes && <p className="muted small" style={{ margin: "4px 0 0" }}>{b.notes}</p>}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {assignTemplate && (
+        <ProgramAssignModal
+          template={assignTemplate}
+          workspaceId={workspaceId}
+          onClose={() => setAssignTemplate(null)}
+          onAssigned={async () => {
+            setAssignTemplate(null);
+            setMessage(`Assigned "${assignTemplate.name}".`);
+            await load();
+          }}
+        />
+      )}
     </section>
   );
 }
 
-function SettingsModal({
+function ProgramClientSelectModal({
+  workspaceId,
+  title,
+  onClose,
+  onSelect,
+}: {
+  workspaceId: number;
+  title: string;
+  onClose: () => void;
+  onSelect: (client: RosterClient) => void;
+}) {
+  const [clients, setClients] = useState<RosterClient[]>([]);
+  const [error, setError] = useState<unknown>(null);
+  useEffect(() => {
+    getWorkspaceClients(workspaceId)
+      .then((rows) => setClients((Array.isArray(rows) ? rows : []).filter((c) => c.status === "active")))
+      .catch(setError);
+  }, [workspaceId]);
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className="modal-backdrop program-picker-backdrop" role="presentation" onClick={onClose}>
+      <div
+        className="card modal exercise-modal program-picker-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-head">
+          <h3>{title}</h3>
+          <button type="button" className="btn icon" onClick={onClose} aria-label="Close client picker">
+            ✕
+          </button>
+        </div>
+        {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+        {clients.length === 0 && error === null && <p className="muted small">No active clients in this workspace.</p>}
+        <ul className="program-picker-list">
+          {clients.map((c) => (
+            <li key={c.id}>
+              <button type="button" className="program-picker-item" onClick={() => onSelect(c)}>
+                <span>
+                  <strong>{c.name}</strong>
+                  <span className="muted small block">{c.email}</span>
+                </span>
+                <span className="badge">{c.status}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
+function ProgramExercisePicker({
+  onPick,
+  onClose,
+}: {
+  onPick: (ex: Exercise) => void;
+  onClose: () => void;
+}) {
+  const [queryText, setQueryText] = useState("");
+  const [results, setResults] = useState<Exercise[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    const timer = window.setTimeout(() => {
+      listExercises({ q: queryText.trim() || undefined })
+        .then((list) => {
+          if (!cancelled) setResults((Array.isArray(list) ? list : []).slice(0, 60));
+        })
+        .catch(() => {
+          if (!cancelled) setResults([]);
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [queryText]);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  return (
+    <div className="modal-backdrop program-picker-backdrop" role="presentation" onClick={onClose}>
+      <div
+        className="card modal exercise-modal program-picker-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Choose exercise"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-head">
+          <h3>Choose exercise</h3>
+          <button type="button" className="btn icon" onClick={onClose} aria-label="Close exercise picker">
+            ✕
+          </button>
+        </div>
+        <input
+          className="input"
+          placeholder="Search name, keyword, cue or description…"
+          value={queryText}
+          onChange={(e) => setQueryText(e.target.value)}
+          autoFocus
+          aria-label="Search exercises"
+        />
+        {loading && <p className="muted small">Searching…</p>}
+        <ul className="program-picker-list">
+          {results.map((ex) => (
+            <li key={ex.id}>
+              <button type="button" className="program-picker-item" onClick={() => onPick(ex)}>
+                <span>
+                  <strong>{ex.name}</strong>
+                  {ex.equipment && <span className="muted small"> · {capitalize(ex.equipment)}</span>}
+                  {ex.description && <span className="muted small block"> {ex.description}</span>}
+                </span>
+                <span className="badge muscle">{capitalize(ex.muscle_group)}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+        {!loading && results.length === 0 && <p className="muted small">No exercises match.</p>}
+      </div>
+    </div>
+  );
+}
+
+function ProgramAssignModal({
+  template,
+  workspaceId,
+  onClose,
+  onAssigned,
+}: {
+  template: WorkoutTemplate;
+  workspaceId: number;
+  onClose: () => void;
+  onAssigned: () => Promise<void>;
+}) {
+  const [clients, setClients] = useState<RosterClient[]>([]);
+  const [selected, setSelected] = useState<number[]>([]);
+  const [mode, setMode] = useState<"date" | "weekday">("date");
+  const [date, setDate] = useState(todayIso());
+  const [weekday, setWeekday] = useState(0);
+  const [startDate, setStartDate] = useState(todayIso());
+  const [endDate, setEndDate] = useState(shiftIsoDate(todayIso(), 27));
+  const [notes, setNotes] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+
+  useEffect(() => {
+    getWorkspaceClients(workspaceId)
+      .then((rows) => setClients((Array.isArray(rows) ? rows : []).filter((c) => c.status === "active")))
+      .catch(setError);
+  }, [workspaceId]);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  function toggleClient(id: number) {
+    setSelected((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+  }
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (selected.length === 0) {
+      setError(new Error("Select at least one client."));
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      for (const clientId of selected) {
+        await createAssignment({
+          client_id: clientId,
+          template_id: template.id,
+          workspace_id: workspaceId > 0 ? workspaceId : undefined,
+          scheduled_date: mode === "date" ? date : undefined,
+          day_of_week: mode === "weekday" ? weekday : undefined,
+          start_date: mode === "weekday" ? startDate : undefined,
+          end_date: mode === "weekday" ? endDate : undefined,
+          notes: notes.trim() || undefined,
+        });
+      }
+      await onAssigned();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation" onClick={onClose}>
+      <div
+        className="card modal exercise-modal program-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Assign ${template.name}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-head">
+          <h3>Assign “{template.name}”</h3>
+          <button type="button" className="btn icon" onClick={onClose} aria-label="Close assign">
+            ✕
+          </button>
+        </div>
+        <form className="assignment-form" onSubmit={(e) => void submit(e)}>
+          <div>
+            <h4 className="invite-subhead">Clients</h4>
+            {clients.length === 0 ? (
+              <p className="muted small">No active clients in this workspace.</p>
+            ) : (
+              <div className="program-client-picker">
+                {clients.map((c) => (
+                  <label key={c.id} className="small checkbox-field">
+                    <input
+                      type="checkbox"
+                      className="checkbox"
+                      checked={selected.includes(c.id)}
+                      onChange={() => toggleClient(c.id)}
+                    />
+                    {c.name}
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="exercise-form-grid">
+            <label className="small">
+              Schedule
+              <select className="input" value={mode} onChange={(e) => setMode(e.target.value as "date" | "weekday")}>
+                <option value="date">Specific date</option>
+                <option value="weekday">Repeats weekly</option>
+              </select>
+            </label>
+            {mode === "date" ? (
+              <label className="small">
+                Date
+                <input className="input" type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+              </label>
+            ) : (
+              <>
+                <label className="small">
+                  Weekday
+                  <select className="input" value={weekday} onChange={(e) => setWeekday(Number(e.target.value))}>
+                    {["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"].map((d, i) => (
+                      <option key={d} value={i}>{d}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="small">
+                  Start date
+                  <input className="input" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+                </label>
+                <label className="small">
+                  End date
+                  <input className="input" type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+                </label>
+              </>
+            )}
+            <label className="small wide">
+              Notes (optional)
+              <input className="input" value={notes} onChange={(e) => setNotes(e.target.value)} />
+            </label>
+          </div>
+          {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+          <div className="survey-actions">
+            <button type="submit" className="btn primary" disabled={saving || selected.length === 0}>
+              {saving ? "Assigning…" : `Assign to ${selected.length || 0} client${selected.length === 1 ? "" : "s"}`}
+            </button>
+            <button type="button" className="btn" onClick={onClose}>Cancel</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+const THEME_OPTIONS: { id: ThemeName; label: string; description: string }[] = [
+  { id: "slate", label: "Slate", description: "Clean light" },
+  { id: "warm", label: "Warm", description: "Soft neutral" },
+  { id: "nord", label: "Nordic", description: "Muted cool" },
+  { id: "rose", label: "Rosé Pine", description: "Rosy light" },
+  { id: "everforest", label: "Everforest", description: "Earthy light" },
+  { id: "dark", label: "Dark", description: "Comfortable dark" },
+  { id: "catppuccin", label: "Catppuccin", description: "Pastel mocha" },
+  { id: "tokyo", label: "Tokyo Night", description: "Deep blue dark" },
+];
+
+function SettingsScreen({
   defaultUnit,
   defaultRest,
   warnMinutes,
-  isTrainer,
+  activeWorkspace,
+  canSetBookingPolicy,
+  trainerId,
+  timezone,
+  onTimezone,
+  theme,
+  onTheme,
+  onRefreshWorkspaces,
   onUnit,
   onRest,
   onWarn,
-  onEnableTrainer,
-  onDisableTrainer,
-  onClose,
 }: {
   defaultUnit: WeightUnit;
   defaultRest: number;
   warnMinutes: number;
-  isTrainer: boolean;
+  activeWorkspace: WorkspaceSummary | null;
+  canSetBookingPolicy: boolean;
+  trainerId: number;
+  timezone: string;
+  onTimezone: (timezone: string) => void;
+  theme: ThemeName;
+  onTheme: (theme: ThemeName) => void;
+  onRefreshWorkspaces: () => Promise<WorkspaceSummary[]>;
   onUnit: (u: WeightUnit) => void;
   onRest: (s: number) => void;
   onWarn: (m: number) => void;
-  onEnableTrainer: () => Promise<void>;
-  onDisableTrainer: () => Promise<void>;
-  onClose: () => void;
 }) {
-  const [enablingTrainer, setEnablingTrainer] = useState(false);
-  const [trainerError, setTrainerError] = useState<unknown>(null);
+  const [workspaceError, setWorkspaceError] = useState<unknown>(null);
+  const [cancelCutoffHours, setCancelCutoffHours] = useState("24");
+  const [advanceBookingDays, setAdvanceBookingDays] = useState("365");
+  const [policyMsg, setPolicyMsg] = useState<string | null>(null);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [workingHours, setWorkingHours] = useState<AvailabilityRule[]>([]);
+  const [availDay, setAvailDay] = useState(0);
+  const [availStart, setAvailStart] = useState("09:00");
+  const [availEnd, setAvailEnd] = useState("17:00");
+  const [availSlotMinutes, setAvailSlotMinutes] = useState(60);
+  const [availCapacity, setAvailCapacity] = useState(4);
+  const [availBusy, setAvailBusy] = useState(false);
+  const [availMsg, setAvailMsg] = useState<string | null>(null);
+  const [availError, setAvailError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!canSetBookingPolicy) return;
+    getMyBookingPolicy()
+      .then((p) => {
+        setCancelCutoffHours(String(p.cancel_cutoff_hours));
+        setAdvanceBookingDays(String(p.advance_booking_days));
+      })
+      .catch(() => {});
+    listTrainerAvailability(trainerId)
+      .then((rules) => setWorkingHours(Array.isArray(rules) ? rules : []))
+      .catch(() => {});
+  }, [canSetBookingPolicy, trainerId]);
+  async function saveWorkingHours(e: FormEvent) {
+    e.preventDefault();
+    setAvailMsg(null);
+    setAvailError(null);
+    setAvailBusy(true);
+    try {
+      await createTrainerAvailability(trainerId, {
+        day_of_week: availDay,
+        start_time: availStart,
+        end_time: availEnd,
+        slot_minutes: availSlotMinutes,
+        capacity: availCapacity,
+      });
+      setWorkingHours(await listTrainerAvailability(trainerId));
+      setAvailMsg("Working hours saved.");
+      window.dispatchEvent(new Event("gymnote:availability-changed"));
+    } catch (err) {
+      setAvailError(errorMessage(err));
+    } finally {
+      setAvailBusy(false);
+    }
+  }
+  async function removeWorkingHours(rule: AvailabilityRule) {
+    setAvailMsg(null);
+    setAvailError(null);
+    try {
+      await deleteTrainerAvailability(trainerId, rule.id);
+      setWorkingHours(await listTrainerAvailability(trainerId));
+      setAvailMsg("Working hours removed.");
+      window.dispatchEvent(new Event("gymnote:availability-changed"));
+    } catch (err) {
+      setAvailError(errorMessage(err));
+    }
+  }
+  async function saveBookingPolicy(e: FormEvent) {
+    e.preventDefault();
+    setPolicyMsg(null);
+    setPolicyError(null);
+    const hours = Number(cancelCutoffHours);
+    if (!Number.isFinite(hours) || hours < 0 || hours > 336) {
+      setPolicyError("Enter 0–336 hours for the cancellation cutoff.");
+      return;
+    }
+    const days = Number(advanceBookingDays);
+    if (!Number.isFinite(days) || days < 0 || days > 365) {
+      setPolicyError("Enter 0–365 days for the advance booking window.");
+      return;
+    }
+    setPolicyBusy(true);
+    try {
+      const res = await updateMyBookingPolicy({
+        cancel_cutoff_hours: Math.round(hours),
+        advance_booking_days: Math.round(days),
+      });
+      setCancelCutoffHours(String(res.cancel_cutoff_hours));
+      setAdvanceBookingDays(String(res.advance_booking_days));
+      setPolicyMsg("Scheduling policy saved.");
+    } catch (err) {
+      setPolicyError(errorMessage(err));
+    } finally {
+      setPolicyBusy(false);
+    }
+  }
+  const [reviewScope, setReviewScope] = useState<WorkspaceSummary["review_scope"]>(
+    activeWorkspace?.review_scope ?? "all",
+  );
+  const [savingReviewScope, setSavingReviewScope] = useState(false);
 
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onClose]);
+    setReviewScope(activeWorkspace?.review_scope ?? "all");
+  }, [activeWorkspace?.id, activeWorkspace?.review_scope]);
 
+  async function changeReviewScope(scope: WorkspaceSummary["review_scope"]) {
+    if (!activeWorkspace) return;
+    setSavingReviewScope(true);
+    setWorkspaceError(null);
+    try {
+      await updateWorkspace(activeWorkspace.id, { review_scope: scope });
+      setReviewScope(scope);
+      await onRefreshWorkspaces();
+    } catch (err) {
+      setWorkspaceError(err);
+    } finally {
+      setSavingReviewScope(false);
+    }
+  }
   return (
-    <div className="wizard-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="card account-modal" role="dialog" aria-modal="true" aria-label="Settings">
-        <div className="account-top">
-          <h2>Settings</h2>
-          <button type="button" className="btn link" onClick={onClose} aria-label="Close settings">
-            ✕
-          </button>
-        </div>
+    <section className="screen settings-screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Settings</h2>
+      </div>
+      <div className="settings-page">
         <div className="settings-row">
           <span>Default weight unit</span>
           <div className="unit-toggle" role="group" aria-label="Default weight unit">
@@ -3641,37 +11447,203 @@ function SettingsModal({
             }}
           />
         </label>
-        <div className="settings-row">
-          <span>
-            Trainer mode
-            <br />
-            <span className="muted small">Coach clients and manage programs. Your own workout log stays available.</span>
-          </span>
-          <button
-            type="button"
-            className={"btn small" + (isTrainer ? "" : " primary")}
-            disabled={enablingTrainer}
-            onClick={async () => {
-              setEnablingTrainer(true);
-              setTrainerError(null);
-              try {
-                if (isTrainer) await onDisableTrainer();
-                else await onEnableTrainer();
-                onClose();
-              } catch (err) {
-                setTrainerError(err);
-              } finally {
-                setEnablingTrainer(false);
-              }
-            }}
+        <label className="settings-row">
+          <span>Timezone</span>
+          <select
+            className="input"
+            value={timezone}
+            onChange={(e) => onTimezone(e.target.value)}
+            aria-label="Timezone"
           >
-            {enablingTrainer ? "Saving…" : isTrainer ? "Disable" : "Enable"}
-          </button>
+            {!TIMEZONE_OPTIONS.includes(timezone) && (
+              <option value={timezone}>{timezone}</option>
+            )}
+            {TIMEZONE_OPTIONS.map((tz) => (
+              <option key={tz} value={tz}>
+                {tz}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="settings-row settings-theme-row">
+          <span>Color scheme</span>
+          <div className="theme-options" role="group" aria-label="Color scheme">
+            {THEME_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={"theme-option" + (theme === opt.id ? " active" : "")}
+                aria-pressed={theme === opt.id}
+                onClick={() => onTheme(opt.id)}
+              >
+                <span className={"theme-swatch theme-swatch-" + opt.id} aria-hidden="true">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+                <span className="theme-option-label">{opt.label}</span>
+                <span className="muted small">{opt.description}</span>
+              </button>
+            ))}
+          </div>
         </div>
-        {trainerError !== null && <p className="error-text">{errorMessage(trainerError)}</p>}
+        {activeWorkspace && activeWorkspace.kind !== "personal" && (
+          <div className="workspace-manage">
+            <p className="small">
+              Active: <strong>{activeWorkspace.name}</strong> ({activeWorkspace.kind})
+            </p>
+            <label className="settings-row">
+              <span>
+                Reviews include
+                <br />
+                <span className="muted small">Choose which client sessions appear in Needs review / Reviews.</span>
+              </span>
+              <select
+                className="input"
+                value={reviewScope}
+                disabled={savingReviewScope}
+                onChange={(e) => void changeReviewScope(e.target.value as WorkspaceSummary["review_scope"])}
+                aria-label="Reviews include"
+              >
+                <option value="all">All sessions</option>
+                <option value="coach_only">Only with trainer</option>
+                <option value="self_only">Only self-logged</option>
+              </select>
+            </label>
+          </div>
+        )}
+        {canSetBookingPolicy && (
+          <form className="account-section" onSubmit={(e) => void saveBookingPolicy(e)}>
+            <h3>Scheduling</h3>
+            <label className="auth-field">
+              <span>Cancellation / reschedule notice cutoff (hours)</span>
+              <input
+                type="number"
+                min={0}
+                max={336}
+                value={cancelCutoffHours}
+                onChange={(e) => setCancelCutoffHours(e.target.value)}
+              />
+              <span className="muted small">Cancellations/reschedules with at least this much notice are allowed; late ones are blocked.</span>
+            </label>
+            <label className="auth-field">
+              <span>Advance booking window (days)</span>
+              <input
+                type="number"
+                min={0}
+                max={365}
+                value={advanceBookingDays}
+                onChange={(e) => setAdvanceBookingDays(e.target.value)}
+              />
+              <span className="muted small">Clients only see and book slots up to this many days ahead.</span>
+            </label>
+            {policyError !== null && <p className="auth-error">{policyError}</p>}
+            {policyMsg !== null && <p className="auth-ok">{policyMsg}</p>}
+            <button type="submit" className="btn small primary" disabled={policyBusy}>
+              {policyBusy ? "Saving…" : "Save scheduling policy"}
+            </button>
+          </form>
+        )}
+        {canSetBookingPolicy && (
+          <div className="account-section">
+            <h3>Working hours</h3>
+            <p className="muted small">
+              Your default weekly schedule — open slots auto-populate on the calendar. Spots is the
+              default group size (e.g. 1 for 1:1, up to 4 for small groups); per-slot spots can be
+              adjusted on the calendar.
+            </p>
+            {workingHours.length === 0 ? (
+              <p className="muted small">No working hours set yet.</p>
+            ) : (
+              <ul className="coach-link-list cal-recurring-list">
+                {workingHours.map((rule) => (
+                  <li key={rule.id}>
+                    <span>
+                      <strong>{WEEKDAY_NAMES[rule.day_of_week] ?? "Day"}</strong>{" "}
+                      {rule.start_time}–{rule.end_time} · {rule.slot_minutes} min slots · {rule.capacity} spot{rule.capacity === 1 ? "" : "s"}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn small danger-outline"
+                      onClick={() => void removeWorkingHours(rule)}
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <form onSubmit={(e) => void saveWorkingHours(e)}>
+              <div className="assignment-form-grid">
+                <label className="small">
+                  Weekday
+                  <select
+                    className="input"
+                    value={availDay}
+                    onChange={(e) => setAvailDay(Number(e.target.value))}
+                  >
+                    {WEEKDAY_NAMES.map((name, i) => (
+                      <option key={name} value={i}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="small">
+                  From
+                  <input
+                    type="time"
+                    className="input"
+                    value={availStart}
+                    onChange={(e) => setAvailStart(e.target.value)}
+                  />
+                </label>
+                <label className="small">
+                  To
+                  <input
+                    type="time"
+                    className="input"
+                    value={availEnd}
+                    onChange={(e) => setAvailEnd(e.target.value)}
+                  />
+                </label>
+                <label className="small">
+                  Slot length (min)
+                  <input
+                    type="number"
+                    min="5"
+                    step="5"
+                    className="input"
+                    value={availSlotMinutes}
+                    onChange={(e) => setAvailSlotMinutes(Number(e.target.value))}
+                  />
+                </label>
+                <label className="small">
+                  Spots
+                  <input
+                    type="number"
+                    min="1"
+                    max="50"
+                    className="input"
+                    value={availCapacity}
+                    onChange={(e) => setAvailCapacity(Number(e.target.value))}
+                  />
+                </label>
+              </div>
+              {availError !== null && <p className="auth-error">{availError}</p>}
+              {availMsg !== null && <p className="auth-ok">{availMsg}</p>}
+              <div className="survey-actions">
+                <button type="submit" className="btn small primary" disabled={availBusy}>
+                  {availBusy ? "Saving…" : "Add working hours"}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+        {workspaceError !== null && <p className="error-text">{errorMessage(workspaceError)}</p>}
         <p className="muted small">Settings are saved to your account.</p>
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -3801,7 +11773,11 @@ function TemplatesScreen({
             <ul className="template-exercises">
               {(t.blocks ?? []).map((b) => (
                 <li key={b.id}>
-                  {b.exercise_name} <span className="muted small">×{b.default_sets}</span>
+                  <span>
+                    {b.exercise_name} <span className="muted small">×{b.default_sets}</span>
+                    {b.target_reps && <span className="muted small"> · {b.target_reps} reps</span>}
+                    {b.target_weight && <span className="muted small"> · {b.target_weight}</span>}
+                  </span>
                 </li>
               ))}
               {(t.blocks ?? []).length === 0 && <li className="muted small">No exercises</li>}
@@ -3867,6 +11843,7 @@ function ProgressionChart({
   unit,
   metric,
   periodLabel,
+  goalLine = null,
   onExerciseChange,
   onMetricChange,
 }: {
@@ -3876,6 +11853,7 @@ function ProgressionChart({
   unit: WeightUnit;
   metric: ProgressionMetric;
   periodLabel: string;
+  goalLine?: { value: number; label: string } | null;
   onExerciseChange: (name: string) => void;
   onMetricChange: (m: ProgressionMetric) => void;
 }) {
@@ -3886,12 +11864,14 @@ function ProgressionChart({
   const maxVal = values.length > 0 ? Math.max(...values) : 0;
   const minVal = values.length > 0 ? Math.min(...values) : 0;
   const pad = maxVal === minVal ? Math.max(5, maxVal * 0.15) : (maxVal - minVal) * 0.15;
-  const yMin = Math.max(0, minVal - pad);
-  const yMax = Math.max(yMin + 1, maxVal + pad);
+  const maxWithGoal = goalLine ? Math.max(maxVal, goalLine.value) : maxVal;
+  const minWithGoal = goalLine ? Math.min(minVal, goalLine.value) : minVal;
+  const yMin = Math.max(0, minWithGoal - pad);
+  const yMax = Math.max(yMin + 1, maxWithGoal + pad);
 
   const W = 680;
   const H = 220;
-  const M = { top: 18, right: 20, bottom: 30, left: 52 };
+  const M = { top: 18, right: 44, bottom: 30, left: 52 };
   const plotW = W - M.left - M.right;
   const plotH = H - M.top - M.bottom;
 
@@ -4010,6 +11990,25 @@ function ProgressionChart({
               );
             })}
             {areaPath && <path d={areaPath} fill="url(#progFill)" />}
+            {goalLine && (
+              <g>
+                <line
+                  x1={M.left}
+                  y1={yOf(goalLine.value)}
+                  x2={W - M.right}
+                  y2={yOf(goalLine.value)}
+                  className="chart-goal-line"
+                />
+                <text
+                  x={W - M.right}
+                  y={Math.max(M.top + 10, yOf(goalLine.value) - 5)}
+                  textAnchor="end"
+                  className="chart-goal-label"
+                >
+                  {goalLine.label}
+                </text>
+              </g>
+            )}
             {safePoints.length > 1 && <path d={linePath} className="chart-line" />}
             {safePoints.map((p, i) => {
               const cx = xOf(i);
@@ -4123,7 +12122,7 @@ function ActivityConsistencyChart({
 
   const W = 680;
   const H = 190;
-  const M = { top: 18, right: 14, bottom: 30, left: 44 };
+  const M = { top: 18, right: 40, bottom: 30, left: 44 };
   const plotW = W - M.left - M.right;
   const plotH = H - M.top - M.bottom;
   const step = items.length > 0 ? plotW / items.length : plotW;
@@ -4395,6 +12394,7 @@ function HistoryScreen({
   clientId,
   unit,
   sessions,
+  goals,
   onOpenSession,
   onRestored,
 }: {
@@ -4402,6 +12402,7 @@ function HistoryScreen({
   clientId?: number;
   unit: WeightUnit;
   sessions: SessionSummary[];
+  goals?: ClientGoal[];
   onOpenSession: (s: SessionSummary) => void;
   onRestored: () => Promise<void>;
 }) {
@@ -4444,6 +12445,32 @@ function HistoryScreen({
     if (period === "year") return "Last 12 months";
     return `${customStart || "Start"} – ${customEnd || "Today"}`;
   }, [period, customStart, customEnd]);
+
+  const goalLine = useMemo(() => {
+    if (!goals || !stats || !stats.progression_exercise) return null;
+    const metricMap: Record<ProgressionMetric, string[]> = {
+      max_weight: ["exercise_max_weight", "exercise_1rm"],
+      est_1rm: ["exercise_e1rm"],
+      volume: ["exercise_volume"],
+    };
+    const match = goals.find(
+      (g) =>
+        g.status === "active" &&
+        g.exercise_name?.toLowerCase() === stats.progression_exercise?.toLowerCase() &&
+        metricMap[progMetric].includes(g.metric_type) &&
+        g.target_value !== null,
+    );
+    if (!match || match.target_value === null) return null;
+    let target = match.target_value;
+    const goalUnit = match.unit ?? stats.unit;
+    if ((goalUnit === "lb" || goalUnit === "kg") && goalUnit !== stats.unit) {
+      target = convertWeightClient(target, goalUnit, stats.unit);
+    }
+    return {
+      value: target,
+      label: `🎯 ${match.title}: ${formatNumber(target)} ${stats.unit}`,
+    };
+  }, [goals, stats, progMetric]);
 
   const loadStats = useCallback(async () => {
     const reqId = ++statsReqRef.current;
@@ -4602,6 +12629,7 @@ function HistoryScreen({
                   unit={stats.unit}
                   metric={progMetric}
                   periodLabel={periodLabel}
+                  goalLine={goalLine}
                   onExerciseChange={setSelectedExercise}
                   onMetricChange={setProgMetric}
                 />
@@ -4707,6 +12735,12 @@ function HistoryScreen({
           </ul>
         </div>
       )}
+      {clientId === undefined && (
+        <>
+          <MyGoalsPanel />
+          <SelfBodyMetricsPanel userId={targetUserId} unit={unit} />
+        </>
+      )}
     </section>
   );
 }
@@ -4715,13 +12749,285 @@ function HistoryScreen({
 // Exercises library screen (browse / search / filter / add custom)
 // ---------------------------------------------------------------------------
 
-function ExercisesScreen() {
+const GOAL_METRIC_OPTIONS: {
+  value: string;
+  label: string;
+  exercise: boolean;
+  needsReps?: boolean;
+}[] = [
+  { value: "exercise_e1rm", label: "Exercise — Estimated 1RM (e1RM)", exercise: true },
+  { value: "exercise_1rm", label: "Exercise — Tested 1RM (1 rep)", exercise: true },
+  { value: "exercise_nrm", label: "Exercise — n-Rep Max (nRM)", exercise: true, needsReps: true },
+  { value: "exercise_max_weight", label: "Exercise — Heaviest weight (any reps)", exercise: true },
+  { value: "exercise_reps", label: "Exercise — Max reps", exercise: true },
+  { value: "exercise_volume", label: "Exercise — Best session volume", exercise: true },
+  { value: "body_weight", label: "Body weight", exercise: false },
+  { value: "body_fat", label: "Body fat %", exercise: false },
+  { value: "custom", label: "Custom", exercise: false },
+];
+
+function addRelativeDateIso(amount: number, unit: "weeks" | "months" | "years"): string {
+  const base = new Date();
+  const n = Math.max(1, Math.floor(Number(amount) || 1));
+  if (unit === "weeks") base.setDate(base.getDate() + 7 * n);
+  else if (unit === "months") base.setMonth(base.getMonth() + n);
+  else base.setFullYear(base.getFullYear() + n);
+  return toIsoDate(base);
+}
+
+function GoalProgressView({ goal }: { goal: ClientGoal }) {
+  const pct = Math.max(0, Math.min(100, goal.progress_percent ?? 0));
+  const unit = goal.unit ?? "";
+  return (
+    <div className="goal-card">
+      <div className="goal-head">
+        <strong>{goal.title}</strong>
+        <span className="coach-link-actions">
+          {goal.overdue && <span className="badge overdue-badge">Overdue</span>}
+          {goal.at_risk && <span className="badge at-risk-badge">At risk</span>}
+          <span className={"badge" + (goal.status === "completed" ? " reviewed-badge" : goal.status === "active" ? "" : " muted-badge")}>
+            {goal.status}
+          </span>
+        </span>
+      </div>
+      <div className="goal-meta muted small">
+        {GOAL_METRIC_OPTIONS.find((m) => m.value === goal.metric_type)?.label ?? goal.metric_type}
+        {goal.exercise_name ? ` · ${goal.exercise_name}` : ""}
+        {goal.metric_type === "exercise_nrm" && goal.rep_target ? ` (${goal.rep_target}RM)` : ""}
+        {goal.target_date ? ` · target ${formatShortDate(goal.target_date)}` : ""}
+        {goal.status === "active" && goal.days_left !== null
+          ? ` · ${goal.days_left < 0 ? `${Math.abs(goal.days_left)}d overdue` : `${goal.days_left}d left`}`
+          : ""}
+      </div>
+      <div className="goal-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
+        <div className="goal-progress-fill" style={{ width: `${pct}%` }} />
+        {[50, 75, 90].map((m) => (
+          <span key={m} className={"goal-milestone" + (goal.milestones_reached?.includes(m) ? " reached" : "")} style={{ left: `${m}%` }} title={`${m}%`} />
+        ))}
+      </div>
+      <div className="goal-values small">
+        <div className="goal-values-main">
+          <span className="muted">Start: {goal.start_value ?? "—"} {unit}</span>
+          <span>
+            Current: <strong>{goal.current_value ?? "—"} {unit}</strong>
+          </span>
+          <span className="muted">Target: {goal.target_value ?? "—"} {unit}</span>
+        </div>
+        {goal.progress_percent !== null && <span className="goal-pct">{goal.progress_percent}%</span>}
+      </div>
+      {goal.status === "completed" && (
+        <p className="small muted">Completed{goal.completed_at ? ` ${goal.completed_at.slice(0, 10)}` : ""} · achieved {goal.achieved_value ?? goal.current_value ?? "—"} {unit}</p>
+      )}
+      {goal.milestones_reached?.length > 0 && (
+        <div className="goal-milestone-badges small">
+          {goal.milestones_reached.map((m) => (
+            <span key={m} className="badge"> {m}% </span>
+          ))}
+        </div>
+      )}
+      {goal.notes && <p className="muted small">{goal.notes}</p>}
+    </div>
+  );
+}
+
+function MyGoalsPanel() {
+  const [goals, setGoals] = useState<ClientGoal[]>([]);
+  const [error, setError] = useState<unknown>(null);
+
+  useEffect(() => {
+    listMyGoals()
+      .then((rows) => setGoals(Array.isArray(rows) ? rows : []))
+      .catch(setError);
+  }, []);
+
+  const active = goals.filter((g) => g.status === "active");
+  const past = goals.filter((g) => g.status !== "active");
+  return (
+    <div className="card self-goals-card">
+      <h3 className="section-title">My goals</h3>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {goals.length === 0 && <p className="muted small">No goals set yet — your coach can add goals from your client profile.</p>}
+      {active.length > 0 && (
+        <>
+          <h4 className="section-title">Current goals</h4>
+          <div className="goals-list">{active.map((g) => <GoalProgressView key={g.id} goal={g} />)}</div>
+        </>
+      )}
+      {past.length > 0 && (
+        <>
+          <h4 className="section-title">Past goals</h4>
+          <div className="goals-list">{past.map((g) => <GoalProgressView key={g.id} goal={g} />)}</div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function SelfBodyMetricsPanel({
+  userId,
+  unit,
+}: {
+  userId: number;
+  unit: WeightUnit;
+}) {
+  const [metrics, setMetrics] = useState<BodyMetric[]>([]);
+  const [photos, setPhotos] = useState<ProgressPhoto[]>([]);
+  const [error, setError] = useState<unknown>(null);
+  const [metricForm, setMetricForm] = useDraftState(
+    `gymnote:draft:my-metric:v1:${userId}`,
+    { recorded_on: todayIso(), weight: "", body_fat: "", notes: "" },
+  );
+  const [photoDraft, setPhotoDraft] = useDraftState(
+    `gymnote:draft:my-photo:v1:${userId}`,
+    { date: todayIso(), notes: "" },
+  );
+  const [uploading, setUploading] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const [m, p] = await Promise.all([listMyMetrics(), listMyPhotos()]);
+      setMetrics(Array.isArray(m) ? m : []);
+      setPhotos(Array.isArray(p) ? p : []);
+      setError(null);
+    } catch (err) {
+      setError(err);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function addMetric(e: FormEvent) {
+    e.preventDefault();
+    if (!metricForm.weight && !metricForm.body_fat && !metricForm.notes.trim()) return;
+    try {
+      await createMyMetric({
+        recorded_on: metricForm.recorded_on || undefined,
+        weight: metricForm.weight ? Number(metricForm.weight) : undefined,
+        weight_unit: unit,
+        body_fat: metricForm.body_fat ? Number(metricForm.body_fat) : undefined,
+        notes: metricForm.notes.trim() || undefined,
+      });
+      setMetricForm({ recorded_on: todayIso(), weight: "", body_fat: "", notes: "" });
+      await load();
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  async function addPhoto(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const input = e.currentTarget.elements.namedItem("photo") as HTMLInputElement | null;
+    const file = input?.files?.[0];
+    if (!file) return;
+    setUploading(true);
+    setError(null);
+    try {
+      await uploadMyPhoto(file, {
+        taken_on: photoDraft.date || undefined,
+        notes: photoDraft.notes.trim() || undefined,
+      });
+      setPhotoDraft({ date: todayIso(), notes: "" });
+      if (input) input.value = "";
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  return (
+    <div className="card self-metrics-card">
+      <h3 className="section-title">My body metrics &amp; photos</h3>
+      <p className="muted small">Track your own weight, body fat, measurements and progress photos.</p>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      <h4 className="section-title">Body metrics</h4>
+      <form className="client-metric-form" onSubmit={(e) => void addMetric(e)}>
+        <input className="input" type="date" value={metricForm.recorded_on} onChange={(e) => setMetricForm({ ...metricForm, recorded_on: e.target.value })} aria-label="Metric date" />
+        <input className="input" type="number" step="0.1" placeholder={`Weight (${unit})`} value={metricForm.weight} onChange={(e) => setMetricForm({ ...metricForm, weight: e.target.value })} />
+        <input className="input" type="number" step="0.1" placeholder="Body fat %" value={metricForm.body_fat} onChange={(e) => setMetricForm({ ...metricForm, body_fat: e.target.value })} />
+        <input className="input" placeholder="Notes" value={metricForm.notes} onChange={(e) => setMetricForm({ ...metricForm, notes: e.target.value })} />
+        <button type="submit" className="btn small primary">Add metric</button>
+      </form>
+      {metrics.length === 0 ? (
+        <p className="muted small">No measurements recorded yet.</p>
+      ) : (
+        <ul className="history-list">
+          {metrics.map((m) => (
+            <li key={m.id} className="dashboard-session-row">
+              <span>
+                <strong>{formatShortDate(m.recorded_on)}</strong>
+                <span className="muted small">
+                  {m.weight !== null ? ` · ${m.weight} ${m.weight_unit}` : ""}
+                  {m.body_fat !== null ? ` · ${m.body_fat}% body fat` : ""}
+                  {m.notes ? ` · ${m.notes}` : ""}
+                </span>
+              </span>
+              <RowMenu label="Metric actions">
+                <button type="button" className="row-menu-item danger" onClick={() => void deleteMyMetric(m.id).then(load).catch(setError)}>
+                  Delete metric
+                </button>
+              </RowMenu>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <h4 className="section-title">Progress photos</h4>
+      <form className="client-metric-form" onSubmit={(e) => void addPhoto(e)}>
+        <input className="input" type="date" value={photoDraft.date} onChange={(e) => setPhotoDraft({ ...photoDraft, date: e.target.value })} aria-label="Photo date" />
+        <input className="input" placeholder="Notes" value={photoDraft.notes} onChange={(e) => setPhotoDraft({ ...photoDraft, notes: e.target.value })} />
+        <input className="input" type="file" name="photo" accept="image/jpeg,image/png,image/webp" aria-label="Progress photo" />
+        <button type="submit" className="btn small primary" disabled={uploading}>{uploading ? "Uploading…" : "Upload photo"}</button>
+      </form>
+      {photos.length === 0 ? (
+        <p className="muted small">No progress photos yet.</p>
+      ) : (
+        <div className="progress-photo-grid">
+          {photos.map((p) => (
+            <figure key={p.id} className="progress-photo">
+              <img src={myPhotoUrl(p.id)} alt={`Progress ${p.taken_on}`} loading="lazy" />
+              <figcaption>
+                <span className="small">{formatShortDate(p.taken_on)}{p.notes ? ` · ${p.notes}` : ""}</span>
+                <RowMenu label="Photo actions">
+                  <button type="button" className="row-menu-item danger" onClick={() => void deleteMyPhoto(p.id).then(load).catch(setError)}>
+                    Delete photo
+                  </button>
+                </RowMenu>
+              </figcaption>
+            </figure>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const EXERCISE_EQUIPMENT_OPTIONS = [
+  "barbell",
+  "dumbbell",
+  "kettlebell",
+  "cable",
+  "machine",
+  "bodyweight",
+  "band",
+  "medicine ball",
+  "other",
+];
+
+function ExercisesScreen({ currentUserId }: { currentUserId: number }) {
   const [queryText, setQueryText] = useState("");
   const [group, setGroup] = useState<MuscleGroup | "all">("all");
+  const [equipment, setEquipment] = useState("all");
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [results, setResults] = useState<Exercise[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [version, setVersion] = useState(0);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [form, setForm] = useState<{ editing?: Exercise } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -4730,6 +13036,8 @@ function ExercisesScreen() {
       listExercises({
         q: queryText.trim() || undefined,
         muscle_group: group === "all" ? undefined : group,
+        equipment: equipment === "all" ? undefined : equipment,
+        favorites: favoritesOnly || undefined,
       })
         .then((list) => {
           if (!cancelled) {
@@ -4748,21 +13056,92 @@ function ExercisesScreen() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [queryText, group, version]);
+  }, [queryText, group, equipment, favoritesOnly, version]);
+
+  async function toggleFavorite(ex: Exercise) {
+    try {
+      const res = await toggleExerciseFavorite(ex.id);
+      setResults((prev) =>
+        prev.map((e) => (e.id === ex.id ? { ...e, is_favorite: res.favorite } : e)),
+      );
+      if (favoritesOnly) setVersion((v) => v + 1);
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  const withEquipment = results.filter((ex) => (ex.equipment ?? "").trim().length > 0);
+  const withoutEquipment = results.filter((ex) => (ex.equipment ?? "").trim().length === 0);
+
+  function renderExerciseCard(ex: Exercise) {
+    return (
+      <li key={ex.id} className="exercise-card-wrap">
+        <button type="button" className="exercise-card" onClick={() => setSelectedId(ex.id)}>
+          <span className="exercise-card-head">
+            <strong>{ex.name}</strong>
+            <span className="exercise-card-badges">
+              {ex.is_custom && <span className="badge">custom</span>}
+              <span className="badge muscle">{capitalize(ex.muscle_group)}</span>
+            </span>
+          </span>
+          {(ex.equipment || ex.secondary_muscles) && (
+            <span className="exercise-card-meta muted small">
+              {[ex.equipment ? capitalize(ex.equipment) : "", ex.secondary_muscles]
+                .filter(Boolean)
+                .join(" · ")}
+            </span>
+          )}
+          {(ex.description || ex.cues) && (
+            <span className="exercise-card-desc small">{ex.description || ex.cues}</span>
+          )}
+          {ex.keywords && <span className="exercise-card-keywords small muted">{ex.keywords}</span>}
+        </button>
+        <button
+          type="button"
+          className={"exercise-fav-btn" + (ex.is_favorite ? " active" : "")}
+          aria-label={ex.is_favorite ? `Remove ${ex.name} from favorites` : `Add ${ex.name} to favorites`}
+          aria-pressed={ex.is_favorite}
+          onClick={() => void toggleFavorite(ex)}
+        >
+          {ex.is_favorite ? "★" : "☆"}
+        </button>
+      </li>
+    );
+  }
 
   return (
-    <section className="screen">
-      <h2 className="screen-title">Exercises</h2>
-      <div className="card picker">
-        <input
-          className="input"
-          placeholder="Search exercises, e.g. bench"
-          value={queryText}
-          onChange={(e) => setQueryText(e.target.value)}
-          aria-label="Search exercises"
-        />
+    <section className="screen exercises-screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Exercises</h2>
+        <button type="button" className="btn primary" onClick={() => setForm({})}>
+          + Add exercise
+        </button>
+      </div>
+
+      <div className="card exercises-toolbar">
+        <div className="exercises-search-row">
+          <input
+            className="input"
+            placeholder="Search name, keywords, cues or description…"
+            value={queryText}
+            onChange={(e) => setQueryText(e.target.value)}
+            aria-label="Search exercises"
+          />
+          <button
+            type="button"
+            className={"btn small" + (favoritesOnly ? " active" : "")}
+            aria-pressed={favoritesOnly}
+            onClick={() => setFavoritesOnly((v) => !v)}
+          >
+            ★ Favorites
+          </button>
+        </div>
         <div className="filter-pills">
-          <button type="button" className={"pill" + (group === "all" ? " active" : "")} onClick={() => setGroup("all")}>
+          <button
+            type="button"
+            className={"pill" + (group === "all" ? " active" : "")}
+            onClick={() => setGroup("all")}
+          >
             All
           </button>
           {MUSCLE_GROUPS.map((g) => (
@@ -4776,28 +13155,483 @@ function ExercisesScreen() {
             </button>
           ))}
         </div>
-        {loading && <p className="muted small">Loading exercises…</p>}
-        {error !== null && <p className="error-text">{errorMessage(error)}</p>}
-        {!loading && results.length === 0 && error === null && (
-          <p className="muted">No exercises match. Add a custom one below.</p>
-        )}
-        <ul className="exercise-list">
-          {results.map((ex) => (
-            <li key={ex.id} className="exercise-item static">
-              <span className="exercise-name">
-                {ex.name}
-                {ex.is_custom && <span className="badge">custom</span>}
-              </span>
-              <span className="exercise-meta">
-                <span className="badge muscle">{capitalize(ex.muscle_group)}</span>
-                {ex.equipment && <span className="muted small">{ex.equipment}</span>}
-              </span>
-            </li>
-          ))}
-        </ul>
-        <CustomExerciseForm onCreated={() => setVersion((v) => v + 1)} />
+        <div className="exercises-filter-row">
+          <label className="small exercises-equipment-filter">
+            <span>Equipment</span>
+            <select
+              className="input"
+              value={equipment}
+              onChange={(e) => setEquipment(e.target.value)}
+            >
+              <option value="all">All equipment</option>
+              {EXERCISE_EQUIPMENT_OPTIONS.map((eq) => (
+                <option key={eq} value={eq}>
+                  {capitalize(eq)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <span className="muted small">
+            {loading ? "Loading exercises…" : `${results.length} exercise${results.length === 1 ? "" : "s"}`}
+          </span>
+        </div>
       </div>
+
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {!loading && results.length === 0 && error === null && (
+        <div className="card dashboard-card">
+          <p className="muted" style={{ margin: 0 }}>
+            No exercises match. Try clearing filters or add a custom exercise.
+          </p>
+        </div>
+      )}
+
+      {withEquipment.length > 0 && (
+        <ul className="exercise-library-grid">{withEquipment.map(renderExerciseCard)}</ul>
+      )}
+      {withoutEquipment.length > 0 && (
+        <>
+          <h3 className="section-title exercises-section-title">
+            Equipment not set <span className="muted">({withoutEquipment.length})</span>
+          </h3>
+          <ul className="exercise-library-grid">{withoutEquipment.map(renderExerciseCard)}</ul>
+        </>
+      )}
+
+      {selectedId !== null && (
+        <ExerciseDetailModal
+          exerciseId={selectedId}
+          currentUserId={currentUserId}
+          onClose={() => setSelectedId(null)}
+          onChanged={() => setVersion((v) => v + 1)}
+          onEdit={(ex) => {
+            setSelectedId(null);
+            setForm({ editing: ex });
+          }}
+          onDeleted={() => {
+            setSelectedId(null);
+            setVersion((v) => v + 1);
+          }}
+        />
+      )}
+      {form !== null && (
+        <ExerciseFormModal
+          initial={form.editing}
+          onClose={() => setForm(null)}
+          onSaved={() => {
+            setForm(null);
+            setVersion((v) => v + 1);
+          }}
+        />
+      )}
     </section>
+  );
+}
+
+function ExerciseDetailModal({
+  exerciseId,
+  currentUserId,
+  onClose,
+  onChanged,
+  onEdit,
+  onDeleted,
+}: {
+  exerciseId: number;
+  currentUserId: number;
+  onClose: () => void;
+  onChanged: () => void;
+  onEdit: (ex: Exercise) => void;
+  onDeleted: () => void;
+}) {
+  const [detail, setDetail] = useState<ExerciseDetail | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setDetail(await getExercise(exerciseId));
+      setError(null);
+    } catch (err) {
+      setError(err);
+    }
+  }, [exerciseId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  async function toggleFav() {
+    if (!detail) return;
+    setBusy(true);
+    try {
+      const res = await toggleExerciseFavorite(detail.id);
+      setDetail({ ...detail, is_favorite: res.favorite });
+      onChanged();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    if (!detail) return;
+    if (!window.confirm(`Delete custom exercise "${detail.name}"?`)) return;
+    setBusy(true);
+    try {
+      await deleteExercise(detail.id);
+      onDeleted();
+    } catch (err) {
+      setError(err);
+      setBusy(false);
+    }
+  }
+
+  const owned = detail?.is_custom && detail.created_by === currentUserId;
+  const bestSet =
+    detail?.history.best_weight != null
+      ? `${formatNumber(detail.history.best_weight)} ${detail.history.best_weight_unit}${detail.history.best_weight_reps != null ? ` × ${detail.history.best_weight_reps}` : ""}`
+      : "—";
+
+  return (
+    <div className="modal-backdrop" role="presentation" onClick={onClose}>
+      <div
+        className="card modal exercise-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={detail ? `Exercise ${detail.name}` : "Exercise details"}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+        {!detail && error === null && <p className="muted small">Loading exercise…</p>}
+        {detail && (
+          <>
+            <div className="exercise-detail-head">
+              <div>
+                <h3>{detail.name}</h3>
+                <div className="exercise-detail-tags" style={{ marginTop: 6 }}>
+                  <span className="badge muscle">{capitalize(detail.muscle_group)}</span>
+                  {detail.equipment && <span className="badge">{capitalize(detail.equipment)}</span>}
+                  {detail.is_custom && <span className="badge">custom</span>}
+                  {detail.secondary_muscles && (
+                    <span className="muted small">Also: {detail.secondary_muscles}</span>
+                  )}
+                </div>
+              </div>
+              <div className="coach-link-actions">
+                <button
+                  type="button"
+                  className={"btn small" + (detail.is_favorite ? " active" : "")}
+                  aria-pressed={detail.is_favorite}
+                  disabled={busy}
+                  onClick={() => void toggleFav()}
+                >
+                  {detail.is_favorite ? "★ Favorited" : "☆ Favorite"}
+                </button>
+                <button type="button" className="btn icon" onClick={onClose} aria-label="Close exercise details">
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            {detail.media.length > 0 && (
+              <div className="exercise-media-section">
+                <div className="exercise-media-grid">
+                  {detail.media.map((m) => (
+                    <img
+                      key={m.id}
+                      src={m.url}
+                      alt={`${detail.name} demonstration`}
+                      loading="lazy"
+                    />
+                  ))}
+                </div>
+                {detail.media[0].source === "RepDB" ? (
+                  <p className="muted small exercise-media-note">
+                    {detail.media[0].license}. Exercise data by{" "}
+                    <a href="https://repdb.co" target="_blank" rel="nofollow noopener">
+                      RepDB (repdb.co)
+                    </a>
+                  </p>
+                ) : (
+                  detail.media.some((m) => m.demo_only) && (
+                    <p className="muted small exercise-media-note">
+                      Demo media from {detail.media[0].source} — {detail.media[0].license}.{" "}
+                      {detail.media[0].attribution}
+                    </p>
+                  )
+                )}
+              </div>
+            )}
+
+            <div className="exercise-context-block">
+              <h4 className="section-title">Description</h4>
+              <p className="small exercise-multiline">
+                {detail.description || "No description yet."}
+              </p>
+            </div>
+            {detail.cues && (
+              <div className="exercise-context-block">
+                <h4 className="section-title">Cues</h4>
+                {(() => {
+                  const cueLines = detail.cues
+                    .split(/\n+/)
+                    .map((line) => line.trim())
+                    .filter(Boolean);
+                  return cueLines.length > 1 ? (
+                    <ol className="exercise-cues-list small">
+                      {cueLines.map((line, idx) => (
+                        <li key={idx}>{line}</li>
+                      ))}
+                    </ol>
+                  ) : (
+                    <p className="small exercise-multiline">{detail.cues}</p>
+                  );
+                })()}
+              </div>
+            )}
+            {detail.keywords.trim() && (
+              <div className="exercise-context-block">
+                <h4 className="section-title">Keywords</h4>
+                <div className="exercise-detail-tags">
+                  {detail.keywords
+                    .split(",")
+                    .map((k) => k.trim())
+                    .filter(Boolean)
+                    .map((k) => (
+                      <span key={k} className="badge">
+                        {k}
+                      </span>
+                    ))}
+                </div>
+              </div>
+            )}
+
+            <div className="exercise-context-block">
+              <h4 className="section-title">Your history</h4>
+              <div className="exercise-history-grid">
+                <div className="exercise-history-stat">
+                  <div className="muted small">Sessions logged</div>
+                  <strong>{detail.history.total_sessions}</strong>
+                </div>
+                <div className="exercise-history-stat">
+                  <div className="muted small">Last performed</div>
+                  <strong>
+                    {detail.history.last_performed
+                      ? formatShortDate(detail.history.last_performed)
+                      : "—"}
+                  </strong>
+                </div>
+                <div className="exercise-history-stat">
+                  <div className="muted small">Best set</div>
+                  <strong>{bestSet}</strong>
+                </div>
+              </div>
+              {detail.history.recent_sessions.length > 0 && (
+                <ul className="exercise-recent-list small">
+                  {detail.history.recent_sessions.map((rs: ExerciseRecentSession) => (
+                    <li key={rs.session_id}>
+                      <span>{rs.title}</span>
+                      <span className="muted">{formatShortDate(rs.session_date)}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {owned && (
+              <div className="survey-actions">
+                <button
+                  type="button"
+                  className="btn small primary"
+                  disabled={busy}
+                  onClick={() => onEdit(detail)}
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  className="btn small danger-outline"
+                  disabled={busy}
+                  onClick={() => void remove()}
+                >
+                  Delete
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ExerciseFormModal({
+  initial,
+  onClose,
+  onSaved,
+}: {
+  initial?: Exercise;
+  onClose: () => void;
+  onSaved: (ex: Exercise) => void;
+}) {
+  const [name, setName] = useState(initial?.name ?? "");
+  const [group, setGroup] = useState<MuscleGroup>(initial?.muscle_group ?? "chest");
+  const [equipment, setEquipment] = useState(initial?.equipment ?? "");
+  const [secondary, setSecondary] = useState(initial?.secondary_muscles ?? "");
+  const [description, setDescription] = useState(initial?.description ?? "");
+  const [cues, setCues] = useState(initial?.cues ?? "");
+  const [keywords, setKeywords] = useState(initial?.keywords ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (name.trim() === "") return;
+    setSaving(true);
+    setError(null);
+    try {
+      const body = {
+        name: name.trim(),
+        muscle_group: group,
+        equipment: equipment.trim(),
+        description: description.trim(),
+        cues: cues.trim(),
+        keywords: keywords.trim(),
+        secondary_muscles: secondary.trim(),
+      };
+      const saved = initial
+        ? await updateExercise(initial.id, body)
+        : await createExercise(body);
+      onSaved(saved);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation" onClick={onClose}>
+      <div
+        className="card modal exercise-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={initial ? "Edit custom exercise" : "Add custom exercise"}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-head">
+          <h3>{initial ? "Edit exercise" : "Add custom exercise"}</h3>
+          <button type="button" className="btn icon" onClick={onClose} aria-label="Close exercise form">
+            ✕
+          </button>
+        </div>
+        <form className="assignment-form" onSubmit={(e) => void submit(e)}>
+          <div className="exercise-form-grid">
+            <label className="small">
+              Name
+              <input
+                className="input"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Exercise name"
+                aria-label="Exercise name"
+              />
+            </label>
+            <label className="small">
+              Primary muscle group
+              <select
+                className="input"
+                value={group}
+                onChange={(e) => setGroup(e.target.value as MuscleGroup)}
+              >
+                {MUSCLE_GROUPS.map((g) => (
+                  <option key={g} value={g}>
+                    {capitalize(g)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="small">
+              Equipment
+              <input
+                className="input"
+                list="equipment-options"
+                value={equipment}
+                onChange={(e) => setEquipment(e.target.value)}
+                placeholder="e.g. barbell, dumbbell"
+              />
+              <datalist id="equipment-options">
+                {EXERCISE_EQUIPMENT_OPTIONS.map((eq) => (
+                  <option key={eq} value={eq} />
+                ))}
+              </datalist>
+            </label>
+            <label className="small">
+              Secondary muscles (optional)
+              <input
+                className="input"
+                value={secondary}
+                onChange={(e) => setSecondary(e.target.value)}
+                placeholder="e.g. glutes, core"
+              />
+            </label>
+            <label className="small wide">
+              Description
+              <textarea
+                className="input exercise-textarea"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Short summary of the movement"
+              />
+            </label>
+            <label className="small wide">
+              Cues / instructions
+              <textarea
+                className="input exercise-textarea"
+                value={cues}
+                onChange={(e) => setCues(e.target.value)}
+                placeholder="Setup and execution cues"
+              />
+            </label>
+            <label className="small wide">
+              Search keywords (comma-separated)
+              <input
+                className="input"
+                value={keywords}
+                onChange={(e) => setKeywords(e.target.value)}
+                placeholder="e.g. kb swing, kettlebell, bell"
+              />
+            </label>
+          </div>
+          {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+          <div className="survey-actions">
+            <button type="submit" className="btn primary" disabled={saving || name.trim() === ""}>
+              {saving ? "Saving…" : initial ? "Save changes" : "Create exercise"}
+            </button>
+            <button type="button" className="btn" onClick={onClose}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
   );
 }
 
@@ -4824,11 +13658,13 @@ function ErrorBox({ error, onRetry }: { error: unknown; onRetry: () => void }) {
 function MonthCalendar({
   sessionsByDate,
   scheduleByDay,
+  eventsByDate,
   selectedDate,
   onSelectDate,
 }: {
   sessionsByDate: Map<string, SessionSummary[]>;
   scheduleByDay: Map<number, TemplateScheduleEntry>;
+  eventsByDate?: Map<string, { count: number; label: string }>;
   selectedDate: string;
   onSelectDate: (date: string) => void;
 }) {
@@ -4903,7 +13739,9 @@ function MonthCalendar({
               aria-label={iso}
             >
               <span>{Number(iso.slice(8))}</span>
-              {sessionsByDate.has(iso) ? (
+              {eventsByDate?.has(iso) ? (
+                <span className="dot scheduled" title={eventsByDate.get(iso)!.label} />
+              ) : sessionsByDate.has(iso) ? (
                 <span className="dot" title={sessionsByDate.get(iso)!.length + " session(s)"} />
               ) : scheduleByDay.has(weekdayIndex(iso)) ? (
                 <span
@@ -5447,6 +14285,8 @@ function SessionView({
   onDelete,
   activeBlockId,
   onActiveBlockChange,
+  readOnly = false,
+  reviewMode = false,
 }: {
   detail: SessionDetail;
   defaultUnit: WeightUnit;
@@ -5463,8 +14303,27 @@ function SessionView({
   onDelete: (s: SessionSummary) => Promise<void>;
   activeBlockId?: number | null;
   onActiveBlockChange?: (blockId: number) => void;
+  readOnly?: boolean;
+  reviewMode?: boolean;
 }) {
   const blocks = detail.blocks ?? [];
+  const [itemComments, setItemComments] = useState<ItemComment[]>([]);
+  const loadItemComments = useCallback(() => {
+    getSessionItemComments(detail.id)
+      .then((rows) => setItemComments(Array.isArray(rows) ? rows : []))
+      .catch(() => {});
+  }, [detail.id]);
+  useEffect(() => {
+    loadItemComments();
+  }, [loadItemComments]);
+  async function postSetComment(setId: number, body: string) {
+    await addSessionItemComment(detail.id, { set_id: setId, body });
+    loadItemComments();
+  }
+  async function postBlockComment(blockId: number, body: string) {
+    await addSessionItemComment(detail.id, { block_id: blockId, body });
+    loadItemComments();
+  }
   const [surveyOpen, setSurveyOpen] = useState(false);
   const [headerActionsOpen, setHeaderActionsOpen] = useState(false);
   const sessionHeaderRef = useRef<HTMLDivElement | null>(null);
@@ -5695,7 +14554,7 @@ function SessionView({
 
   return (
     <div className="session-view">
-      {dateEditWarn && (
+      {!reviewMode && dateEditWarn && (
         <div className="card overtime-banner" role="alert">
           <span>
             {dateEditWarn === "past"
@@ -5717,7 +14576,7 @@ function SessionView({
         </div>
       )}
 
-      {checkinPrompt && !surveyOpen && !hasCheckin && !detail.finished_at && (
+      {!reviewMode && checkinPrompt && !surveyOpen && !hasCheckin && !detail.finished_at && (
         <div className="card checkin-gentle-banner" role="status">
           <span>
             <strong>Timer started</strong> — quick pre-session check-in?
@@ -5747,7 +14606,7 @@ function SessionView({
         </div>
       )}
 
-      {overtimeAsk && !detail.finished_at && (
+      {!reviewMode && overtimeAsk && !detail.finished_at && (
         <div className="card overtime-banner" role="alert">
           <div>
             <strong>{warnMinutes}m+ elapsed</strong> — are you done with this workout?
@@ -5791,24 +14650,26 @@ function SessionView({
         >
           <div className="session-title-row">
             <h2>{detail.title}</h2>
-            <button
-              type="button"
-              className={"session-chevron-btn" + (headerActionsOpen ? " open" : "")}
-              onClick={() => setHeaderActionsOpen((v) => !v)}
-              aria-expanded={headerActionsOpen}
-              aria-label="Session options (or press and hold title)"
-              title="Hold title or tap for Template, Reset, Archive"
-            >
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path
-                  d="M4 6l4 4 4-4"
-                  stroke="currentColor"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </button>
+            {!reviewMode && (
+              <button
+                type="button"
+                className={"session-chevron-btn" + (headerActionsOpen ? " open" : "")}
+                onClick={() => setHeaderActionsOpen((v) => !v)}
+                aria-expanded={headerActionsOpen}
+                aria-label="Session options (or press and hold title)"
+                title="Hold title or tap for Template, Reset, Archive"
+              >
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M4 6l4 4 4-4"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
+            )}
           </div>
           {detail.supervised && (
             <p className="muted">
@@ -5818,16 +14679,18 @@ function SessionView({
           <SessionMetaPills detail={detail} />
         </div>
         <div className="session-header-primary">
-          <button
-            type="button"
-            className="btn small"
-            onClick={() => setSurveyOpen((v) => !v)}
-            aria-expanded={surveyOpen}
-          >
-            {surveyOpen ? "Close check-in" : "Check-in"}
-          </button>
+          {!reviewMode && (
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => setSurveyOpen((v) => !v)}
+              aria-expanded={surveyOpen}
+            >
+              {surveyOpen ? "Close check-in" : "Check-in"}
+            </button>
+          )}
         </div>
-        {headerActionsOpen && (
+        {headerActionsOpen && !reviewMode && (
           <div className="session-header-actions" role="toolbar" aria-label="Session options">
             <SaveAsTemplate sessionId={detail.id} defaultName={detail.title} />
             <MoveSessionToTodayButton session={detail} onMoved={onMoved} />
@@ -5837,7 +14700,7 @@ function SessionView({
         )}
       </div>
 
-      {surveyOpen && (
+      {surveyOpen && !readOnly && (
         <SessionSurveyEditor
           detail={detail}
           onUpdated={onChanged}
@@ -5882,14 +14745,20 @@ function SessionView({
             onBlockUpdated={onBlockUpdated}
             onSetUpdated={onSetUpdated}
             onChanged={onChanged}
+            readOnly={readOnly}
+            blockComments={itemComments.filter((c) => c.block_id === block.id)}
+            onPostBlockComment={(body) => postBlockComment(block.id, body)}
+            setComments={(setId) => itemComments.filter((c) => c.set_id === setId)}
+            onPostSetComment={postSetComment}
           />
         ));
       })()}
 
-      <ExercisePicker session={detail} defaultUnit={defaultUnit} onChanged={onChanged} />
+      {!reviewMode && <ExercisePicker session={detail} defaultUnit={defaultUnit} onChanged={onChanged} />}
 
-      <SessionNotesCard key={detail.id} detail={detail} onSaved={onSessionNotesSaved} />
+      <SessionNotesCard key={detail.id} detail={detail} readOnly={readOnly} onSaved={onSessionNotesSaved} />
 
+      {!reviewMode && (
       <div className="finish-workout-bar">
         {detail.finished_at ? (
           (() => {
@@ -5949,6 +14818,7 @@ function SessionView({
           </button>
         )}
       </div>
+      )}
     </div>
   );
 }
@@ -6459,7 +15329,7 @@ function computeSessionAchievements(session: SessionDetail, overrideMinutes?: nu
           const wInSessionUnit = convertWeightClient(s.weight, bUnit, unit);
           totalVolume += wInSessionUnit * s.reps;
         }
-        const prLabel = computeSetPr(s, block.pr_best);
+        const prLabel = computeSetPr(s, block.pr_best, bUnit);
         if (prLabel && s.weight !== null && s.reps !== null) {
           prs.push({
             exercise: block.exercise_name,
@@ -6759,9 +15629,11 @@ function PostWorkoutModal({
 
 function SessionNotesCard({
   detail,
+  readOnly = false,
   onSaved,
 }: {
   detail: SessionDetail;
+  readOnly?: boolean;
   onSaved: (sessionId: number, notes: string | null) => void;
 }) {
   const [notes, setNotes] = useState(detail.notes ?? "");
@@ -6804,19 +15676,25 @@ function SessionNotesCard({
           {status === "saving" ? "Saving…" : status === "saved" ? "Saved" : ""}
         </span>
       </div>
-      <textarea
-        className="input session-notes-input"
-        rows={4}
-        placeholder="Overall session notes — energy, sleep, soreness, takeaways..."
-        value={notes}
-        onChange={(e) => {
-          setNotes(e.target.value);
-          if (status === "saved") setStatus("idle");
-        }}
-        onBlur={() => void save()}
-        aria-label="Session notes"
-      />
-      {error && <p className="error-text">{error} (not saved)</p>}
+      {readOnly ? (
+        <p className="muted small">{detail.notes || "No session notes."}</p>
+      ) : (
+        <>
+          <textarea
+            className="input session-notes-input"
+            rows={4}
+            placeholder="Overall session notes — energy, sleep, soreness, takeaways..."
+            value={notes}
+            onChange={(e) => {
+              setNotes(e.target.value);
+              if (status === "saved") setStatus("idle");
+            }}
+            onBlur={() => void save()}
+            aria-label="Session notes"
+          />
+          {error && <p className="error-text">{error} (not saved)</p>}
+        </>
+      )}
     </section>
   );
 }
@@ -6837,6 +15715,11 @@ function BlockCard({
   onBlockUpdated,
   onSetUpdated,
   onChanged,
+  readOnly = false,
+  blockComments = [],
+  onPostBlockComment,
+  setComments,
+  onPostSetComment,
 }: {
   block: Block;
   supersetLabel?: string | null;
@@ -6849,6 +15732,11 @@ function BlockCard({
   onBlockUpdated: (block: Block) => void;
   onSetUpdated: (set: WorkoutSet) => void;
   onChanged: () => Promise<void>;
+  readOnly?: boolean;
+  blockComments?: ItemComment[];
+  onPostBlockComment?: (body: string) => Promise<void>;
+  setComments?: (setId: number) => ItemComment[];
+  onPostSetComment?: (setId: number, body: string) => Promise<void>;
 }) {
   const [adding, setAdding] = useState(false);
   const [switching, setSwitching] = useState(false);
@@ -7286,6 +16174,7 @@ function BlockCard({
       }}
       className={
         "card block" +
+        (readOnly ? " read-only" : "") +
         (editMode ? " editing" : isActiveTarget ? " voice-target" : "") +
         (block.superset_group ? " superset-card" : "")
       }
@@ -7304,6 +16193,7 @@ function BlockCard({
         const tag = (e.target as HTMLElement).tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "A") return;
         cancelHold();
+        if (readOnly) return;
         holdStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
         holdTimerRef.current = window.setTimeout(() => {
           holdTimerRef.current = null;
@@ -7510,7 +16400,7 @@ function BlockCard({
         </div>
       )}
 
-      {plateOpen && (
+      {plateOpen && !readOnly && (
         <PlateWarmupPanel
           unit={unit}
           defaultWeight={
@@ -7532,7 +16422,7 @@ function BlockCard({
         </p>
       )}
 
-      {exerciseNoteOpen ? (
+      {!readOnly && exerciseNoteOpen ? (
         <textarea
           className="input exercise-note"
           rows={Math.max(2, exerciseNote.split("\n").length)}
@@ -7548,15 +16438,27 @@ function BlockCard({
         />
       ) : (
         exerciseNote.trim().length > 0 && (
-          <button
-            type="button"
-            className="exercise-note-preview"
-            onClick={() => setExerciseNoteOpen(true)}
-            title="Tap to edit exercise note"
-          >
-            {exerciseNote}
-          </button>
+          readOnly ? (
+            <p className="exercise-note-preview">{exerciseNote}</p>
+          ) : (
+            <button
+              type="button"
+              className="exercise-note-preview"
+              onClick={() => setExerciseNoteOpen(true)}
+              title="Tap to edit exercise note"
+            >
+              {exerciseNote}
+            </button>
+          )
         )
+      )}
+      {onPostBlockComment && (
+        <ItemCommentThread
+          comments={blockComments}
+          onPost={onPostBlockComment}
+          placeholder={"Comment on " + block.exercise_name}
+          draftKey={`gymnote:draft:item-comment:v1:block:${block.id}`}
+        />
       )}
 
       {sets.length === 0 ? (
@@ -7568,22 +16470,24 @@ function BlockCard({
               <th>Set</th>
               <th>
                 <span className="weight-header">
-                  Weight
-                  <span className="unit-toggle mini" role="group" aria-label={"Weight unit for " + block.exercise_name}>
-                    {(["lb", "kg"] as WeightUnit[]).map((u) => (
-                      <button
-                        key={u}
-                        type="button"
-                        className={"unit-option" + (unit === u ? " active" : "")}
-                        disabled={switching}
-                        onClick={() => void toggleUnit(u)}
-                        aria-pressed={unit === u}
-                        title={u === unit ? "Current unit" : "Switch to " + u + " and convert weights"}
-                      >
-                        {u}
-                      </button>
-                    ))}
-                  </span>
+                  Weight{readOnly ? ` (${unit})` : ""}
+                  {!readOnly && (
+                    <span className="unit-toggle mini" role="group" aria-label={"Weight unit for " + block.exercise_name}>
+                      {(["lb", "kg"] as WeightUnit[]).map((u) => (
+                        <button
+                          key={u}
+                          type="button"
+                          className={"unit-option" + (unit === u ? " active" : "")}
+                          disabled={switching}
+                          onClick={() => void toggleUnit(u)}
+                          aria-pressed={unit === u}
+                          title={u === unit ? "Current unit" : "Switch to " + u + " and convert weights"}
+                        >
+                          {u}
+                        </button>
+                      ))}
+                    </span>
+                  )}
                 </span>
               </th>
               <th>Reps</th>
@@ -7601,6 +16505,9 @@ function BlockCard({
                 blockUnit={unit}
                 prBest={block.pr_best ?? null}
                 editMode={editMode}
+                readOnly={readOnly}
+                comments={setComments?.(set.id) ?? []}
+                onPostComment={onPostSetComment ? (body) => onPostSetComment(set.id, body) : undefined}
                 rowDomRef={(el) => {
                   setElsRef.current[idx] = el;
                 }}
@@ -7614,9 +16521,11 @@ function BlockCard({
         </table>
       )}
 
-      <button type="button" className="btn" onClick={() => void handleAddSet()} disabled={adding}>
-        {adding ? "Adding…" : "+ Add Set"}
-      </button>
+      {!readOnly && (
+        <button type="button" className="btn" onClick={() => void handleAddSet()} disabled={adding}>
+          {adding ? "Adding…" : "+ Add Set"}
+        </button>
+      )}
       {error !== null && <p className="error-text">{errorMessage(error)}</p>}
     </section>
   );
@@ -7723,6 +16632,9 @@ function SetRow({
   blockUnit,
   prBest,
   editMode,
+  readOnly = false,
+  comments = [],
+  onPostComment,
   rowDomRef,
   onDragStart,
   onDelete,
@@ -7735,6 +16647,9 @@ function SetRow({
   blockUnit?: WeightUnit;
   prBest?: ExercisePrBest | null;
   editMode: boolean;
+  readOnly?: boolean;
+  comments?: ItemComment[];
+  onPostComment?: (body: string) => Promise<void>;
   rowDomRef?: (el: HTMLTableRowElement | null) => void;
   onDragStart?: (e: React.PointerEvent) => void;
   onDelete: () => void;
@@ -7838,6 +16753,7 @@ function SetRow({
 
   const [noteOpen, setNoteOpen] = useState(false);
   const [videoModalOpen, setVideoModalOpen] = useState(false);
+  const [prOpen, setPrOpen] = useState(false);
   const [videoUploading, setVideoUploading] = useState(false);
   const [videoBust, setVideoBust] = useState(0);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
@@ -7883,7 +16799,11 @@ function SetRow({
   const hasNote = notes.trim().length > 0;
   const setType: SetType = set.set_type ?? "working";
   const typeMeta = SET_TYPE_META[setType];
-  const prLabel = computeSetPr(set, prBest);
+  const prUnit = blockUnit ?? "lb";
+  const prAchievements = computeSetPrAchievements(set, prBest, prUnit);
+  const prLabel = prAchievements[0]?.label ?? null;
+  const prevRepBest =
+    (prBest?.rep_maxes ?? []).find((x) => x.reps === set.reps)?.weight ?? null;
   const ghostWeight =
     prevSet && prevSet.weight !== null
       ? String(convertWeightClient(prevSet.weight, prevUnit ?? "lb", blockUnit ?? "lb"))
@@ -7894,15 +16814,24 @@ function SetRow({
     <>
       <tr ref={rowDomRef} className={"set-main-row" + (set.completed ? " done" : "") + (setType === "warmup" ? " is-warmup" : "")}>
         <td>
-          <button
-            type="button"
-            className={"set-type-pill type-" + setType}
-            onClick={() => void save({ set_type: nextSetType(setType) })}
-            title={`${typeMeta.label} — tap to cycle (Working → Warmup → Drop → Failure)`}
-            aria-label={`Set ${set.set_number}, ${typeMeta.label}. Tap to change type.`}
-          >
-            {typeMeta.badge || set.set_number}
-          </button>
+          {readOnly ? (
+            <span
+              className={"set-type-pill type-" + setType}
+              aria-label={`Set ${set.set_number}, ${typeMeta.label}`}
+            >
+              {typeMeta.badge || set.set_number}
+            </span>
+          ) : (
+            <button
+              type="button"
+              className={"set-type-pill type-" + setType}
+              onClick={() => void save({ set_type: nextSetType(setType) })}
+              title={`${typeMeta.label} — tap to cycle (Working → Warmup → Drop → Failure)`}
+              aria-label={`Set ${set.set_number}, ${typeMeta.label}. Tap to change type.`}
+            >
+              {typeMeta.badge || set.set_number}
+            </button>
+          )}
         </td>
         <td>
           <input
@@ -7913,6 +16842,7 @@ function SetRow({
             min="0"
             placeholder={ghostWeight}
             value={weight}
+            disabled={readOnly}
             onChange={(e) => setWeight(e.target.value)}
             onBlur={handleWeightBlur}
             aria-label={"Weight for set " + set.set_number}
@@ -7928,19 +16858,26 @@ function SetRow({
               min="0"
               placeholder={ghostReps}
               value={reps}
+              disabled={readOnly}
               onChange={(e) => setReps(e.target.value)}
               onBlur={handleRepsBlur}
               aria-label={"Reps for set " + set.set_number}
             />
             {prLabel && (
-              <span className="rep-pr-trophy" title={prLabel} aria-label={prLabel}>
+              <button
+                type="button"
+                className="rep-pr-trophy"
+                title="View PR details"
+                aria-label={`${prLabel} — view details`}
+                onClick={() => setPrOpen(true)}
+              >
                 🏆
-              </span>
+              </button>
             )}
           </div>
         </td>
         <td className="center">
-          {editMode ? (
+          {editMode && !readOnly ? (
             <button
               type="button"
               className="set-edit-btn drag-handle"
@@ -7963,21 +16900,23 @@ function SetRow({
                   🎬
                 </button>
               )}
-              <button
-                type="button"
-                className={"set-note-btn" + (hasNote ? " has-note" : "")}
-                onClick={() => setNoteOpen((v) => !v)}
-                aria-expanded={noteOpen}
-                aria-label={(hasNote ? "Edit" : "Add") + " note or video for set " + set.set_number}
-                title={hasNote ? "Edit note / attach video" : "Add note or video"}
-              >
-                ✎
-              </button>
+              {!readOnly && (
+                <button
+                  type="button"
+                  className={"set-note-btn" + (hasNote ? " has-note" : "")}
+                  onClick={() => setNoteOpen((v) => !v)}
+                  aria-expanded={noteOpen}
+                  aria-label={(hasNote ? "Edit" : "Add") + " note or video for set " + set.set_number}
+                  title={hasNote ? "Edit note / attach video" : "Add note or video"}
+                >
+                  ✎
+                </button>
+              )}
             </span>
           )}
         </td>
         <td className="center">
-          {editMode ? (
+          {editMode && !readOnly ? (
             <button
               type="button"
               className="set-edit-btn danger"
@@ -7992,14 +16931,14 @@ function SetRow({
               type="checkbox"
               className="checkbox"
               checked={set.completed}
-              disabled={saving}
+              disabled={saving || readOnly}
               onChange={(e) => void save({ completed: e.target.checked })}
               aria-label={"Set " + set.set_number + " done"}
             />
           )}
         </td>
       </tr>
-      {noteOpen ? (
+      {!readOnly && noteOpen ? (
         <tr className="set-note-row">
           <td colSpan={5}>
             <div className="set-note-editor">
@@ -8034,17 +16973,33 @@ function SetRow({
         hasNote && (
           <tr className="set-note-preview-row">
             <td colSpan={5}>
-              <button
-                type="button"
-                className="set-note-preview"
-                onClick={() => setNoteOpen(true)}
-                title="Tap to edit note"
-              >
-                {notes}
-              </button>
+              {readOnly ? (
+                <p className="set-note-preview">{notes}</p>
+              ) : (
+                <button
+                  type="button"
+                  className="set-note-preview"
+                  onClick={() => setNoteOpen(true)}
+                  title="Tap to edit note"
+                >
+                  {notes}
+                </button>
+              )}
             </td>
           </tr>
         )
+      )}
+      {onPostComment && (
+        <tr className="set-comments-row">
+          <td colSpan={5}>
+            <ItemCommentThread
+              comments={comments}
+              onPost={onPostComment}
+              placeholder={hasNote ? "Reply to note…" : "Comment on this set…"}
+              draftKey={`gymnote:draft:item-comment:v1:set:${set.id}`}
+            />
+          </td>
+        </tr>
       )}
       {error && (
         <tr>
@@ -8106,6 +17061,53 @@ function SetRow({
                 >
                   Delete
                 </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+      {prOpen &&
+        prAchievements.length > 0 &&
+        createPortal(
+          <div className="modal-backdrop" role="presentation" onClick={() => setPrOpen(false)}>
+            <div
+              className="card modal post-workout-modal pr-details-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="PR details"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-head">
+                <h3>🏆 {prLabel}</h3>
+                <button
+                  type="button"
+                  className="btn icon"
+                  onClick={() => setPrOpen(false)}
+                  aria-label="Close"
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="pr-details">
+                <p className="small">
+                  <strong>Set {set.set_number}:</strong> {set.weight ?? 0} × {set.reps ?? 0} {prUnit}
+                </p>
+                {prAchievements.map((ach) => (
+                  <div key={ach.label} className="pr-achievement">
+                    <p className="small">
+                      <strong>🏆 {ach.label}:</strong> {ach.current}
+                    </p>
+                    <p className="muted small">Previous best: {ach.previous}</p>
+                  </div>
+                ))}
+                {prBest && (
+                  <p className="muted small">
+                    Previous bests · {set.reps ?? 0}RM:{" "}
+                    {prevRepBest === null ? "—" : `${prevRepBest} ${prUnit}`} · est. 1RM:{" "}
+                    {prBest.best_e1rm === null ? "—" : `${prBest.best_e1rm} ${prUnit}`} · volume:{" "}
+                    {prBest.best_volume === null ? "—" : `${prBest.best_volume} ${prUnit}`}
+                  </p>
+                )}
               </div>
             </div>
           </div>,

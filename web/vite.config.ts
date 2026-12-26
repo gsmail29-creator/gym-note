@@ -40,6 +40,7 @@ export default defineConfig({
       },
       workbox: {
         navigateFallbackDenylist: [/^\/api/],
+        importScripts: ["/push-sw.js"],
       },
       devOptions: {
         enabled: false,
