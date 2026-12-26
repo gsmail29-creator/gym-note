@@ -39,6 +39,16 @@ import {
   updateProgram,
   deleteProgram,
   assignProgram,
+  getTemplateProgression,
+  listIntakeForms,
+  createIntakeForm,
+  updateIntakeForm,
+  deleteIntakeForm,
+  assignIntakeForm,
+  listIntakeAssignments,
+  getIntakeAssignment,
+  submitIntakeAssignment,
+  reviewIntakeAssignment,
   createTrainerSlot,
   deleteAssignment,
   deleteBlock,
@@ -200,6 +210,13 @@ import type {
   WorkoutTemplate,
   Program,
   ProgramWeekInput,
+  IntakeForm,
+  IntakeFormKind,
+  IntakeQuestion,
+  IntakeQuestionInput,
+  IntakeQuestionType,
+  IntakeAssignmentSummary,
+  IntakeAssignmentDetail,
   YearlyStat,
   AppNotification,
   ClientProfile,
@@ -1328,7 +1345,6 @@ function AdminModal({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     void load();
   }, [load]);
-
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.key === "Escape") onClose();
@@ -1944,11 +1960,14 @@ type Screen =
   | "today"
   | "sessions"
   | "templates"
+  | "plan"
+  | "progress"
   | "history"
   | "exercises"
   | "clients"
   | "client"
   | "programs"
+  | "intake"
   | "schedule"
   | "business"
   | "billing"
@@ -1992,6 +2011,12 @@ function parseHashRoute(hash: string, isCoach: boolean): RouteState | null {
       return { ...base, screen: isCoach ? "dashboard" : "today" };
     case "dashboard":
       return isCoach ? { ...base, screen: "dashboard" } : null;
+    case "intake":
+      return { ...base, screen: "intake" };
+    case "plan":
+      return { ...base, screen: "plan" };
+    case "progress":
+      return { ...base, screen: "progress" };
     case "invites":
       return isCoach ? { ...base, screen: "invites" } : null;
     case "reviews": {
@@ -3217,6 +3242,7 @@ function WorkoutApp({
         { id: "reviews", label: "Reviews" },
         { id: "schedule", label: "Calendar" },
         { id: "programs", label: "Programs" },
+        { id: "intake", label: "Intake" },
         { id: "business", label: "Business" },
         { id: "exercises", label: "Exercises" },
       ]
@@ -3226,6 +3252,7 @@ function WorkoutApp({
         { id: "templates", label: "Templates" },
         { id: "history", label: "History & Stats" },
         { id: "exercises", label: "Exercises" },
+        { id: "intake", label: "Forms" },
         { id: "billing", label: "Billing" },
       ];
   const selectedDateAssignments = myAssignments.filter((a) => assignmentMatchesDate(a, selectedDate));
@@ -3565,6 +3592,25 @@ function WorkoutApp({
                   </li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {screen === "today" && (
+            <div className="trainer-client-head">
+              <div>
+                <h2 className="screen-title">Today</h2>
+                {(() => {
+                  const activeProgram = myAssignments.find(
+                    (a) => a.program_id != null && !a.completed_at && (a.scheduled_date ?? a.start_date ?? "") >= today,
+                  );
+                  return activeProgram?.program_name ? (
+                    <span className="muted small">Following {activeProgram.program_name}</span>
+                  ) : null;
+                })()}
+              </div>
+              <button type="button" className="btn small" onClick={() => setScreen("plan")}>
+                Training Plan
+              </button>
             </div>
           )}
 
@@ -3958,6 +4004,13 @@ function WorkoutApp({
             <TrainerProgramsScreen workspaceId={activeWorkspace.id} />
           )}
 
+          {screen === "intake" && (
+            <IntakeScreen
+              isCoach={isCoachWorkspace && activeWorkspace !== null}
+              workspaceId={activeWorkspace?.id ?? null}
+            />
+          )}
+
           {screen === "sessions" && (
             <ClientSessionsScreen currentUser={currentUser} />
           )}
@@ -3968,6 +4021,24 @@ function WorkoutApp({
               onScheduleUpdated={setSchedule}
               onTemplatesLoaded={setTemplates}
               onUse={(t) => openWizard(t)}
+            />
+          )}
+
+          {screen === "plan" && (
+            <ClientTrainingPlanScreen
+              onOpenDay={(date) => {
+                setSelectedDate(date);
+                setScreen("today");
+              }}
+              onStart={(template, assignmentId) => openWizard(template, assignmentId)}
+            />
+          )}
+
+          {screen === "progress" && (
+            <ClientProgressScreen
+              currentUserId={currentUser.id}
+              unit={defaultUnit}
+              onOpenAccount={() => setAccountOpen(true)}
             />
           )}
 
@@ -8526,7 +8597,7 @@ function ClientBillingScreen() {
   return (
     <section className="screen client-billing-screen">
       <div className="trainer-client-head">
-        <h2 className="screen-title">Billing &amp; Plan</h2>
+        <h2 className="screen-title">Billing</h2>
       </div>
       {error !== null && <p className="error-text">{errorMessage(error)}</p>}
       <div className="card dashboard-card">
@@ -10164,6 +10235,7 @@ function ClientProgramPanel({
 }
 
 type EditableTemplateBlock = {
+  source_block_id?: number;
   exercise_id: number | null;
   exercise_name: string;
   default_sets: number;
@@ -10203,6 +10275,12 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
   const [pickerIdx, setPickerIdx] = useState<number | null>(null);
   const [previewTemplate, setPreviewTemplate] = useState<WorkoutTemplate | null>(null);
   const [assignTemplate, setAssignTemplate] = useState<WorkoutTemplate | null>(null);
+  const [progClients, setProgClients] = useState<RosterClient[]>([]);
+  const [progClientId, setProgClientId] = useState<number | null>(null);
+  const [progPercent, setProgPercent] = useState("");
+  const [progLoading, setProgLoading] = useState(false);
+  const [progError, setProgError] = useState<unknown>(null);
+  const [progBasis, setProgBasis] = useState<Record<string, string>>({});
 
   const load = useCallback(async () => {
     try {
@@ -10219,6 +10297,52 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
   useEffect(() => {
     void load();
   }, [load]);
+  useEffect(() => {
+    if (editingId === null) return;
+    getWorkspaceClients(workspaceId)
+      .then((rows) => setProgClients((Array.isArray(rows) ? rows : []).filter((c) => c.status === "active")))
+      .catch(() => setProgClients([]));
+  }, [editingId, workspaceId]);
+
+  useEffect(() => {
+    if (typeof editingId !== "number" || progClientId === null) return;
+    let cancelled = false;
+    setProgLoading(true);
+    setProgError(null);
+    const pct = progPercent.trim() ? Number(progPercent) : undefined;
+    getTemplateProgression(editingId, progClientId, pct && pct > 0 ? pct : undefined)
+      .then((rows) => {
+        if (cancelled) return;
+        const suggestions = Array.isArray(rows) ? rows : [];
+        const basis: Record<string, string> = {};
+        setBlocks((cur) =>
+          cur.map((b) => {
+            const match =
+              suggestions.find((x) => b.source_block_id != null && x.block_id === b.source_block_id) ??
+              suggestions.find((x) => x.exercise_name.toLowerCase() === b.exercise_name.trim().toLowerCase());
+            if (!match) return b;
+            basis[b.exercise_name] = match.basis;
+            return {
+              ...b,
+              target_weight: match.suggested_weight ?? b.target_weight,
+              target_reps: match.suggested_reps ?? b.target_reps,
+            };
+          }),
+        );
+        setProgBasis(basis);
+      })
+      .catch((err) => {
+        if (!cancelled) setProgError(err);
+      })
+      .finally(() => {
+        if (!cancelled) setProgLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingId, progClientId, progPercent]);
+
 
   useEffect(() => {
     if (!designClient || editingId === null) {
@@ -10274,6 +10398,10 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
     setLevel("");
     setTags("");
     setBlocks([emptyBlock()]);
+    setProgBasis({});
+    setProgClientId(null);
+    setProgPercent("");
+    setProgError(null);
     setError(null);
     setMessage(null);
   }
@@ -10289,6 +10417,7 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
     setTags(t.tags ?? "");
     setBlocks(
       (t.blocks ?? []).map((b) => ({
+        source_block_id: b.id,
         exercise_id: b.exercise_id,
         exercise_name: b.exercise_name,
         default_sets: b.default_sets,
@@ -10300,6 +10429,10 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
         superset_group: b.superset_group != null ? String(b.superset_group) : "",
       })),
     );
+    setProgBasis({});
+    setProgClientId(designClient?.id ?? null);
+    setProgPercent("");
+    setProgError(null);
     setError(null);
     setMessage(null);
   }
@@ -10315,6 +10448,7 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
     setTags(t.tags ?? "");
     setBlocks(
       (t.blocks ?? []).map((b) => ({
+        source_block_id: b.id,
         exercise_id: b.exercise_id,
         exercise_name: b.exercise_name,
         default_sets: b.default_sets,
@@ -10326,6 +10460,10 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
         superset_group: b.superset_group != null ? String(b.superset_group) : "",
       })),
     );
+    setProgBasis({});
+    setProgClientId(client.id);
+    setProgPercent("");
+    setProgError(null);
     setError(null);
     setMessage(null);
   }
@@ -10718,6 +10856,64 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
                 </label>
               </div>
 
+              {editingId !== null && (
+                <div className="progression-panel">
+                  <div className="program-block-exercise">
+                    <strong className="small">Auto-progression</strong>
+                    {editingId === "new" && (
+                      <span className="muted small">Save the template first to load client history.</span>
+                    )}
+                  </div>
+                  <div className="program-block-fields">
+                    <label className="small">
+                      Client history
+                      <select
+                        className="input"
+                        value={progClientId ?? ""}
+                        disabled={editingId === "new"}
+                        onChange={(e) => {
+                          setProgBasis({});
+                          setProgClientId(e.target.value ? Number(e.target.value) : null);
+                        }}
+                      >
+                        <option value="">No client selected</option>
+                        {progClients.map((c) => (
+                          <option key={c.id} value={c.id}>{c.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="small">
+                      % 1RM (optional)
+                      <input
+                        className="input"
+                        type="number"
+                        min={1}
+                        max={100}
+                        value={progPercent}
+                        disabled={editingId === "new" || progClientId === null}
+                        placeholder="e.g. 75"
+                        onChange={(e) => setProgPercent(e.target.value)}
+                      />
+                    </label>
+                    <div className="small">
+                      {progLoading
+                        ? "Calculating…"
+                        : editingId === "new" || progClientId === null
+                          ? "Select a client to preview suggestions."
+                          : "Suggestions apply as you change the client or % 1RM."}
+                    </div>
+                  </div>
+                  {progError !== null && <p className="error-text small">{errorMessage(progError)}</p>}
+                  {Object.keys(progBasis).length > 0 && (
+                    <ul className="progression-basis small">
+                      {Object.entries(progBasis).map(([ex, basis]) => (
+                        <li key={ex}><strong>{ex}:</strong> {basis}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
               <div className="program-block-editor">
                 {blocks.map((b, idx) => (
                   <div key={idx} className="program-block-card">
@@ -11102,6 +11298,7 @@ function ProgramsV2Panel({
   const [weeks, setWeeks] = useState<EditableProgramWeek[]>([]);
   const [saving, setSaving] = useState(false);
   const [preview, setPreview] = useState<Program | null>(null);
+  const [previewCalendar, setPreviewCalendar] = useState(false);
   const [previewSel, setPreviewSel] = useState<{ weekIdx: number; dayIdx: number | null }>({ weekIdx: 0, dayIdx: null });
   const [assignTarget, setAssignTarget] = useState<Program | null>(null);
 
@@ -11358,11 +11555,13 @@ function ProgramsV2Panel({
             tabIndex={0}
             onClick={(e) => {
               if ((e.target as HTMLElement).closest("button, summary, details, a, input, select, textarea")) return;
+              setPreviewCalendar(false);
               setPreview(p);
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
+                setPreviewCalendar(false);
                 setPreview(p);
               }
             }}
@@ -11590,7 +11789,61 @@ function ProgramsV2Panel({
               ))}
             </div>
             {preview.description && <p className="small exercise-multiline" style={{ margin: 0 }}>{preview.description}</p>}
-            {(() => {
+            <div className="program-preview-view-toggle filter-pills">
+              <button
+                type="button"
+                className={"pill" + (!previewCalendar ? " active" : "")}
+                onClick={() => setPreviewCalendar(false)}
+              >
+                Workout view
+              </button>
+              <button
+                type="button"
+                className={"pill" + (previewCalendar ? " active" : "")}
+                onClick={() => setPreviewCalendar(true)}
+              >
+                Calendar view
+              </button>
+            </div>
+            {previewCalendar ? (
+              <div className="program-calendar" role="table" aria-label={`${preview.name} calendar`}>
+                <div className="program-calendar-row program-calendar-head" role="row">
+                  <span className="program-calendar-week" role="columnheader">Week</span>
+                  {WEEKDAY_NAMES.map((d) => (
+                    <span key={d} role="columnheader">{d}</span>
+                  ))}
+                </div>
+                {preview.weeks.map((w, wIdx) => (
+                  <div key={w.id} className="program-calendar-row" role="row">
+                    <div className="program-calendar-week" role="rowheader">
+                      <strong>W{w.week_number}</strong>
+                      {w.title && <span className="muted small">{w.title}</span>}
+                      {w.phase && <span className="badge">{w.phase}</span>}
+                    </div>
+                    {Array.from({ length: 7 }, (_, dow) => {
+                      const day = w.days.find((d) => d.day_of_week === dow);
+                      const hasSession = day?.template_id != null;
+                      return (
+                        <button
+                          key={dow}
+                          type="button"
+                          role="cell"
+                          className={"program-calendar-cell" + (hasSession ? " has-session" : "")}
+                          disabled={!hasSession}
+                          onClick={() => {
+                            const j = w.days.findIndex((d) => d.id === day?.id);
+                            setPreviewSel({ weekIdx: wIdx, dayIdx: j >= 0 ? j : null });
+                            setPreviewCalendar(false);
+                          }}
+                        >
+                          {hasSession ? templateName(day?.template_id) : "—"}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            ) : (() => {
               const week = preview.weeks[previewSel.weekIdx] ?? preview.weeks[0];
               const day = week?.days[previewSel.dayIdx ?? -1] ?? null;
               const dayTemplate = day?.template_id != null
@@ -12554,6 +12807,7 @@ function TemplatesScreen({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [savingDay, setSavingDay] = useState<number | null>(null);
+  const [preview, setPreview] = useState<WorkoutTemplate | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -12598,10 +12852,25 @@ function TemplatesScreen({
   }
 
   const shown = templates.filter((t) => (tab === "starters" ? t.is_builtin : !t.is_builtin));
+  const blockSummary = (t: WorkoutTemplate) => {
+    const count = (t.blocks ?? []).length;
+    const sets = (t.blocks ?? []).reduce((sum, b) => sum + (b.default_sets || 0), 0);
+    return `${count} exercise${count === 1 ? "" : "s"} · ${sets} set${sets === 1 ? "" : "s"}`;
+  };
 
   return (
-    <section className="screen">
-      <h2 className="screen-title">Templates</h2>
+    <section className="screen trainer-programs-screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">My Templates</h2>
+        <button
+          type="button"
+          className="btn primary"
+          onClick={() => setTab("starters")}
+          title="Start from a starter template"
+        >
+          Browse starters
+        </button>
+      </div>
 
       <div className="card weekly-split">
         <h3 className="section-title">Weekly Split</h3>
@@ -12620,9 +12889,12 @@ function TemplatesScreen({
             );
           })}
         </div>
+        <p className="muted small" style={{ margin: 0 }}>
+          Open a template to schedule it on weekdays or start a session.
+        </p>
       </div>
 
-      <div className="plan-tabs" role="tablist">
+      <div className="filter-pills" role="tablist">
         {(
           [
             ["mine", "My Templates"],
@@ -12644,59 +12916,126 @@ function TemplatesScreen({
       {loading && <p className="muted">Loading templates…</p>}
       {error !== null && <p className="error-text">{errorMessage(error)}</p>}
       {!loading && error === null && shown.length === 0 && (
-        <p className="muted">
-          {tab === "mine"
-            ? "No saved templates yet. Use \"Save as Template\" inside a session to add one."
-            : "No starter templates."}
-        </p>
+        <div className="card">
+          <p className="muted" style={{ margin: 0 }}>
+            {tab === "mine"
+              ? "No saved templates yet. Use \"Save as Template\" inside a session to add one."
+              : "No starter templates."}
+          </p>
+        </div>
       )}
-      <ul className="template-grid">
+      <ul className="program-grid">
         {shown.map((t) => (
-          <li key={t.id} className="card template-card">
-            <div className="template-card-head">
+          <li
+            key={t.id}
+            className="card program-card"
+            role="button"
+            tabIndex={0}
+            onClick={() => setPreview(t)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setPreview(t);
+              }
+            }}
+          >
+            <div className="program-card-head">
               <strong>{t.name}</strong>
-              <span className="badge">{GOAL_LABELS[t.goal] ?? t.goal}</span>
+              <div className="program-card-badges">
+                <span className="badge goal">{GOAL_LABELS[t.goal] ?? t.goal}</span>
+                {t.level && <span className="badge">{capitalize(t.level)}</span>}
+                {t.duration_min != null && t.duration_min > 0 && (
+                  <span className="badge">{t.duration_min} min</span>
+                )}
+              </div>
             </div>
-            <ul className="template-exercises">
-              {(t.blocks ?? []).map((b) => (
-                <li key={b.id}>
-                  <span>
-                    {b.exercise_name} <span className="muted small">×{b.default_sets}</span>
-                    {b.target_reps && <span className="muted small"> · {b.target_reps} reps</span>}
-                    {b.target_weight && <span className="muted small"> · {b.target_weight}</span>}
-                  </span>
-                </li>
-              ))}
-              {(t.blocks ?? []).length === 0 && <li className="muted small">No exercises</li>}
-            </ul>
-            <div className="weekday-pills" role="group" aria-label={"Assign " + t.name + " to weekdays"}>
-              {WEEKDAY_LETTERS.map((letter, day) => {
-                const active = scheduleByDay.get(day)?.template_id === t.id;
-                return (
-                  <button
-                    key={day}
-                    type="button"
-                    className={"weekday-pill" + (active ? " active" : "")}
-                    aria-pressed={active}
-                    aria-label={WEEKDAY_NAMES[day] + (active ? " (assigned)" : "")}
-                    title={WEEKDAY_NAMES[day]}
-                    disabled={savingDay !== null}
-                    onClick={() => void toggleDay(t, day)}
-                  >
-                    {letter}
-                  </button>
-                );
-              })}
+            {t.description && <p className="small program-card-desc">{t.description}</p>}
+            <div className="program-card-foot">
+              <span>{blockSummary(t)}</span>
             </div>
-            <button type="button" className="btn primary" onClick={() => onUse(t)}>
-              Use template
-            </button>
           </li>
         ))}
       </ul>
-      <p className="muted small">
-        Tap a weekday pill (M–S) to schedule a template. “Use template” starts a session for the day selected on the calendar.
-      </p>
+
+      {preview && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setPreview(null)}>
+          <div
+            className="card modal program-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Preview ${preview.name}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <h3>{preview.name}</h3>
+              <button type="button" className="btn icon" onClick={() => setPreview(null)} aria-label="Close preview">
+                ✕
+              </button>
+            </div>
+            <div className="exercise-detail-tags">
+              <span className="badge goal">{GOAL_LABELS[preview.goal] ?? preview.goal}</span>
+              {preview.level && <span className="badge">{capitalize(preview.level)}</span>}
+              {preview.duration_min != null && preview.duration_min > 0 && (
+                <span className="badge">{preview.duration_min} min</span>
+              )}
+              {preview.tags &&
+                preview.tags
+                  .split(",")
+                  .map((tag) => tag.trim())
+                  .filter(Boolean)
+                  .map((tag) => (
+                    <span key={tag} className="badge tag-badge" style={tagStyle(tag)}>
+                      {tag}
+                    </span>
+                  ))}
+            </div>
+            {preview.description && (
+              <p className="small exercise-multiline" style={{ margin: 0 }}>
+                {preview.description}
+              </p>
+            )}
+            <div className="intake-question">
+              <span className="section-title">Schedule on weekdays</span>
+              <div className="weekday-pills" role="group" aria-label={"Assign " + preview.name + " to weekdays"}>
+                {WEEKDAY_LETTERS.map((letter, day) => {
+                  const active = scheduleByDay.get(day)?.template_id === preview.id;
+                  return (
+                    <button
+                      key={day}
+                      type="button"
+                      className={"weekday-pill" + (active ? " active" : "")}
+                      aria-pressed={active}
+                      aria-label={WEEKDAY_NAMES[day] + (active ? " (assigned)" : "")}
+                      title={WEEKDAY_NAMES[day]}
+                      disabled={savingDay !== null}
+                      onClick={() => void toggleDay(preview, day)}
+                    >
+                      {letter}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <WorkoutPreviewView template={preview} />
+            <div className="survey-actions">
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  const t = preview;
+                  setPreview(null);
+                  onUse(t);
+                }}
+              >
+                Use template
+              </button>
+              <button type="button" className="btn" onClick={() => setPreview(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }
@@ -13422,8 +13761,10 @@ function HistoryScreen({
 
   return (
     <section className="screen">
-      <h2 className="screen-title">History &amp; Stats</h2>
-      <div className="plan-tabs" role="tablist">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">History &amp; Stats</h2>
+      </div>
+      <div className="filter-pills" role="tablist">
         {(
           [
             ["stats", "Stats"],
@@ -13621,12 +13962,6 @@ function HistoryScreen({
             ))}
           </ul>
         </div>
-      )}
-      {clientId === undefined && (
-        <>
-          <MyGoalsPanel />
-          <SelfBodyMetricsPanel userId={targetUserId} unit={unit} />
-        </>
       )}
     </section>
   );
@@ -19488,3 +19823,1106 @@ function ArchiveWarningModal({
   );
 }
 
+
+const INTAKE_KIND_LABELS: Record<IntakeFormKind, string> = {
+  intake: "Intake",
+  parq: "PAR-Q",
+  waiver: "Waiver",
+  consent: "Consent",
+  custom: "Custom",
+};
+
+const INTAKE_QUESTION_TYPES: { value: IntakeQuestionType; label: string }[] = [
+  { value: "text", label: "Short text" },
+  { value: "textarea", label: "Long text" },
+  { value: "yes_no", label: "Yes / No" },
+  { value: "single_choice", label: "Single choice" },
+  { value: "multi_choice", label: "Multiple choice" },
+  { value: "checkbox", label: "Checkbox" },
+  { value: "signature", label: "Signature" },
+  { value: "date", label: "Date" },
+  { value: "number", label: "Number" },
+];
+
+type IntakeQuestionDraft = {
+  label: string;
+  question_type: IntakeQuestionType;
+  options: string;
+  required: boolean;
+  help_text: string;
+};
+
+function emptyIntakeQuestion(): IntakeQuestionDraft {
+  return { label: "", question_type: "text", options: "", required: false, help_text: "" };
+}
+
+function intakeStatusBadge(status: string) {
+  if (status === "reviewed") return <span className="badge reviewed-badge">Reviewed</span>;
+  if (status === "submitted") return <span className="badge unreviewed">Submitted</span>;
+  return <span className="badge">Pending</span>;
+}
+
+function IntakeAnswerValue({
+  question,
+  value,
+  onChange,
+  disabled,
+}: {
+  question: IntakeQuestion;
+  value: string;
+  onChange: (value: string) => void;
+  disabled: boolean;
+}) {
+  const opts = question.options
+    .split(/\r?\n/)
+    .map((o) => o.trim())
+    .filter(Boolean);
+  switch (question.question_type) {
+    case "textarea":
+      return (
+        <textarea
+          className="input exercise-textarea"
+          value={value}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      );
+    case "yes_no":
+      return (
+        <select className="input" value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
+          <option value="">Select…</option>
+          <option value="Yes">Yes</option>
+          <option value="No">No</option>
+        </select>
+      );
+    case "single_choice":
+      return (
+        <select className="input" value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
+          <option value="">Select…</option>
+          {opts.map((o) => (
+            <option key={o} value={o}>{o}</option>
+          ))}
+        </select>
+      );
+    case "multi_choice": {
+      const selected = value ? value.split("\n").filter(Boolean) : [];
+      return (
+        <div className="intake-multi">
+          {opts.map((o) => (
+            <label key={o} className="intake-choice">
+              <input
+                type="checkbox"
+                checked={selected.includes(o)}
+                disabled={disabled}
+                onChange={(e) => {
+                  const next = e.target.checked ? [...selected, o] : selected.filter((x) => x !== o);
+                  onChange(next.join("\n"));
+                }}
+              />
+              <span>{o}</span>
+            </label>
+          ))}
+        </div>
+      );
+    }
+    case "checkbox":
+      return (
+        <label className="intake-choice">
+          <input
+            type="checkbox"
+            checked={value === "Yes"}
+            disabled={disabled}
+            onChange={(e) => onChange(e.target.checked ? "Yes" : "")}
+          />
+          <span>{question.label}</span>
+        </label>
+      );
+    case "date":
+      return (
+        <input className="input" type="date" value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)} />
+      );
+    case "number":
+      return (
+        <input className="input" type="number" value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)} />
+      );
+    case "signature":
+      return (
+        <input
+          className="input intake-signature"
+          value={value}
+          disabled={disabled}
+          placeholder="Type your full name"
+          onChange={(e) => onChange(e.target.value)}
+        />
+      );
+    default:
+      return (
+        <input className="input" value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)} />
+      );
+  }
+}
+
+function IntakeScreen({
+  isCoach,
+  workspaceId,
+}: {
+  isCoach: boolean;
+  workspaceId: number | null;
+}) {
+  const [forms, setForms] = useState<IntakeForm[]>([]);
+  const [assignments, setAssignments] = useState<IntakeAssignmentSummary[]>([]);
+  const [clients, setClients] = useState<RosterClient[]>([]);
+  const [tab, setTab] = useState<"forms" | "assignments">("forms");
+  const [statusFilter, setStatusFilter] = useState<"all" | "pending" | "submitted" | "reviewed">("all");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const [editingForm, setEditingForm] = useState<IntakeForm | "new" | null>(null);
+  const [formName, setFormName] = useState("");
+  const [formKind, setFormKind] = useState<IntakeFormKind>("custom");
+  const [formDescription, setFormDescription] = useState("");
+  const [questionDrafts, setQuestionDrafts] = useState<IntakeQuestionDraft[]>([emptyIntakeQuestion()]);
+  const [questionsLocked, setQuestionsLocked] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const [assignForm, setAssignForm] = useState<IntakeForm | null>(null);
+  const [assignSelected, setAssignSelected] = useState<number[]>([]);
+  const [assignDue, setAssignDue] = useState("");
+  const [assignError, setAssignError] = useState<unknown>(null);
+  const [assigning, setAssigning] = useState(false);
+
+  const [detail, setDetail] = useState<IntakeAssignmentDetail | null>(null);
+  const [answers, setAnswers] = useState<Record<number, string>>({});
+  const [reviewNote, setReviewNote] = useState("");
+  const [detailError, setDetailError] = useState<unknown>(null);
+  const [detailSaving, setDetailSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setError(null);
+      if (isCoach && workspaceId != null) {
+        const [formRows, assignmentRows, clientRows] = await Promise.all([
+          listIntakeForms(workspaceId),
+          listIntakeAssignments({ workspace_id: workspaceId }),
+          getWorkspaceClients(workspaceId).catch(() => []),
+        ]);
+        setForms(Array.isArray(formRows) ? formRows : []);
+        setAssignments(Array.isArray(assignmentRows) ? assignmentRows : []);
+        setClients((Array.isArray(clientRows) ? clientRows : []).filter((c) => c.status === "active"));
+      } else if (!isCoach) {
+        const rows = await listIntakeAssignments();
+        setAssignments(Array.isArray(rows) ? rows : []);
+        setForms([]);
+      }
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [isCoach, workspaceId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    if (!detail) return;
+    const next: Record<number, string> = {};
+    for (const a of detail.answers ?? []) next[a.question_id] = a.answer;
+    setAnswers(next);
+    setReviewNote(detail.assignment.coach_note ?? "");
+    setDetailError(null);
+  }, [detail]);
+
+  function startNewForm() {
+    setEditingForm("new");
+    setFormName("");
+    setFormKind("custom");
+    setFormDescription("");
+    setQuestionDrafts([emptyIntakeQuestion()]);
+    setQuestionsLocked(false);
+    setError(null);
+    setMessage(null);
+  }
+
+  function startEditForm(form: IntakeForm) {
+    setEditingForm(form);
+    setFormName(form.name);
+    setFormKind(form.kind);
+    setFormDescription(form.description ?? "");
+    setQuestionDrafts(
+      (form.questions ?? []).map((q) => ({
+        label: q.label,
+        question_type: q.question_type,
+        options: q.options ?? "",
+        required: q.required,
+        help_text: q.help_text ?? "",
+      })),
+    );
+    setQuestionsLocked(form.assigned_count > 0);
+    setError(null);
+    setMessage(null);
+  }
+
+  async function saveForm(e: FormEvent) {
+    e.preventDefault();
+    if (workspaceId == null || !formName.trim() || editingForm === null) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const questions: IntakeQuestionInput[] = questionDrafts
+        .filter((q) => q.label.trim())
+        .map((q) => ({
+          label: q.label.trim(),
+          question_type: q.question_type,
+          options: q.options.trim(),
+          required: q.required,
+          help_text: q.help_text.trim(),
+        }));
+      if (editingForm === "new") {
+        const created = await createIntakeForm({
+          workspace_id: workspaceId,
+          name: formName.trim(),
+          kind: formKind,
+          description: formDescription.trim(),
+          questions,
+        });
+        setMessage(`Created "${created.name}"`);
+      } else {
+        await updateIntakeForm(editingForm.id, {
+          name: formName.trim(),
+          kind: formKind,
+          description: formDescription.trim(),
+          ...(questionsLocked ? {} : { questions }),
+        });
+        setMessage(`Saved "${formName.trim()}"`);
+      }
+      setEditingForm(null);
+      await load();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function removeForm(form: IntakeForm) {
+    if (!window.confirm(`Archive "${form.name}"? Existing assignments are kept.`)) return;
+    try {
+      await deleteIntakeForm(form.id);
+      setMessage(`Archived "${form.name}"`);
+      await load();
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  async function submitAssign(e: FormEvent) {
+    e.preventDefault();
+    if (!assignForm || assignSelected.length === 0) {
+      setAssignError(new Error("Select at least one client."));
+      return;
+    }
+    setAssigning(true);
+    setAssignError(null);
+    try {
+      const res = await assignIntakeForm(assignForm.id, {
+        client_ids: assignSelected,
+        workspace_id: workspaceId ?? undefined,
+        ...(assignDue ? { due_date: assignDue } : {}),
+      });
+      setAssignForm(null);
+      setAssignSelected([]);
+      setAssignDue("");
+      setMessage(
+        `Assigned "${assignForm.name}": ${res.assignments_created} sent` +
+          (res.assignments_skipped > 0 ? `, ${res.assignments_skipped} already active.` : "."),
+      );
+      await load();
+    } catch (err) {
+      setAssignError(err);
+    } finally {
+      setAssigning(false);
+    }
+  }
+
+  async function openDetail(id: number) {
+    setDetailError(null);
+    try {
+      const d = await getIntakeAssignment(id);
+      setDetail(d);
+    } catch (err) {
+      setError(err);
+    }
+  }
+
+  async function submitAnswers(e: FormEvent) {
+    e.preventDefault();
+    if (!detail) return;
+    setDetailSaving(true);
+    setDetailError(null);
+    try {
+      const missing = detail.form.questions.find(
+        (q) => q.required && !(answers[q.id] ?? "").trim(),
+      );
+      if (missing) {
+        setDetailError(new Error(`Please answer: ${missing.label}`));
+        return;
+      }
+      const updated = await submitIntakeAssignment(
+        detail.assignment.id,
+        detail.form.questions.map((q) => ({ question_id: q.id, answer: (answers[q.id] ?? "").trim() })),
+      );
+      setDetail(updated);
+      setMessage(`Submitted "${detail.form.name}"`);
+      await load();
+    } catch (err) {
+      setDetailError(err);
+    } finally {
+      setDetailSaving(false);
+    }
+  }
+
+  async function saveReview(e: FormEvent) {
+    e.preventDefault();
+    if (!detail) return;
+    setDetailSaving(true);
+    setDetailError(null);
+    try {
+      const updated = await reviewIntakeAssignment(detail.assignment.id, reviewNote.trim());
+      setDetail(updated);
+      setMessage(`Reviewed "${detail.form.name}"`);
+      await load();
+    } catch (err) {
+      setDetailError(err);
+    } finally {
+      setDetailSaving(false);
+    }
+  }
+
+  const filteredAssignments =
+    statusFilter === "all" ? assignments : assignments.filter((a) => a.status === statusFilter);
+
+  if (!isCoach && workspaceId == null) {
+    // Client view does not require an active coach workspace id.
+  }
+
+  if (isCoach && workspaceId == null) {
+    return <p className="muted">Select a coaching workspace to manage intake forms.</p>;
+  }
+
+  const answerFor = (questionId: number) => answers[questionId] ?? "";
+
+  return (
+    <section className="screen intake-screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">{isCoach ? "Intake forms" : "Forms"}</h2>
+        {isCoach && (
+          <div className="coach-link-actions">
+            <button type="button" className="btn primary" onClick={startNewForm}>
+              + New form
+            </button>
+          </div>
+        )}
+      </div>
+
+      {isCoach && (
+        <div className="filter-pills" role="tablist" aria-label="Intake sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "forms"}
+            className={"pill" + (tab === "forms" ? " active" : "")}
+            onClick={() => setTab("forms")}
+          >
+            Forms
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "assignments"}
+            className={"pill" + (tab === "assignments" ? " active" : "")}
+            onClick={() => setTab("assignments")}
+          >
+            Assigned
+          </button>
+        </div>
+      )}
+
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {message && <p className="auth-ok">{message}</p>}
+      {loading && <p className="muted">Loading forms…</p>}
+
+      {isCoach && tab === "forms" && (
+        <>
+          {!loading && forms.length === 0 && (
+            <div className="card">
+              <p className="muted" style={{ margin: 0 }}>
+                No intake forms yet. Create one or start with the starter set.
+              </p>
+            </div>
+          )}
+          <ul className="program-grid">
+            {forms.map((f) => (
+              <li key={f.id} className="card program-card intake-card">
+                <div className="program-card-head">
+                  <strong>{f.name}</strong>
+                  <div className="program-card-badges">
+                    <span className="badge goal">{INTAKE_KIND_LABELS[f.kind] ?? f.kind}</span>
+                    <span className="badge">{f.questions.length} question{f.questions.length === 1 ? "" : "s"}</span>
+                  </div>
+                </div>
+                {f.description && <p className="small program-card-desc">{f.description}</p>}
+                <div className="program-card-foot">
+                  <span>
+                    {f.assigned_count > 0
+                      ? `${f.assigned_count} assigned · ${f.pending_count} pending`
+                      : "Not assigned yet"}
+                  </span>
+                  <span className="intake-card-actions">
+                    <button
+                      type="button"
+                      className="btn small primary"
+                      onClick={() => {
+                        setAssignForm(f);
+                        setAssignSelected([]);
+                        setAssignDue("");
+                        setAssignError(null);
+                      }}
+                    >
+                      Assign
+                    </button>
+                    <button type="button" className="btn small" onClick={() => startEditForm(f)}>
+                      Edit
+                    </button>
+                    <button type="button" className="btn small danger-outline" onClick={() => void removeForm(f)}>
+                      Archive
+                    </button>
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+
+      {((isCoach && tab === "assignments") || !isCoach) && (
+        <>
+          {isCoach && (
+            <div className="filter-pills intake-filters">
+              {(["all", "pending", "submitted", "reviewed"] as const).map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  className={"pill" + (statusFilter === st ? " active" : "")}
+                  onClick={() => setStatusFilter(st)}
+                >
+                  {st === "all" ? "All" : st.charAt(0).toUpperCase() + st.slice(1)}
+                </button>
+              ))}
+            </div>
+          )}
+          {!loading && filteredAssignments.length === 0 && (
+            <div className="card">
+              <p className="muted" style={{ margin: 0 }}>
+                {isCoach ? "No assigned forms yet." : "No forms assigned to you."}
+              </p>
+            </div>
+          )}
+          <ul className="intake-assignment-list">
+            {filteredAssignments.map((a) => (
+              <li key={a.id} className="card intake-assignment-row">
+                <button type="button" className="intake-assignment-open" onClick={() => void openDetail(a.id)}>
+                  <span className="intake-assignment-main">
+                    <strong>{a.form_name}</strong>
+                    <span className="muted small">
+                      {INTAKE_KIND_LABELS[a.form_kind] ?? a.form_kind}
+                      {isCoach ? ` · ${a.client_name}` : ""}
+                      {a.due_date ? ` · Due ${formatShortDate(a.due_date)}` : ""}
+                    </span>
+                  </span>
+                  <span className="intake-assignment-meta">
+                    {intakeStatusBadge(a.status)}
+                    <span className="muted small">
+                      {a.answered_count}/{a.question_count} answered
+                    </span>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+
+      {editingForm !== null && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setEditingForm(null)}>
+          <div
+            className="card modal program-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={editingForm === "new" ? "New intake form" : "Edit intake form"}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <h3>{editingForm === "new" ? "New intake form" : "Edit intake form"}</h3>
+              <button type="button" className="btn icon" onClick={() => setEditingForm(null)} aria-label="Close form editor">
+                ✕
+              </button>
+            </div>
+            <form className="assignment-form" onSubmit={(e) => void saveForm(e)}>
+              <div className="exercise-form-grid">
+                <label className="small">
+                  Name
+                  <input className="input" value={formName} onChange={(e) => setFormName(e.target.value)} required />
+                </label>
+                <label className="small">
+                  Type
+                  <select className="input" value={formKind} onChange={(e) => setFormKind(e.target.value as IntakeFormKind)}>
+                    {Object.entries(INTAKE_KIND_LABELS).map(([value, label]) => (
+                      <option key={value} value={value}>{label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="small wide">
+                  Description
+                  <textarea
+                    className="input exercise-textarea"
+                    value={formDescription}
+                    onChange={(e) => setFormDescription(e.target.value)}
+                    placeholder="Shown to the client before they fill the form."
+                  />
+                </label>
+              </div>
+              {questionsLocked && (
+                <p className="muted small" style={{ margin: 0 }}>
+                  Questions are locked because this form has already been assigned. Duplicate it to change questions.
+                </p>
+              )}
+              <div className="intake-question-editor">
+                {questionDrafts.map((q, idx) => (
+                  <div key={idx} className="program-block-card">
+                    <div className="program-block-exercise">
+                      <span className="muted small">Question #{idx + 1}</span>
+                      <span className="program-block-move">
+                        <button
+                          type="button"
+                          className="btn icon"
+                          disabled={questionsLocked}
+                          onClick={() => setQuestionDrafts((cur) => cur.filter((_, i) => i !== idx))}
+                          aria-label="Remove question"
+                        >
+                          ✕
+                        </button>
+                      </span>
+                    </div>
+                    <div className="program-block-fields">
+                      <label className="small">
+                        Question
+                        <input
+                          className="input"
+                          value={q.label}
+                          disabled={questionsLocked}
+                          onChange={(e) =>
+                            setQuestionDrafts((cur) => cur.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))
+                          }
+                        />
+                      </label>
+                      <label className="small">
+                        Type
+                        <select
+                          className="input"
+                          value={q.question_type}
+                          disabled={questionsLocked}
+                          onChange={(e) =>
+                            setQuestionDrafts((cur) =>
+                              cur.map((x, i) => (i === idx ? { ...x, question_type: e.target.value as IntakeQuestionType } : x)),
+                            )
+                          }
+                        >
+                          {INTAKE_QUESTION_TYPES.map((qt) => (
+                            <option key={qt.value} value={qt.value}>{qt.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="small">
+                        Required
+                        <input
+                          type="checkbox"
+                          checked={q.required}
+                          disabled={questionsLocked}
+                          onChange={(e) =>
+                            setQuestionDrafts((cur) => cur.map((x, i) => (i === idx ? { ...x, required: e.target.checked } : x)))
+                          }
+                        />
+                      </label>
+                      {(q.question_type === "single_choice" || q.question_type === "multi_choice") && (
+                        <label className="small">
+                          Options (one per line)
+                          <textarea
+                            className="input exercise-textarea"
+                            value={q.options}
+                            disabled={questionsLocked}
+                            onChange={(e) =>
+                              setQuestionDrafts((cur) => cur.map((x, i) => (i === idx ? { ...x, options: e.target.value } : x)))
+                            }
+                          />
+                        </label>
+                      )}
+                      <label className="small program-block-notes">
+                        Helper text
+                        <input
+                          className="input"
+                          value={q.help_text}
+                          disabled={questionsLocked}
+                          onChange={(e) =>
+                            setQuestionDrafts((cur) => cur.map((x, i) => (i === idx ? { ...x, help_text: e.target.value } : x)))
+                          }
+                        />
+                      </label>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="survey-actions">
+                <button
+                  type="button"
+                  className="btn small"
+                  disabled={questionsLocked}
+                  onClick={() => setQuestionDrafts((cur) => [...cur, emptyIntakeQuestion()])}
+                >
+                  + Add question
+                </button>
+                <button type="submit" className="btn primary" disabled={saving}>
+                  {saving ? "Saving…" : "Save form"}
+                </button>
+                <button type="button" className="btn" onClick={() => setEditingForm(null)}>Cancel</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {assignForm && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setAssignForm(null)}>
+          <div
+            className="card modal program-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Assign ${assignForm.name}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <h3>Assign “{assignForm.name}”</h3>
+              <button type="button" className="btn icon" onClick={() => setAssignForm(null)} aria-label="Close assign modal">
+                ✕
+              </button>
+            </div>
+            <form className="assignment-form" onSubmit={(e) => void submitAssign(e)}>
+              <div>
+                <span className="small muted">Clients</span>
+                <div className="program-client-picker">
+                  {clients.map((c) => (
+                    <label key={c.id} className="intake-choice">
+                      <input
+                        type="checkbox"
+                        checked={assignSelected.includes(c.id)}
+                        onChange={(e) =>
+                          setAssignSelected((cur) =>
+                            e.target.checked ? [...cur, c.id] : cur.filter((x) => x !== c.id),
+                          )
+                        }
+                      />
+                      <span>{c.name}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+              <label className="small">
+                Due date (optional)
+                <input className="input" type="date" value={assignDue} onChange={(e) => setAssignDue(e.target.value)} />
+              </label>
+              {assignError !== null && <p className="error-text">{errorMessage(assignError)}</p>}
+              <div className="survey-actions">
+                <button type="submit" className="btn primary" disabled={assigning}>
+                  {assigning ? "Assigning…" : "Assign form"}
+                </button>
+                <button type="button" className="btn" onClick={() => setAssignForm(null)}>Cancel</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {detail && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setDetail(null)}>
+          <div
+            className="card modal program-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${detail.assignment.form_name} — ${detail.assignment.client_name}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <div>
+                <h3>{detail.assignment.form_name}</h3>
+                <p className="muted small" style={{ margin: 0 }}>
+                  {isCoach ? detail.assignment.client_name : `Assigned ${formatShortDate(detail.assignment.assigned_at.slice(0, 10))}`}
+                  {detail.assignment.due_date ? ` · Due ${formatShortDate(detail.assignment.due_date)}` : ""}
+                </p>
+              </div>
+              <button type="button" className="btn icon" onClick={() => setDetail(null)} aria-label="Close form detail">
+                ✕
+              </button>
+            </div>
+            <div className="exercise-detail-tags">
+              {intakeStatusBadge(detail.assignment.status)}
+              <span className="badge">{INTAKE_KIND_LABELS[detail.form.kind] ?? detail.form.kind}</span>
+            </div>
+            {detail.form.description && (
+              <p className="small muted" style={{ margin: 0 }}>{detail.form.description}</p>
+            )}
+
+            <form
+              className="assignment-form"
+              onSubmit={(e) => void (isCoach ? saveReview(e) : submitAnswers(e))}
+            >
+              <div className="intake-question-list">
+                {detail.form.questions.map((q) => {
+                  const value = answerFor(q.id);
+                  const readOnly = isCoach || detail.assignment.status !== "pending";
+                  if (q.question_type === "checkbox") {
+                    return (
+                      <div key={q.id} className="intake-question">
+                        <IntakeAnswerValue
+                          question={q}
+                          value={value}
+                          disabled={readOnly}
+                          onChange={(v) => setAnswers((cur) => ({ ...cur, [q.id]: v }))}
+                        />
+                      </div>
+                    );
+                  }
+                  return (
+                    <div key={q.id} className="intake-question">
+                      <label className="small">
+                        <span>
+                          {q.label}
+                          {q.required && <span className="muted"> *</span>}
+                        </span>
+                        {q.help_text && <span className="muted small">{q.help_text}</span>}
+                      </label>
+                      {readOnly ? (
+                        <p className="intake-answer-readonly">
+                          {value
+                            ? q.question_type === "multi_choice"
+                              ? value.split("\n").filter(Boolean).join(", ")
+                              : value
+                            : "—"}
+                        </p>
+                      ) : (
+                        <IntakeAnswerValue
+                          question={q}
+                          value={value}
+                          disabled={readOnly}
+                          onChange={(v) => setAnswers((cur) => ({ ...cur, [q.id]: v }))}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {isCoach && detail.assignment.status !== "pending" && (
+                <label className="small">
+                  Coach note
+                  <textarea
+                    className="input exercise-textarea"
+                    value={reviewNote}
+                    onChange={(e) => setReviewNote(e.target.value)}
+                    placeholder="Optional note saved with this review."
+                  />
+                </label>
+              )}
+              {detailError !== null && <p className="error-text">{errorMessage(detailError)}</p>}
+
+              <div className="survey-actions">
+                {isCoach ? (
+                  detail.assignment.status === "pending" ? (
+                    <span className="muted small">Waiting for the client to submit.</span>
+                  ) : (
+                    <button type="submit" className="btn primary" disabled={detailSaving}>
+                      {detailSaving ? "Saving…" : detail.assignment.status === "reviewed" ? "Update review" : "Mark reviewed"}
+                    </button>
+                  )
+                ) : detail.assignment.status === "pending" ? (
+                  <button type="submit" className="btn primary" disabled={detailSaving}>
+                    {detailSaving ? "Submitting…" : "Submit form"}
+                  </button>
+                ) : (
+                  <span className="muted small">
+                    {detail.assignment.status === "reviewed"
+                      ? detail.assignment.reviewed_at
+                        ? `Reviewed ${formatShortDate(detail.assignment.reviewed_at.slice(0, 10))}`
+                        : "Reviewed by your coach."
+                      : "Submitted — waiting for coach review."}
+                  </span>
+                )}
+                <button type="button" className="btn" onClick={() => setDetail(null)}>Close</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function ClientTrainingPlanScreen({
+  onOpenDay,
+  onStart,
+}: {
+  onOpenDay: (date: string) => void;
+  onStart: (template: WorkoutTemplate, assignmentId: number) => void;
+}) {
+  const [assignments, setAssignments] = useState<Assignment[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const rows = await listAssignments();
+      setAssignments(Array.isArray(rows) ? rows : []);
+      setError(null);
+    } catch (err) {
+      setError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const dated = useMemo(
+    () =>
+      (assignments ?? [])
+        .filter((a) => a.scheduled_date || a.start_date)
+        .map((a) => ({ ...a, effectiveDate: a.scheduled_date ?? a.start_date ?? "" }))
+        .sort((a, b) =>
+          a.effectiveDate === b.effectiveDate
+            ? a.id - b.id
+            : a.effectiveDate < b.effectiveDate
+              ? -1
+              : 1,
+        ),
+    [assignments],
+  );
+
+  const programGroups = useMemo(() => {
+    const groups = new Map<number, { name: string; rows: typeof dated }>();
+    for (const a of dated) {
+      if (a.program_id == null) continue;
+      const key = a.program_id;
+      const existing = groups.get(key);
+      if (existing) existing.rows.push(a);
+      else groups.set(key, { name: a.program_name ?? "Assigned program", rows: [a] });
+    }
+    return Array.from(groups.entries()).map(([id, g]) => {
+      const first = g.rows[0]?.effectiveDate;
+      const anchor = first ? parseIsoDate(first) : null;
+      const rows = g.rows.map((a) => {
+        let week = 1;
+        if (anchor) {
+          const d = parseIsoDate(a.effectiveDate);
+          week = Math.floor((d.getTime() - anchor.getTime()) / (7 * 86400000)) + 1;
+        }
+        return { ...a, weekNumber: Math.max(1, week) };
+      });
+      const weeks = new Map<number, typeof rows>();
+      for (const r of rows) {
+        const arr = weeks.get(r.weekNumber) ?? [];
+        arr.push(r);
+        weeks.set(r.weekNumber, arr);
+      }
+      return {
+        id,
+        name: g.name,
+        rows,
+        weeks: Array.from(weeks.entries()).sort((a, b) => a[0] - b[0]),
+        completed: rows.filter((r) => r.completed_at).length,
+      };
+    });
+  }, [dated]);
+
+  const standalone = useMemo(() => dated.filter((a) => a.program_id == null), [dated]);
+
+  function renderSessionRow(a: Assignment & { effectiveDate: string; weekNumber?: number }) {
+    const template = a.template;
+    return (
+      <li key={a.id} className="plan-session-row">
+        <div className="plan-session-main">
+          <span className="plan-session-date muted small">{formatShortDate(a.effectiveDate)}</span>
+          <strong>{a.template_name}</strong>
+          {a.completed_at && <span className="badge reviewed-badge">Completed</span>}
+        </div>
+        <div className="plan-session-actions">
+          {template && !a.completed_at && (
+            <button type="button" className="btn small primary" onClick={() => onStart(template, a.id)}>
+              Start
+            </button>
+          )}
+          <button type="button" className="btn small" onClick={() => onOpenDay(a.effectiveDate)}>
+            Open day
+          </button>
+        </div>
+      </li>
+    );
+  }
+
+  return (
+    <section className="screen trainer-programs-screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Training Plan</h2>
+      </div>
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      {loading && <p className="muted">Loading your plan…</p>}
+      {!loading && dated.length === 0 && (
+        <div className="card">
+          <p className="muted" style={{ margin: 0 }}>
+            No workouts assigned yet. Your coach's program sessions will appear here.
+          </p>
+        </div>
+      )}
+
+      {programGroups.map((g) => (
+        <div key={g.id} className="card plan-program-card">
+          <div className="program-card-head">
+            <strong>{g.name}</strong>
+            <div className="program-card-badges">
+              <span className="badge goal">Program</span>
+              <span className="badge">
+                {g.completed}/{g.rows.length} completed
+              </span>
+            </div>
+          </div>
+          <div className="plan-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((g.completed / Math.max(1, g.rows.length)) * 100)}>
+            <div className="plan-progress-fill" style={{ width: `${Math.round((g.completed / Math.max(1, g.rows.length)) * 100)}%` }} />
+          </div>
+          {g.weeks.map(([weekNum, rows]) => (
+            <div key={weekNum} className="plan-week">
+              <h4 className="section-title">Week {weekNum}</h4>
+              <ul className="plan-session-list">
+                {rows.map((r) => renderSessionRow(r))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      ))}
+
+      {standalone.length > 0 && (
+        <div className="card plan-program-card">
+          <div className="program-card-head">
+            <strong>Assigned workouts</strong>
+          </div>
+          <ul className="plan-session-list">
+            {standalone.map((a) => renderSessionRow(a))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function ClientProgressScreen({
+  currentUserId,
+  unit,
+  onOpenAccount,
+}: {
+  currentUserId: number;
+  unit: WeightUnit;
+  onOpenAccount: () => void;
+}) {
+  const [tab, setTab] = useState<"goals" | "body" | "profile">("goals");
+  const [profile, setProfile] = useState<ClientProfile | null>(null);
+  const [profileError, setProfileError] = useState<unknown>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+
+  useEffect(() => {
+    if (tab !== "profile" || profile !== null) return;
+    let cancelled = false;
+    setProfileLoading(true);
+    getMyProfile()
+      .then((p) => {
+        if (!cancelled) setProfile(p);
+      })
+      .catch((err) => {
+        if (!cancelled) setProfileError(err);
+      })
+      .finally(() => {
+        if (!cancelled) setProfileLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, profile]);
+
+  return (
+    <section className="screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Progress</h2>
+      </div>
+      <div className="filter-pills" role="tablist" aria-label="Progress sections">
+        {(
+          [
+            ["goals", "Goals"],
+            ["body", "Body & Photos"],
+            ["profile", "Profile"],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={tab === key}
+            className={"pill" + (tab === key ? " active" : "")}
+            onClick={() => setTab(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {tab === "goals" && <MyGoalsPanel />}
+      {tab === "body" && <SelfBodyMetricsPanel userId={currentUserId} unit={unit} />}
+      {tab === "profile" && (
+        <div className="card plan-program-card">
+          <div className="program-card-head">
+            <strong>Personal details</strong>
+            <button type="button" className="btn small" onClick={onOpenAccount}>
+              Edit in Account
+            </button>
+          </div>
+          {profileLoading && <p className="muted small" style={{ margin: 0 }}>Loading profile…</p>}
+          {profileError !== null && (
+            <p className="muted small" style={{ margin: 0 }}>
+              Profile details aren't available yet — add them from your Account.
+            </p>
+          )}
+          {profile && (
+            <dl className="client-profile-list">
+              <div><dt>Name</dt><dd>{profile.name}</dd></div>
+              <div><dt>Email</dt><dd>{profile.email}</dd></div>
+              <div><dt>Phone</dt><dd>{profile.phone || "—"}</dd></div>
+              <div><dt>Date of birth</dt><dd>{profile.date_of_birth || "—"}</dd></div>
+              <div><dt>Address</dt><dd>{profile.address || "—"}</dd></div>
+              <div><dt>Emergency contact</dt><dd>{profile.emergency_contact_name ? `${profile.emergency_contact_name} · ${profile.emergency_contact_phone ?? ""}` : "—"}</dd></div>
+              <div><dt>Goals</dt><dd>{profile.goals || "—"}</dd></div>
+              <div><dt>Tags</dt><dd>{profile.tags || "—"}</dd></div>
+            </dl>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

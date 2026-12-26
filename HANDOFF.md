@@ -1,14 +1,14 @@
 # GymNote Handoff
 
-**Last commit:** `0625886` on `main` — `feat: workspaces, scheduling/timezones, billing/tax/invoices, themes, exercise context, program builder`
+**Last commit:** `0f2572c` on `main` — `feat: multi-week programs v2, session-style previews, demo seed, card polish` (+ uncommitted Programs extras & intake forms work)
 
-**Working tree:** **uncommitted changes on top of `0625886`** (Programs v2 multi-week, session-style preview, card cleanup, demo program seed, exercise image/context/alias fixes). See §7 for exact resume state.
+**Working tree:** **uncommitted changes on top of `0f2572c`** (program assignment sync on edit, auto-progression/%1RM suggestions, program calendar view, intake/PAR-Q/waiver forms). See §7 for exact resume state.
 
 **Verification (last run):**
-- `cargo test` → **111 passed, 0 failed**
+- `cargo test` → **113 passed, 0 failed**
 - `npm --prefix web run build` → passes (`tsc --noEmit` + vite build)
 - `gymnote-backend.service` active on `:3000` serving current binary + `web/dist` (200)
-- DB: 45 tables, 297 exercises, 297 with description/cues/equipment, 614 free-exercise-db demo image links, 8 custom templates, 3 multi-week programs, 20 workout assignments.
+- DB: 49 tables, 297 exercises, 297 with description/cues/equipment, 614 free-exercise-db demo image links, 8 custom templates, 3 multi-week programs, 20 workout assignments.
 
 **Design docs:** `.kiro/HIGH_LEVEL_DESIGN.md` + `.kiro/designs/<area>.md` (low-level designs). See `.kiro/README.md`.
 
@@ -146,3 +146,32 @@ Priority suggestion: Programs v2 → messaging/chat → exercise media/licensing
 2. Programs extras: auto-progression/%1RM suggestions; sync existing assignments when program edited; program calendar view; client-side view of program context (generated assignments already appear in client Today/assignments).
 3. Exercise media licensing decision (free-exercise-db images demo-only/unclear; RepDB free tier attribution/local WebP was tried but disliked visually; Kinetic MIT text/YouTube links option).
 4. Broader roadmap from §3: messaging/chat, check-ins/nutrition, payments/offboarding, calendar sync, analytics, DB pooling/WAL/Postgres path.
+
+
+---
+
+## 8. Programs Extras + Intake Forms (uncommitted)
+
+- **Programs assignment sync:** `PATCH /api/programs/{id}` with `weeks` now regenerates future uncompleted assignments for already-assigned clients from the new weeks/days (past/completed kept; duplicate guard retained). Uses shared `schedule_program_assignments` helper.
+- **Auto-progression / %1RM:** `GET /api/templates/{id}/progression?client_id=&percent_1rm=` returns per-block suggestions from that client's latest completed working sets (double progression or % of estimated 1RM). Template editor has an Auto-progression panel (client select + optional %1RM) that fills target weight/reps and shows basis.
+- **Program calendar view:** Program preview modal has Workout view / Calendar view toggle (weeks × Mon–Sun grid with template names; clicking a session cell jumps to its workout preview).
+- **Intake forms (intake/PAR-Q/waiver/consent):**
+  - DB migration `migrate_intake_forms`: `intake_forms`, `intake_form_questions`, `intake_assignments`, `intake_answers`. DB now 49 tables.
+  - API: `GET/POST /api/intake/forms`, `GET/PATCH/DELETE /api/intake/forms/{id}`, `POST /api/intake/forms/{id}/assign`, `GET /api/intake/assignments`, `GET /api/intake/assignments/{id}`, `POST /api/intake/assignments/{id}/submit`, `PATCH /api/intake/assignments/{id}/review`. First coach list auto-seeds 3 starter forms (New Client Intake, PAR-Q+, Liability Waiver & Consent). Questions locked once form has assignments. Notifications on assign/submit.
+  - Frontend: `IntakeScreen` with coach tabs **Forms** (cards, create/edit builder, assign multi-client + due date, archive) and **Assigned** (filter by status, detail modal with answers, coach note, mark reviewed); client nav **Forms** lists own assignments and fills pending forms (all question types incl. yes/no, choices, checkbox, signature, date/number), read-only after submit.
+  - Nav: coach **Intake**, client **Forms**.
+- **Tests:** added `template_progression_suggestions_use_client_history` and `intake_forms_seed_assign_submit_and_review`; updated program test for assignment sync. **113 passing**; web build passes; backend restarted on `:3000` (200).
+- **Resume:** commit this work, then next roadmap items (reminder worker, messaging/chat, check-ins/nutrition, payments/offboarding, calendar sync, analytics).
+
+---
+
+## 9. Client Side Consistency (uncommitted)
+
+- Assignment API now returns `program_id`, `program_day_id`, `program_name` (`ASSIGNMENT_SELECT` left-joins `programs`; TS `Assignment` updated).
+- Client nav: **Today / Training Plan / Sessions / My Templates / History & Stats / Progress / Exercises / Forms / Billing**; hash routes `#/plan`, `#/progress`.
+- **Training Plan** (read-only): groups assigned sessions by program with week number, completion progress bar, per-session Start / Open day actions, plus standalone assigned workouts. Uses same card/tab language as trainer Programs.
+- **Progress** screen: Goals / Body & Photos tabs moving `MyGoalsPanel` + `SelfBodyMetricsPanel` out of the bottom of History & Stats.
+- Client **My Templates** label (same limited personal template screen); trainer authoring/program tools stay coach-only.
+- Verified: 113 tests pass, web build passes, backend restarted on `:3000` (200).
+- **Consistency pass:** My Templates page retitled/restyled (header row, clean previewable cards, click preview modal with weekday scheduling + Use template, empty-state card); History & Stats header/tabs aligned; Billing title trimmed to "Billing"; Progress tabs aligned to filter-pills.
+- **Today header + Progress Profile tab:** Today has standard header with active program context + Training Plan shortcut; Progress adds Profile tab (personal/emergency/goal details) with Edit in Account action; Sessions/Billing inner cards restyled to surface-2/border tiers; Forms tabs unified.

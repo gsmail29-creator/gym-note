@@ -261,8 +261,64 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
     migrate_billing_v2(&conn)?;
     migrate_exercises_v2(&conn)?;
     migrate_exercises_context(&conn)?;
+    migrate_intake_forms(&conn)?;
 
     Ok(conn)
+}
+
+/// Intake, PAR-Q, waiver and consent forms assigned to clients.
+fn migrate_intake_forms(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS intake_forms (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            trainer_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name         TEXT NOT NULL,
+            description  TEXT NOT NULL DEFAULT '',
+            kind         TEXT NOT NULL DEFAULT 'custom',
+            created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+            archived_at  TEXT
+        );
+        CREATE TABLE IF NOT EXISTS intake_form_questions (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            form_id       INTEGER NOT NULL REFERENCES intake_forms(id) ON DELETE CASCADE,
+            label         TEXT NOT NULL,
+            question_type TEXT NOT NULL DEFAULT 'text',
+            options       TEXT NOT NULL DEFAULT '',
+            required      INTEGER NOT NULL DEFAULT 0,
+            help_text     TEXT NOT NULL DEFAULT '',
+            sort_order    INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS intake_assignments (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            form_id      INTEGER NOT NULL REFERENCES intake_forms(id) ON DELETE CASCADE,
+            trainer_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            client_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            status       TEXT NOT NULL DEFAULT 'pending',
+            due_date     TEXT,
+            assigned_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            submitted_at TEXT,
+            reviewed_at  TEXT,
+            reviewed_by  INTEGER,
+            coach_note   TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS intake_answers (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            assignment_id INTEGER NOT NULL REFERENCES intake_assignments(id) ON DELETE CASCADE,
+            question_id   INTEGER NOT NULL REFERENCES intake_form_questions(id) ON DELETE CASCADE,
+            answer        TEXT NOT NULL DEFAULT '',
+            UNIQUE(assignment_id, question_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_intake_forms_workspace ON intake_forms(workspace_id, archived_at);
+        CREATE INDEX IF NOT EXISTS idx_intake_questions_form ON intake_form_questions(form_id, sort_order);
+        CREATE INDEX IF NOT EXISTS idx_intake_assignments_workspace ON intake_assignments(workspace_id, status);
+        CREATE INDEX IF NOT EXISTS idx_intake_assignments_client ON intake_assignments(client_id, status);
+        CREATE INDEX IF NOT EXISTS idx_intake_answers_assignment ON intake_answers(assignment_id);
+        ",
+    )?;
+    Ok(())
 }
 
 /// Trainer-connected Stripe billing (Trainerize-style): plan session type/size,

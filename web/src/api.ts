@@ -2046,6 +2046,9 @@ export interface Assignment {
   created_at: string;
   completed_session_id: number | null;
   completed_at: string | null;
+  program_id: number | null;
+  program_day_id: number | null;
+  program_name: string | null;
   template: WorkoutTemplate | null;
 }
 
@@ -2642,5 +2645,180 @@ export function importTrainHeroicBatch(
 ): Promise<ImportTrainHeroicBatchResponse> {
   return request<ImportTrainHeroicBatchResponse>("POST", "/api/import/trainheroic/batch", {
     sessions,
+  });
+}
+
+// ---------- Template progression suggestions ----------
+
+export interface ProgressionSuggestion {
+  block_id: number;
+  exercise_id: number | null;
+  exercise_name: string;
+  suggested_weight: string | null;
+  suggested_reps: string | null;
+  last_weight: number | null;
+  last_reps: number | null;
+  estimated_1rm: number | null;
+  basis: string;
+}
+
+export function getTemplateProgression(
+  templateId: number,
+  clientId: number,
+  percent1rm?: number,
+): Promise<ProgressionSuggestion[]> {
+  return request<ProgressionSuggestion[]>(
+    "GET",
+    `/api/templates/${templateId}/progression` +
+      query({ client_id: clientId, ...(percent1rm ? { percent_1rm: percent1rm } : {}) }),
+  );
+}
+
+// ---------- Intake / PAR-Q / waiver forms ----------
+
+export type IntakeFormKind = "intake" | "parq" | "waiver" | "consent" | "custom";
+export type IntakeQuestionType =
+  | "text"
+  | "textarea"
+  | "yes_no"
+  | "single_choice"
+  | "multi_choice"
+  | "checkbox"
+  | "signature"
+  | "date"
+  | "number";
+
+export interface IntakeQuestion {
+  id: number;
+  label: string;
+  question_type: IntakeQuestionType;
+  options: string;
+  required: boolean;
+  help_text: string;
+  sort_order: number;
+}
+
+export interface IntakeForm {
+  id: number;
+  workspace_id: number;
+  trainer_id: number;
+  name: string;
+  description: string;
+  kind: IntakeFormKind;
+  created_at: string;
+  assigned_count: number;
+  pending_count: number;
+  questions: IntakeQuestion[];
+}
+
+export interface IntakeQuestionInput {
+  label: string;
+  question_type?: IntakeQuestionType;
+  options?: string;
+  required?: boolean;
+  help_text?: string;
+}
+
+export interface CreateIntakeFormRequest {
+  workspace_id: number;
+  name: string;
+  description?: string;
+  kind?: IntakeFormKind;
+  questions?: IntakeQuestionInput[];
+}
+
+export interface UpdateIntakeFormRequest {
+  name?: string;
+  description?: string;
+  kind?: IntakeFormKind;
+  questions?: IntakeQuestionInput[];
+}
+
+export interface IntakeAssignmentSummary {
+  id: number;
+  form_id: number;
+  form_name: string;
+  form_kind: IntakeFormKind;
+  workspace_id: number;
+  trainer_id: number;
+  client_id: number;
+  client_name: string;
+  status: "pending" | "submitted" | "reviewed";
+  due_date: string | null;
+  assigned_at: string;
+  submitted_at: string | null;
+  reviewed_at: string | null;
+  reviewed_by: number | null;
+  coach_note: string;
+  question_count: number;
+  answered_count: number;
+}
+
+export interface IntakeAnswer {
+  question_id: number;
+  answer: string;
+}
+
+export interface IntakeAssignmentDetail {
+  assignment: IntakeAssignmentSummary;
+  form: IntakeForm;
+  answers: IntakeAnswer[];
+}
+
+export function listIntakeForms(workspaceId: number): Promise<IntakeForm[]> {
+  return request<IntakeForm[]>("GET", "/api/intake/forms" + query({ workspace_id: workspaceId }));
+}
+
+export function createIntakeForm(body: CreateIntakeFormRequest): Promise<IntakeForm> {
+  return request<IntakeForm>("POST", "/api/intake/forms", body);
+}
+
+export function updateIntakeForm(
+  formId: number,
+  body: UpdateIntakeFormRequest,
+): Promise<IntakeForm> {
+  return request<IntakeForm>("PATCH", `/api/intake/forms/${formId}`, body);
+}
+
+export function deleteIntakeForm(formId: number): Promise<void> {
+  return request<void>("DELETE", `/api/intake/forms/${formId}`);
+}
+
+export function assignIntakeForm(
+  formId: number,
+  body: { client_ids: number[]; workspace_id?: number; due_date?: string },
+): Promise<{ assignments_created: number; assignments_skipped: number }> {
+  return request<{ assignments_created: number; assignments_skipped: number }>(
+    "POST",
+    `/api/intake/forms/${formId}/assign`,
+    body,
+  );
+}
+
+export function listIntakeAssignments(
+  filters: { workspace_id?: number; client_id?: number; status?: string } = {},
+): Promise<IntakeAssignmentSummary[]> {
+  return request<IntakeAssignmentSummary[]>("GET", "/api/intake/assignments" + query(filters));
+}
+
+export function getIntakeAssignment(assignmentId: number): Promise<IntakeAssignmentDetail> {
+  return request<IntakeAssignmentDetail>("GET", `/api/intake/assignments/${assignmentId}`);
+}
+
+export function submitIntakeAssignment(
+  assignmentId: number,
+  answers: { question_id: number; answer: string }[],
+): Promise<IntakeAssignmentDetail> {
+  return request<IntakeAssignmentDetail>("POST", `/api/intake/assignments/${assignmentId}/submit`, {
+    answers,
+  });
+}
+
+export function reviewIntakeAssignment(
+  assignmentId: number,
+  coachNote: string,
+): Promise<IntakeAssignmentDetail> {
+  return request<IntakeAssignmentDetail>("PATCH", `/api/intake/assignments/${assignmentId}/review`, {
+    coach_note: coachNote,
   });
 }

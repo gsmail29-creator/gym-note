@@ -4540,6 +4540,17 @@ async fn multi_week_program_crud_validation_and_assignment_scheduling() {
     assert_eq!(up["weeks"].as_array().unwrap().len(), 3);
     assert_eq!(up["weeks"][0]["days"][0]["template_id"], t2);
 
+    // Editing weeks syncs future assignments: the removed days are gone and the
+    // remaining session points at the updated template.
+    let synced = s
+        .get_as(client, &format!("/api/assignments?workspace_id={ws}"))
+        .await
+        .json();
+    let synced_rows = synced.as_array().unwrap();
+    assert_eq!(synced_rows.len(), 1);
+    assert_eq!(synced_rows[0]["template_id"], t2);
+    assert_eq!(synced_rows[0]["scheduled_date"], "2027-01-04");
+
     // Archive removes from list but leaves existing assignments.
     s.delete_as(coach, &format!("/api/programs/{program_id}"))
         .await
@@ -4550,7 +4561,7 @@ async fn multi_week_program_crud_validation_and_assignment_scheduling() {
         .get_as(client, &format!("/api/assignments?workspace_id={ws}"))
         .await
         .json();
-    assert_eq!(assignments_after.as_array().unwrap().len(), 3);
+    assert_eq!(assignments_after.as_array().unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8562,4 +8573,261 @@ async fn trainer_recurring_bookings_list_delete_and_slot_cancel() {
     s.delete(&format!("/api/trainers/{}/slots/{slot}", sc.a))
         .await
         .assert_status(400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_progression_suggestions_use_client_history() {
+    let s = TestServer::start().await;
+    let coach = create_user(&s, "Prog Coach", "progcoach@example.com", "trainer").await;
+    let client = create_user(&s, "Prog Client", "progclient@example.com", "client").await;
+    let ws = s
+        .post_as(coach, "/api/workspaces", json!({ "name": "Prog Studio", "kind": "coaching" }))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let member_id = s
+        .post_as(coach, &format!("/api/workspaces/{ws}/clients"), json!({ "email": "progclient@example.com" }))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    s.post_as(client, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await
+        .assert_status(200);
+
+    let template_id = s
+        .post_as(
+            coach,
+            "/api/templates",
+            json!({
+                "name": "Progression Base",
+                "workspace_id": ws,
+                "blocks": [
+                    { "exercise_name": "Bench Press", "default_sets": 3, "target_reps": "5-8" }
+                ]
+            }),
+        )
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+
+    // No history yet.
+    let none = s
+        .get_as(coach, &format!("/api/templates/{template_id}/progression?client_id={client}"))
+        .await;
+    none.assert_status(200);
+    let rows = none.json();
+    assert_eq!(rows[0]["suggested_weight"], Value::Null);
+
+    // Client logs working sets for Bench Press.
+    let sid = s
+        .post_as(client, "/api/sessions", json!({ "title": "Push", "user_id": client, "session_date": "2026-12-20" }))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let bid = s
+        .post_as(
+            client,
+            &format!("/api/sessions/{sid}/blocks"),
+            json!({ "exercise_name": "Bench Press", "block_type": "strength" }),
+        )
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    for _ in 0..3 {
+        s.post_as(
+            client,
+            &format!("/api/blocks/{bid}/sets"),
+            json!({ "weight": 100.0, "reps": 8, "completed": true }),
+        )
+        .await
+        .assert_status(201);
+    }
+
+    let after = s
+        .get_as(coach, &format!("/api/templates/{template_id}/progression?client_id={client}"))
+        .await
+        .json();
+    assert_eq!(after[0]["exercise_name"], "Bench Press");
+    assert!(after[0]["suggested_weight"].as_str().unwrap().contains("105"));
+    assert_eq!(after[0]["suggested_reps"], "5");
+
+    let pct = s
+        .get_as(
+            coach,
+            &format!("/api/templates/{template_id}/progression?client_id={client}&percent_1rm=80"),
+        )
+        .await
+        .json();
+    assert!(pct[0]["suggested_weight"].is_string());
+    assert!(pct[0]["basis"].as_str().unwrap().contains("80%"));
+
+    // Client cannot read another user's suggestions without coaching access.
+    let other = create_user(&s, "Other Client", "otherprog@example.com", "client").await;
+    s.get_as(other, &format!("/api/templates/{template_id}/progression?client_id={client}"))
+        .await
+        .assert_status(403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn intake_forms_seed_assign_submit_and_review() {
+    let s = TestServer::start().await;
+    let coach = create_user(&s, "Intake Coach", "icoach@example.com", "trainer").await;
+    let client = create_user(&s, "Intake Client", "iclient@example.com", "client").await;
+    let ws = s
+        .post_as(coach, "/api/workspaces", json!({ "name": "Intake Studio", "kind": "coaching" }))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    let member_id = s
+        .post_as(coach, &format!("/api/workspaces/{ws}/clients"), json!({ "email": "iclient@example.com" }))
+        .await
+        .json()["id"]
+        .as_i64()
+        .unwrap();
+    s.post_as(client, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await
+        .assert_status(200);
+
+    // Default forms seed on first list (intake, PAR-Q, waiver).
+    let forms = s
+        .get_as(coach, &format!("/api/intake/forms?workspace_id={ws}"))
+        .await
+        .json();
+    let forms = forms.as_array().unwrap();
+    assert_eq!(forms.len(), 3);
+    assert!(forms.iter().any(|f| f["kind"] == "parq"));
+    assert!(forms.iter().any(|f| f["kind"] == "waiver"));
+    assert!(forms.iter().all(|f| !f["questions"].as_array().unwrap().is_empty()));
+
+    // Create a custom form with required + optional questions.
+    let created = s
+        .post_as(
+            coach,
+            "/api/intake/forms",
+            json!({
+                "workspace_id": ws,
+                "name": "Kickoff Check-in",
+                "kind": "custom",
+                "description": "Before week one",
+                "questions": [
+                    { "label": "Sleep hours", "question_type": "number", "required": true },
+                    { "label": "Injuries", "question_type": "textarea", "required": false }
+                ]
+            }),
+        )
+        .await;
+    created.assert_status(201);
+    let form = created.json();
+    let form_id = form["id"].as_i64().unwrap();
+    assert_eq!(form["questions"].as_array().unwrap().len(), 2);
+
+    // Assign to client.
+    let assigned = s
+        .post_as(
+            coach,
+            &format!("/api/intake/forms/{form_id}/assign"),
+            json!({ "client_ids": [client], "workspace_id": ws, "due_date": "2027-01-10" }),
+        )
+        .await;
+    assigned.assert_status(200);
+    assert_eq!(assigned.json()["assignments_created"], 1);
+    // Duplicate active assignment is skipped.
+    let dup = s
+        .post_as(
+            coach,
+            &format!("/api/intake/forms/{form_id}/assign"),
+            json!({ "client_ids": [client], "workspace_id": ws }),
+        )
+        .await
+        .json();
+    assert_eq!(dup["assignments_created"], 0);
+    assert_eq!(dup["assignments_skipped"], 1);
+
+    // Client sees it as pending.
+    let mine = s.get_as(client, "/api/intake/assignments").await.json();
+    assert_eq!(mine.as_array().unwrap().len(), 1);
+    let assignment_id = mine[0]["id"].as_i64().unwrap();
+    assert_eq!(mine[0]["status"], "pending");
+
+    // Missing required answer -> 400.
+    let q_id = form["questions"][0]["id"].as_i64().unwrap();
+    s.post_as(client, &format!("/api/intake/assignments/{assignment_id}/submit"), json!({ "answers": [] }))
+        .await
+        .assert_status(400);
+
+    // Valid submit.
+    let submitted = s
+        .post_as(
+            client,
+            &format!("/api/intake/assignments/{assignment_id}/submit"),
+            json!({ "answers": [
+                { "question_id": q_id, "answer": "7.5" },
+                { "question_id": form["questions"][1]["id"], "answer": "None" }
+            ] }),
+        )
+        .await;
+    submitted.assert_status(200);
+    let submitted = submitted.json();
+    assert_eq!(submitted["assignment"]["status"], "submitted");
+    assert_eq!(submitted["answers"].as_array().unwrap().len(), 2);
+
+    // Coach sees detail and marks reviewed with note.
+    let detail = s
+        .get_as(coach, &format!("/api/intake/assignments/{assignment_id}"))
+        .await
+        .json();
+    assert_eq!(detail["assignment"]["client_name"], "Intake Client");
+    assert_eq!(detail["answers"][0]["answer"], "7.5");
+
+    let reviewed = s
+        .patch_as(
+            coach,
+            &format!("/api/intake/assignments/{assignment_id}/review"),
+            json!({ "coach_note": "Looks good" }),
+        )
+        .await;
+    reviewed.assert_status(200);
+    let reviewed = reviewed.json();
+    assert_eq!(reviewed["assignment"]["status"], "reviewed");
+    assert_eq!(reviewed["assignment"]["coach_note"], "Looks good");
+
+    // Reviewed forms cannot be edited question-wise, and client cannot submit again.
+    s.patch_as(
+        coach,
+        &format!("/api/intake/forms/{form_id}"),
+        json!({ "questions": [{ "label": "Changed", "question_type": "text" }] }),
+    )
+    .await
+    .assert_status(400);
+    s.post_as(client, &format!("/api/intake/assignments/{assignment_id}/submit"), json!({ "answers": [] }))
+        .await
+        .assert_status(400);
+
+    // Client can read reviewed detail with coach note.
+    let client_detail = s
+        .get_as(client, &format!("/api/intake/assignments/{assignment_id}"))
+        .await
+        .json();
+    assert_eq!(client_detail["assignment"]["status"], "reviewed");
+    assert_eq!(client_detail["assignment"]["coach_note"], "Looks good");
+
+    // Archive removes from forms list.
+    s.delete_as(coach, &format!("/api/intake/forms/{form_id}"))
+        .await
+        .assert_status(204);
+    let forms_after = s
+        .get_as(coach, &format!("/api/intake/forms?workspace_id={ws}"))
+        .await
+        .json();
+    assert!(!forms_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["id"] == form_id));
 }

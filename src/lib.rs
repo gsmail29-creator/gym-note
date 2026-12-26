@@ -3674,6 +3674,9 @@ struct AssignmentResponse {
     created_at: String,
     completed_session_id: Option<i64>,
     completed_at: Option<String>,
+    program_id: Option<i64>,
+    program_day_id: Option<i64>,
+    program_name: Option<String>,
     template: Option<TemplateResponse>,
 }
 
@@ -3698,6 +3701,9 @@ fn assignment_from_row(
         completed_session_id: row.get(11)?,
         completed_at: row.get(12)?,
         workspace_id: row.get(13)?,
+        program_id: row.get(14)?,
+        program_day_id: row.get(15)?,
+        program_name: row.get(16)?,
         template,
     })
 }
@@ -3705,9 +3711,11 @@ fn assignment_from_row(
 const ASSIGNMENT_SELECT: &str = "
     SELECT a.id, a.trainer_id, a.client_id, a.template_id, t.name,
            a.scheduled_date, a.day_of_week, a.start_date, a.end_date, a.notes, a.created_at,
-           a.completed_session_id, a.completed_at, a.workspace_id
+           a.completed_session_id, a.completed_at, a.workspace_id,
+           a.program_id, a.program_day_id, p.name
     FROM workout_assignments a
-    JOIN workout_templates t ON t.id = a.template_id";
+    JOIN workout_templates t ON t.id = a.template_id
+    LEFT JOIN programs p ON p.id = a.program_id";
 
 async fn list_assignments(
     State(state): State<AppState>,
@@ -16952,6 +16960,32 @@ async fn update_program(
     }
     if let Some(weeks) = payload.weeks {
         let planned = validate_program_weeks(&conn, weeks)?;
+        // Capture each client's schedule anchor (Monday of their start week) so the
+        // existing assignments can be regenerated against the edited program.
+        let mut anchors: Vec<(i64, NaiveDate)> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT client_id, MIN(scheduled_date) FROM workout_assignments
+                     WHERE program_id = ?1 AND archived_at IS NULL AND scheduled_date IS NOT NULL
+                     GROUP BY client_id",
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let rows = stmt
+                .query_map([program_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            for (client_id, min_date) in rows {
+                if let Ok(d) = NaiveDate::parse_from_str(min_date.trim(), "%Y-%m-%d") {
+                    let monday = d - chrono::Duration::days(d.weekday().num_days_from_monday() as i64);
+                    anchors.push((client_id, monday));
+                }
+            }
+        }
+        let today = chrono::Utc::now().date_naive();
         let tx = conn.transaction().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         tx.execute("DELETE FROM program_weeks WHERE program_id = ?1", [program_id])
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -16962,6 +16996,31 @@ async fn update_program(
                 (planned.len() as i64, program_id),
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+        let updated_program = load_program(&tx, program_id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let (Some(ws), true) = (workspace_id, !anchors.is_empty()) {
+            tx.execute(
+                "DELETE FROM workout_assignments
+                 WHERE program_id = ?1 AND archived_at IS NULL
+                   AND completed_at IS NULL AND completed_session_id IS NULL
+                   AND (scheduled_date IS NULL OR scheduled_date >= date('now'))",
+                [program_id],
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            for (client_id, monday) in anchors {
+                schedule_program_assignments(
+                    &tx,
+                    authed.id,
+                    client_id,
+                    ws,
+                    &updated_program,
+                    monday,
+                    "",
+                    Some(today),
+                )?;
+            }
         }
         tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
@@ -17005,6 +17064,82 @@ async fn delete_program(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn schedule_program_assignments(
+    conn: &rusqlite::Connection,
+    trainer_id: i64,
+    client_id: i64,
+    workspace_id: i64,
+    program: &ProgramResponse,
+    monday: NaiveDate,
+    assign_notes: &str,
+    from_date: Option<NaiveDate>,
+) -> Result<(i64, i64), StatusCode> {
+    let mut created = 0i64;
+    let mut skipped = 0i64;
+    for week in &program.weeks {
+        for day in &week.days {
+            let Some(template_id) = day.template_id else { continue };
+            let days_offset = (week.week_number - 1) * 7 + day.day_of_week;
+            let scheduled = monday + chrono::Duration::days(days_offset);
+            if let Some(from) = from_date {
+                if scheduled < from {
+                    continue;
+                }
+            }
+            let date_str = scheduled.format("%Y-%m-%d").to_string();
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM workout_assignments
+                     WHERE trainer_id = ?1 AND client_id = ?2 AND template_id = ?3
+                       AND scheduled_date = ?4 AND archived_at IS NULL LIMIT 1",
+                    (trainer_id, client_id, template_id, &date_str),
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if existing.is_some() {
+                skipped += 1;
+                continue;
+            }
+            let notes = if !day.notes.trim().is_empty() {
+                day.notes.trim().to_string()
+            } else {
+                assign_notes.to_string()
+            };
+            let notes_opt = if notes.is_empty() { None } else { Some(notes.as_str()) };
+            let label = if !week.title.trim().is_empty() {
+                format!("{} · W{} {}", program.name, week.week_number, week.title.trim())
+            } else if !week.phase.trim().is_empty() {
+                format!("{} · W{} {}", program.name, week.week_number, week.phase.trim())
+            } else {
+                format!("{} · Week {}", program.name, week.week_number)
+            };
+            let full_notes = match notes_opt {
+                Some(n) => format!("{} · {}", label, n),
+                None => label,
+            };
+            conn.execute(
+                "INSERT INTO workout_assignments
+                    (trainer_id, client_id, template_id, scheduled_date, notes, workspace_id, program_id, program_day_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (
+                    trainer_id,
+                    client_id,
+                    template_id,
+                    &date_str,
+                    &full_notes,
+                    workspace_id,
+                    program.id,
+                    day.id,
+                ),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            created += 1;
+        }
+    }
+    Ok((created, skipped))
+}
+
 async fn assign_program(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -17045,70 +17180,1060 @@ async fn assign_program(
         if !client_member {
             return Err(StatusCode::FORBIDDEN);
         }
-        for week in &program.weeks {
-            for day in &week.days {
-                let Some(template_id) = day.template_id else { continue };
-                let days_offset = (week.week_number - 1) * 7 + day.day_of_week;
-                let scheduled = monday + chrono::Duration::days(days_offset);
-                let date_str = scheduled.format("%Y-%m-%d").to_string();
-                let existing: Option<i64> = tx
-                    .query_row(
-                        "SELECT id FROM workout_assignments
-                         WHERE trainer_id = ?1 AND client_id = ?2 AND template_id = ?3
-                           AND scheduled_date = ?4 AND archived_at IS NULL LIMIT 1",
-                        (authed.id, *client_id, template_id, &date_str),
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                if existing.is_some() {
-                    skipped += 1;
-                    continue;
-                }
-                let notes = if !day.notes.trim().is_empty() {
-                    day.notes.trim().to_string()
-                } else if !assign_notes.is_empty() {
-                    assign_notes.clone()
-                } else {
-                    String::new()
-                };
-                let notes_opt = if notes.is_empty() { None } else { Some(notes.as_str()) };
-                let label = if !week.title.trim().is_empty() {
-                    format!("{} · W{} {}", program.name, week.week_number, week.title.trim())
-                } else if !week.phase.trim().is_empty() {
-                    format!("{} · W{} {}", program.name, week.week_number, week.phase.trim())
-                } else {
-                    format!("{} · Week {}", program.name, week.week_number)
-                };
-                let full_notes = match notes_opt {
-                    Some(n) => format!("{} · {}", label, n),
-                    None => label,
-                };
-                tx.execute(
-                    "INSERT INTO workout_assignments
-                        (trainer_id, client_id, template_id, scheduled_date, notes, workspace_id, program_id, program_day_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    (
-                        authed.id,
-                        *client_id,
-                        template_id,
-                        &date_str,
-                        &full_notes,
-                        workspace_id,
-                        program_id,
-                        day.id,
-                    ),
-                )
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                created += 1;
-            }
-        }
+        let (c, s) = schedule_program_assignments(
+            &tx,
+            authed.id,
+            *client_id,
+            workspace_id,
+            &program,
+            monday,
+            &assign_notes,
+            None,
+        )?;
+        created += c;
+        skipped += s;
     }
     tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(AssignProgramResponse {
         assignments_created: created,
         assignments_skipped: skipped,
     }))
+}
+
+#[derive(Deserialize)]
+struct ProgressionQuery {
+    client_id: i64,
+    percent_1rm: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct ProgressionSuggestion {
+    block_id: i64,
+    exercise_id: Option<i64>,
+    exercise_name: String,
+    suggested_weight: Option<String>,
+    suggested_reps: Option<String>,
+    last_weight: Option<f64>,
+    last_reps: Option<i64>,
+    estimated_1rm: Option<f64>,
+    basis: String,
+}
+
+fn parse_rep_range(target: &str) -> Option<(i64, i64)> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let nums: Vec<i64> = trimmed
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|s| s.parse::<i64>().ok())
+        .collect();
+    match nums.as_slice() {
+        [a] => Some((*a, *a)),
+        [a, b, ..] => Some((*a, (*b).max(*a))),
+        [] => None,
+    }
+}
+
+fn round_to_increment(weight: f64, unit_is_lb: bool) -> f64 {
+    let inc = if unit_is_lb { 5.0 } else { 2.5 };
+    (weight / inc).round() * inc
+}
+
+fn format_weight_number(weight: f64) -> String {
+    if (weight.fract()).abs() < 0.001 {
+        format!("{}", weight.round() as i64)
+    } else {
+        format!("{:.1}", weight)
+    }
+}
+
+async fn template_progression_suggestions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(template_id): Path<i64>,
+    Query(query): Query<ProgressionQuery>,
+) -> Result<Json<Vec<ProgressionSuggestion>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let template = load_template(&conn, template_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let allowed = authed.id == query.client_id || can_coach_user(&conn, authed.id, query.client_id)?;
+    if !allowed {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(ws) = template.workspace_id {
+        if !can_manage_workspace(&conn, ws, authed.id)? && authed.id != query.client_id {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    let percent = query.percent_1rm.filter(|p| *p > 0.0 && *p <= 100.0);
+    let unit_is_lb = conn
+        .query_row(
+            "SELECT default_weight_unit FROM users WHERE id = ?1",
+            [query.client_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(|u| u.eq_ignore_ascii_case("lb"))
+        .unwrap_or(false);
+    let mut out = Vec::new();
+    for block in &template.blocks {
+        // Most recent session that logged working sets for this exercise.
+        let mut stmt = conn
+            .prepare(
+                "SELECT st.weight, st.reps
+                 FROM sessions s
+                 JOIN blocks b ON b.session_id = s.id
+                 JOIN sets st ON st.block_id = b.id
+                 WHERE s.user_id = ?1
+                   AND b.exercise_name = ?2 COLLATE NOCASE
+                   AND st.completed = 1
+                   AND (st.reps IS NOT NULL OR st.weight IS NOT NULL)
+                   AND st.set_type = 'working'
+                   AND s.archived_at IS NULL
+                   AND b.archived_at IS NULL
+                 ORDER BY s.session_date DESC, s.id DESC, st.set_number DESC
+                 LIMIT 20",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows: Vec<(Option<f64>, Option<i64>)> = stmt
+            .query_map((query.client_id, &block.exercise_name), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let weights: Vec<f64> = rows.iter().filter_map(|(w, _)| *w).filter(|w| *w > 0.0).collect();
+        let reps_list: Vec<i64> = rows.iter().filter_map(|(_, r)| *r).collect();
+        let last_weight = weights.iter().cloned().fold(None, |a, b| Some(a.map_or(b, |x: f64| x.max(b))));
+        let last_reps = reps_list.first().copied();
+        let estimated_1rm = last_weight.map(|w| {
+            let reps = last_reps.unwrap_or(1).max(1) as f64;
+            w * (1.0 + reps / 30.0)
+        });
+        let target_range = parse_rep_range(&block.target_reps);
+        let (mut suggested_weight, mut suggested_reps, basis) = if let Some(pct) = percent {
+            match estimated_1rm {
+                Some(orm) => {
+                    let w = round_to_increment(orm * pct / 100.0, unit_is_lb);
+                    (
+                        Some(w),
+                        target_range.map(|(lo, _)| lo.to_string()).or_else(|| last_reps.map(|r| r.to_string())),
+                        format!("{}% of estimated 1RM ({:.0})", pct, orm),
+                    )
+                }
+                None => (None, None, "No completed history for this exercise yet".to_string()),
+            }
+        } else {
+            match (last_weight, last_reps) {
+                (Some(w), Some(prev_reps)) => {
+                    let (lo, hi) = target_range.unwrap_or((prev_reps, prev_reps.max(8)));
+                    let top_reps = reps_list.first().copied().unwrap_or(prev_reps);
+                    let hit_top = reps_list.first().map(|_| top_reps >= hi).unwrap_or(false);
+                    if hit_top && w > 0.0 {
+                        let inc = if unit_is_lb { 5.0 } else { 2.5 };
+                        (
+                            Some(round_to_increment(w + inc, unit_is_lb)),
+                            Some(lo.to_string()),
+                            format!("Hit {} reps at {} — add load, reset to {} reps", hi, format_weight_number(w), lo),
+                        )
+                    } else {
+                        (
+                            Some(w),
+                            Some(hi.to_string()),
+                            format!("Keep {} and build toward {} reps", format_weight_number(w), hi),
+                        )
+                    }
+                }
+                _ => (None, None, "No completed history for this exercise yet".to_string()),
+            }
+        };
+        if suggested_weight.is_none() && suggested_reps.is_none() && percent.is_none() {
+            suggested_weight = None;
+            suggested_reps = None;
+        }
+        out.push(ProgressionSuggestion {
+            block_id: block.id,
+            exercise_id: block.exercise_id,
+            exercise_name: block.exercise_name.clone(),
+            suggested_weight: suggested_weight.map(format_weight_number),
+            suggested_reps,
+            last_weight,
+            last_reps,
+            estimated_1rm,
+            basis,
+        });
+    }
+    Ok(Json(out))
+}
+
+// ---------------------------------------------------------------------------
+// Intake / PAR-Q / waiver / consent forms
+// ---------------------------------------------------------------------------
+
+fn intake_kind_valid(kind: &str) -> bool {
+    matches!(kind, "intake" | "parq" | "waiver" | "consent" | "custom")
+}
+
+fn intake_question_type_valid(qt: &str) -> bool {
+    matches!(
+        qt,
+        "text" | "textarea" | "yes_no" | "single_choice" | "multi_choice"
+            | "checkbox" | "signature" | "date" | "number"
+    )
+}
+
+#[derive(Serialize)]
+struct IntakeQuestionResponse {
+    id: i64,
+    label: String,
+    question_type: String,
+    options: String,
+    required: bool,
+    help_text: String,
+    sort_order: i64,
+}
+
+#[derive(Serialize)]
+struct IntakeFormResponse {
+    id: i64,
+    workspace_id: i64,
+    trainer_id: i64,
+    name: String,
+    description: String,
+    kind: String,
+    created_at: String,
+    assigned_count: i64,
+    pending_count: i64,
+    questions: Vec<IntakeQuestionResponse>,
+}
+
+#[derive(Deserialize)]
+struct IntakeQuestionInput {
+    label: String,
+    question_type: Option<String>,
+    options: Option<String>,
+    required: Option<bool>,
+    help_text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateIntakeFormRequest {
+    workspace_id: i64,
+    name: String,
+    description: Option<String>,
+    kind: Option<String>,
+    questions: Option<Vec<IntakeQuestionInput>>,
+}
+
+#[derive(Deserialize)]
+struct UpdateIntakeFormRequest {
+    name: Option<String>,
+    description: Option<String>,
+    kind: Option<String>,
+    questions: Option<Vec<IntakeQuestionInput>>,
+}
+
+#[derive(Deserialize)]
+struct AssignIntakeRequest {
+    client_ids: Vec<i64>,
+    workspace_id: Option<i64>,
+    due_date: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AssignIntakeResponse {
+    assignments_created: i64,
+    assignments_skipped: i64,
+}
+
+#[derive(Serialize)]
+struct IntakeAssignmentSummary {
+    id: i64,
+    form_id: i64,
+    form_name: String,
+    form_kind: String,
+    workspace_id: i64,
+    trainer_id: i64,
+    client_id: i64,
+    client_name: String,
+    status: String,
+    due_date: Option<String>,
+    assigned_at: String,
+    submitted_at: Option<String>,
+    reviewed_at: Option<String>,
+    reviewed_by: Option<i64>,
+    coach_note: String,
+    question_count: i64,
+    answered_count: i64,
+}
+
+#[derive(Serialize)]
+struct IntakeAnswerResponse {
+    question_id: i64,
+    answer: String,
+}
+
+#[derive(Serialize)]
+struct IntakeAssignmentDetail {
+    assignment: IntakeAssignmentSummary,
+    form: IntakeFormResponse,
+    answers: Vec<IntakeAnswerResponse>,
+}
+
+#[derive(Deserialize)]
+struct SubmitIntakeAnswerInput {
+    question_id: i64,
+    answer: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SubmitIntakeRequest {
+    answers: Vec<SubmitIntakeAnswerInput>,
+}
+
+#[derive(Deserialize)]
+struct ReviewIntakeRequest {
+    coach_note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IntakeFormsQuery {
+    workspace_id: i64,
+}
+
+#[derive(Deserialize)]
+struct IntakeAssignmentsQuery {
+    workspace_id: Option<i64>,
+    client_id: Option<i64>,
+    status: Option<String>,
+}
+
+fn insert_intake_questions(
+    conn: &rusqlite::Connection,
+    form_id: i64,
+    questions: &[IntakeQuestionInput],
+) -> Result<(), StatusCode> {
+    for (idx, q) in questions.iter().enumerate() {
+        let label = q.label.trim();
+        if label.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let qt = q.question_type.as_deref().map(str::trim).unwrap_or("text");
+        if !intake_question_type_valid(qt) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let options = q.options.as_deref().map(str::trim).unwrap_or("");
+        conn.execute(
+            "INSERT INTO intake_form_questions
+                (form_id, label, question_type, options, required, help_text, sort_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (
+                form_id,
+                label,
+                qt,
+                options,
+                if q.required.unwrap_or(false) { 1 } else { 0 },
+                q.help_text.as_deref().map(str::trim).unwrap_or(""),
+                (idx + 1) as i64,
+            ),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    Ok(())
+}
+
+fn load_intake_form(
+    conn: &rusqlite::Connection,
+    form_id: i64,
+) -> rusqlite::Result<Option<IntakeFormResponse>> {
+    let form = conn
+        .query_row(
+            "SELECT f.id, f.workspace_id, f.trainer_id, f.name, f.description, f.kind, f.created_at,
+                    (SELECT COUNT(*) FROM intake_assignments a WHERE a.form_id = f.id),
+                    (SELECT COUNT(*) FROM intake_assignments a WHERE a.form_id = f.id AND a.status = 'pending')
+             FROM intake_forms f WHERE f.id = ?1 AND f.archived_at IS NULL",
+            [form_id],
+            |r| {
+                Ok(IntakeFormResponse {
+                    id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    trainer_id: r.get(2)?,
+                    name: r.get(3)?,
+                    description: r.get(4)?,
+                    kind: r.get(5)?,
+                    created_at: r.get(6)?,
+                    assigned_count: r.get(7)?,
+                    pending_count: r.get(8)?,
+                    questions: vec![],
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut form) = form else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT id, label, question_type, options, required, help_text, sort_order
+         FROM intake_form_questions WHERE form_id = ?1 ORDER BY sort_order, id",
+    )?;
+    form.questions = stmt
+        .query_map([form_id], |r| {
+            Ok(IntakeQuestionResponse {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                question_type: r.get(2)?,
+                options: r.get(3)?,
+                required: r.get::<_, i64>(4)? != 0,
+                help_text: r.get(5)?,
+                sort_order: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(form))
+}
+
+fn seed_default_intake_forms(
+    conn: &rusqlite::Connection,
+    workspace_id: i64,
+    trainer_id: i64,
+) -> Result<(), StatusCode> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM intake_forms WHERE workspace_id = ?1 AND archived_at IS NULL",
+            [workspace_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if count > 0 {
+        return Ok(());
+    }
+    fn q(label: &str, qt: &str, options: &str, required: bool, help: &str) -> IntakeQuestionInput {
+        IntakeQuestionInput {
+            label: label.to_string(),
+            question_type: Some(qt.to_string()),
+            options: Some(options.to_string()),
+            required: Some(required),
+            help_text: Some(help.to_string()),
+        }
+    }
+    let defaults: Vec<(&str, &str, &str, Vec<IntakeQuestionInput>)> = vec![
+        (
+            "New Client Intake",
+            "intake",
+            "Background, goals and training preferences.",
+            vec![
+                q("Full name", "text", "", true, ""),
+                q("Date of birth", "date", "", false, ""),
+                q("Phone number", "text", "", false, ""),
+                q("Emergency contact name and phone", "text", "", true, ""),
+                q("Primary fitness goal", "textarea", "", true, ""),
+                q("Current or past injuries / medical conditions", "textarea", "", false, ""),
+                q("Exercise experience", "single_choice", "Beginner\nIntermediate\nAdvanced", true, ""),
+                q("How many days per week can you train?", "single_choice", "2\n3\n4\n5+", true, ""),
+                q("Anything else your coach should know?", "textarea", "", false, ""),
+            ],
+        ),
+        (
+            "PAR-Q+ Health Screening",
+            "parq",
+            "Standard physical activity readiness questionnaire.",
+            vec![
+                q("Has your doctor ever said that you have a heart condition or that you should only do physical activity recommended by a doctor?", "yes_no", "", true, ""),
+                q("Do you feel pain in your chest when you do physical activity?", "yes_no", "", true, ""),
+                q("In the past month, have you had chest pain when you were not doing physical activity?", "yes_no", "", true, ""),
+                q("Do you lose your balance because of dizziness, or do you ever lose consciousness?", "yes_no", "", true, ""),
+                q("Do you have a bone or joint problem that could be made worse by a change in your physical activity?", "yes_no", "", true, ""),
+                q("Is your doctor currently prescribing drugs for your blood pressure or a heart condition?", "yes_no", "", true, ""),
+                q("Do you know of any other reason why you should not do physical activity?", "yes_no", "", true, ""),
+                q("If you answered YES to any question, please explain.", "textarea", "", false, ""),
+            ],
+        ),
+        (
+            "Liability Waiver & Consent",
+            "waiver",
+            "Informed consent and acknowledgment of exercise risk.",
+            vec![
+                q("I confirm the information I have provided is accurate and complete.", "checkbox", "", true, ""),
+                q("I understand that exercise involves risks and I voluntarily accept them.", "checkbox", "", true, ""),
+                q("I consent to participate in a fitness program and to receive coaching.", "checkbox", "", true, ""),
+                q("Signature (type your full name)", "signature", "", true, ""),
+                q("Date", "date", "", true, ""),
+            ],
+        ),
+    ];
+    for (name, kind, description, questions) in defaults {
+        conn.execute(
+            "INSERT INTO intake_forms (workspace_id, trainer_id, name, description, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (workspace_id, trainer_id, name, description, kind),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let form_id = conn.last_insert_rowid();
+        insert_intake_questions(conn, form_id, &questions)?;
+    }
+    Ok(())
+}
+
+async fn list_intake_forms(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<IntakeFormsQuery>,
+) -> Result<Json<Vec<IntakeFormResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if workspace_membership(&conn, query.workspace_id, authed.id)?.is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if can_manage_workspace(&conn, query.workspace_id, authed.id)? {
+        seed_default_intake_forms(&conn, query.workspace_id, authed.id)?;
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM intake_forms
+             WHERE workspace_id = ?1 AND archived_at IS NULL ORDER BY id",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let ids: Vec<i64> = stmt
+        .query_map([query.workspace_id], |r| r.get(0))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(f) = load_intake_form(&conn, id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
+            out.push(f);
+        }
+    }
+    Ok(Json(out))
+}
+
+async fn get_intake_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(form_id): Path<i64>,
+) -> Result<Json<IntakeFormResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let form = load_intake_form(&conn, form_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if workspace_membership(&conn, form.workspace_id, authed.id)?.is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(Json(form))
+}
+
+async fn create_intake_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateIntakeFormRequest>,
+) -> Result<(StatusCode, Json<IntakeFormResponse>), StatusCode> {
+    let name = payload.name.trim().to_string();
+    if name.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let kind = payload.kind.as_deref().map(str::trim).unwrap_or("custom");
+    if !intake_kind_valid(kind) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let description = payload.description.as_deref().map(str::trim).unwrap_or("").to_string();
+    let mut conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    if !can_manage_workspace(&conn, payload.workspace_id, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let tx = conn.transaction().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.execute(
+        "INSERT INTO intake_forms (workspace_id, trainer_id, name, description, kind)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        (payload.workspace_id, authed.id, &name, &description, kind),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let form_id = tx.last_insert_rowid();
+    insert_intake_questions(&tx, form_id, &payload.questions.unwrap_or_default())?;
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let created = load_intake_form(&conn, form_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_intake_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(form_id): Path<i64>,
+    Json(payload): Json<UpdateIntakeFormRequest>,
+) -> Result<Json<IntakeFormResponse>, StatusCode> {
+    let mut conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let (workspace_id, _): (i64, i64) = conn
+        .query_row(
+            "SELECT workspace_id, trainer_id FROM intake_forms
+             WHERE id = ?1 AND archived_at IS NULL",
+            [form_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if !can_manage_workspace(&conn, workspace_id, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(name) = payload.name.as_deref().map(str::trim) {
+        if name.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        conn.execute("UPDATE intake_forms SET name = ?1 WHERE id = ?2", (name, form_id))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(desc) = payload.description.as_deref().map(str::trim) {
+        conn.execute(
+            "UPDATE intake_forms SET description = ?1 WHERE id = ?2",
+            (desc, form_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(kind) = payload.kind.as_deref().map(str::trim) {
+        if !intake_kind_valid(kind) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        conn.execute("UPDATE intake_forms SET kind = ?1 WHERE id = ?2", (kind, form_id))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    if let Some(questions) = payload.questions {
+        let assigned: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM intake_assignments WHERE form_id = ?1",
+                [form_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if assigned > 0 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let tx = conn.transaction().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        tx.execute("DELETE FROM intake_form_questions WHERE form_id = ?1", [form_id])
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        insert_intake_questions(&tx, form_id, &questions)?;
+        tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    let updated = load_intake_form(&conn, form_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(updated))
+}
+
+async fn delete_intake_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(form_id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let workspace_id: i64 = conn
+        .query_row(
+            "SELECT workspace_id FROM intake_forms WHERE id = ?1 AND archived_at IS NULL",
+            [form_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if !can_manage_workspace(&conn, workspace_id, authed.id)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    conn.execute(
+        "UPDATE intake_forms SET archived_at = datetime('now') WHERE id = ?1",
+        [form_id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn assign_intake_form(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(form_id): Path<i64>,
+    Json(payload): Json<AssignIntakeRequest>,
+) -> Result<Json<AssignIntakeResponse>, StatusCode> {
+    if payload.client_ids.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let due_date = match payload.due_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => {
+            NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| StatusCode::BAD_REQUEST)?;
+            Some(d.to_string())
+        }
+        None => None,
+    };
+    let mut conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let form = load_intake_form(&conn, form_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let workspace_id = payload.workspace_id.unwrap_or(form.workspace_id);
+    if workspace_id != form.workspace_id
+        || !can_manage_workspace(&conn, workspace_id, authed.id)?
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut created = 0i64;
+    let mut skipped = 0i64;
+    let mut pending_notifications: Vec<i64> = Vec::new();
+    let tx = conn.transaction().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for client_id in &payload.client_ids {
+        if !can_coach_user(&tx, authed.id, *client_id)? {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let client_member = matches!(
+            workspace_membership(&tx, workspace_id, *client_id)?,
+            Some((_, role, status, _)) if role == "client" && status == "active"
+        );
+        if !client_member {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM intake_assignments
+                 WHERE form_id = ?1 AND client_id = ?2
+                   AND status IN ('pending', 'submitted') LIMIT 1",
+                (form_id, *client_id),
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if existing.is_some() {
+            skipped += 1;
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO intake_assignments
+                (form_id, trainer_id, client_id, workspace_id, due_date)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (form_id, authed.id, *client_id, workspace_id, &due_date),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        created += 1;
+        pending_notifications.push(*client_id);
+    }
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for client_id in pending_notifications {
+        notify_user(
+            &state,
+            &conn,
+            client_id,
+            Some(authed.id),
+            Some(workspace_id),
+            None,
+            "intake_assigned",
+            &format!("New form: {}", form.name),
+            "Please complete this form for your coach.",
+        );
+    }
+    Ok(Json(AssignIntakeResponse {
+        assignments_created: created,
+        assignments_skipped: skipped,
+    }))
+}
+
+fn load_intake_assignment_summary(
+    conn: &rusqlite::Connection,
+    assignment_id: i64,
+) -> rusqlite::Result<Option<IntakeAssignmentSummary>> {
+    conn.query_row(
+        "SELECT a.id, a.form_id, f.name, f.kind, a.workspace_id, a.trainer_id, a.client_id,
+                u.name, a.status, a.due_date, a.assigned_at, a.submitted_at, a.reviewed_at,
+                a.reviewed_by, a.coach_note,
+                (SELECT COUNT(*) FROM intake_form_questions q WHERE q.form_id = f.id),
+                (SELECT COUNT(*) FROM intake_answers ans WHERE ans.assignment_id = a.id)
+         FROM intake_assignments a
+         JOIN intake_forms f ON f.id = a.form_id
+         JOIN users u ON u.id = a.client_id
+         WHERE a.id = ?1",
+        [assignment_id],
+        |r| {
+            Ok(IntakeAssignmentSummary {
+                id: r.get(0)?,
+                form_id: r.get(1)?,
+                form_name: r.get(2)?,
+                form_kind: r.get(3)?,
+                workspace_id: r.get(4)?,
+                trainer_id: r.get(5)?,
+                client_id: r.get(6)?,
+                client_name: r.get(7)?,
+                status: r.get(8)?,
+                due_date: r.get(9)?,
+                assigned_at: r.get(10)?,
+                submitted_at: r.get(11)?,
+                reviewed_at: r.get(12)?,
+                reviewed_by: r.get(13)?,
+                coach_note: r.get(14)?,
+                question_count: r.get(15)?,
+                answered_count: r.get(16)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn load_intake_assignment_detail(
+    conn: &rusqlite::Connection,
+    assignment_id: i64,
+) -> Result<IntakeAssignmentDetail, StatusCode> {
+    let assignment = load_intake_assignment_summary(conn, assignment_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let form = load_intake_form(conn, assignment.form_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT question_id, answer FROM intake_answers
+             WHERE assignment_id = ?1 ORDER BY question_id",
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let answers = stmt
+        .query_map([assignment_id], |r| {
+            Ok(IntakeAnswerResponse {
+                question_id: r.get(0)?,
+                answer: r.get(1)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(IntakeAssignmentDetail {
+        assignment,
+        form,
+        answers,
+    })
+}
+
+async fn list_intake_assignments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<IntakeAssignmentsQuery>,
+) -> Result<Json<Vec<IntakeAssignmentSummary>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let mut filter_client: Option<i64> = None;
+    let mut filter_workspace: Option<i64> = None;
+    if let Some(ws) = query.workspace_id {
+        let membership = workspace_membership(&conn, ws, authed.id)?.ok_or(StatusCode::FORBIDDEN)?;
+        if membership.1 == "client" {
+            filter_client = Some(authed.id);
+        }
+        filter_workspace = Some(ws);
+        if let Some(cid) = query.client_id {
+            if cid != authed.id && !can_coach_user(&conn, authed.id, cid)? {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            filter_client = Some(cid);
+        }
+    } else if let Some(cid) = query.client_id {
+        if cid != authed.id && !can_coach_user(&conn, authed.id, cid)? {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        filter_client = Some(cid);
+    } else {
+        filter_client = Some(authed.id);
+    }
+    let mut sql = String::from(
+        "SELECT a.id, a.form_id, f.name, f.kind, a.workspace_id, a.trainer_id, a.client_id,
+                u.name, a.status, a.due_date, a.assigned_at, a.submitted_at, a.reviewed_at,
+                a.reviewed_by, a.coach_note,
+                (SELECT COUNT(*) FROM intake_form_questions q WHERE q.form_id = f.id),
+                (SELECT COUNT(*) FROM intake_answers ans WHERE ans.assignment_id = a.id)
+         FROM intake_assignments a
+         JOIN intake_forms f ON f.id = a.form_id
+         JOIN users u ON u.id = a.client_id
+         WHERE 1=1",
+    );
+    let mut params: Vec<i64> = Vec::new();
+    let mut status_filter: Option<String> = None;
+    if let Some(ws) = filter_workspace {
+        sql.push_str(" AND a.workspace_id = ?");
+        params.push(ws);
+    }
+    if let Some(cid) = filter_client {
+        sql.push_str(" AND a.client_id = ?");
+        params.push(cid);
+    }
+    if let Some(status) = query.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !matches!(status, "pending" | "submitted" | "reviewed") {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        sql.push_str(" AND a.status = ?");
+        status_filter = Some(status.to_string());
+    }
+    sql.push_str(" ORDER BY a.id DESC");
+    let mut stmt = conn.prepare(&sql).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut bound: Vec<Box<dyn rusqlite::ToSql>> = params.into_iter().map(|v| Box::new(v) as Box<dyn rusqlite::ToSql>).collect();
+    if let Some(status) = status_filter {
+        bound.push(Box::new(status));
+    }
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(bound.iter().map(|b| b.as_ref())), |r| {
+            Ok(IntakeAssignmentSummary {
+                id: r.get(0)?,
+                form_id: r.get(1)?,
+                form_name: r.get(2)?,
+                form_kind: r.get(3)?,
+                workspace_id: r.get(4)?,
+                trainer_id: r.get(5)?,
+                client_id: r.get(6)?,
+                client_name: r.get(7)?,
+                status: r.get(8)?,
+                due_date: r.get(9)?,
+                assigned_at: r.get(10)?,
+                submitted_at: r.get(11)?,
+                reviewed_at: r.get(12)?,
+                reviewed_by: r.get(13)?,
+                coach_note: r.get(14)?,
+                question_count: r.get(15)?,
+                answered_count: r.get(16)?,
+            })
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows))
+}
+
+async fn get_intake_assignment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(assignment_id): Path<i64>,
+) -> Result<Json<IntakeAssignmentDetail>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let assignment = load_intake_assignment_summary(&conn, assignment_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let allowed = authed.id == assignment.client_id
+        || can_coach_user(&conn, authed.id, assignment.client_id)?
+        || can_manage_workspace(&conn, assignment.workspace_id, authed.id)?;
+    if !allowed {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(Json(load_intake_assignment_detail(&conn, assignment_id)?))
+}
+
+async fn submit_intake_assignment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(assignment_id): Path<i64>,
+    Json(payload): Json<SubmitIntakeRequest>,
+) -> Result<Json<IntakeAssignmentDetail>, StatusCode> {
+    let mut conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let assignment = load_intake_assignment_summary(&conn, assignment_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if authed.id != assignment.client_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if assignment.status != "pending" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let form = load_intake_form(&conn, assignment.form_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let mut answer_map: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    for a in payload.answers {
+        answer_map.insert(a.question_id, a.answer.unwrap_or_default().trim().to_string());
+    }
+    for q in &form.questions {
+        if q.required {
+            let val = answer_map.get(&q.id).map(String::as_str).unwrap_or("");
+            if val.trim().is_empty() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        }
+    }
+    let question_ids: std::collections::HashSet<i64> =
+        form.questions.iter().map(|q| q.id).collect();
+    let tx = conn.transaction().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.execute("DELETE FROM intake_answers WHERE assignment_id = ?1", [assignment_id])
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for (qid, answer) in &answer_map {
+        if !question_ids.contains(qid) {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO intake_answers (assignment_id, question_id, answer)
+             VALUES (?1, ?2, ?3)",
+            (assignment_id, *qid, answer),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    tx.execute(
+        "UPDATE intake_assignments
+         SET status = 'submitted', submitted_at = datetime('now'), reviewed_at = NULL, reviewed_by = NULL
+         WHERE id = ?1",
+        [assignment_id],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut recipients = coach_recipients(&conn, assignment.client_id);
+    recipients.push((assignment.trainer_id, Some(assignment.workspace_id)));
+    let mut seen = std::collections::HashSet::new();
+    for (coach_id, ws) in recipients {
+        if !seen.insert(coach_id) || coach_id == authed.id {
+            continue;
+        }
+        notify_user(
+            &state,
+            &conn,
+            coach_id,
+            Some(authed.id),
+            ws,
+            None,
+            "intake_submitted",
+            &format!("{} submitted {}", assignment.client_name, assignment.form_name),
+            "Review the submitted form in Intake.",
+        );
+    }
+    Ok(Json(load_intake_assignment_detail(&conn, assignment_id)?))
+}
+
+async fn review_intake_assignment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(assignment_id): Path<i64>,
+    Json(payload): Json<ReviewIntakeRequest>,
+) -> Result<Json<IntakeAssignmentDetail>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let assignment = load_intake_assignment_summary(&conn, assignment_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let allowed = can_coach_user(&conn, authed.id, assignment.client_id)?
+        || can_manage_workspace(&conn, assignment.workspace_id, authed.id)?;
+    if !allowed {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if assignment.status == "pending" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let note = payload
+        .coach_note
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_string)
+        .unwrap_or(assignment.coach_note);
+    conn.execute(
+        "UPDATE intake_assignments
+         SET status = 'reviewed', reviewed_at = datetime('now'), reviewed_by = ?1, coach_note = ?2
+         WHERE id = ?3",
+        (authed.id, &note, assignment_id),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(load_intake_assignment_detail(&conn, assignment_id)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -19352,6 +20477,20 @@ pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Re
             get(get_program).patch(update_program).delete(delete_program),
         )
         .route("/api/programs/{id}/assign", post(assign_program))
+        .route(
+            "/api/templates/{id}/progression",
+            get(template_progression_suggestions),
+        )
+        .route("/api/intake/forms", get(list_intake_forms).post(create_intake_form))
+        .route(
+            "/api/intake/forms/{id}",
+            get(get_intake_form).patch(update_intake_form).delete(delete_intake_form),
+        )
+        .route("/api/intake/forms/{id}/assign", post(assign_intake_form))
+        .route("/api/intake/assignments", get(list_intake_assignments))
+        .route("/api/intake/assignments/{id}", get(get_intake_assignment))
+        .route("/api/intake/assignments/{id}/submit", post(submit_intake_assignment))
+        .route("/api/intake/assignments/{id}/review", patch(review_intake_assignment))
         .route("/api/template-schedule", get(get_template_schedule))
         .route("/api/template-schedule/{day}", put(set_template_schedule_day))
         .route("/api/sessions/{id}/save-template", post(save_session_template))
