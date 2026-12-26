@@ -19058,6 +19058,22 @@ async fn auth_status(State(state): State<AppState>) -> Result<Json<serde_json::V
     Ok(Json(serde_json::json!({ "needs_setup": needs_setup(&conn)? })))
 }
 
+async fn health(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let db_ok = {
+        let conn = state.db.lock().await;
+        conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+            .is_ok()
+    };
+    let status = if db_ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    (
+        status,
+        Json(serde_json::json!({
+            "status": if db_ok { "ok" } else { "degraded" },
+            "db": db_ok,
+        })),
+    )
+}
+
 #[derive(Deserialize)]
 struct RequestAccessBody {
     email: String,
@@ -20316,6 +20332,7 @@ pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Re
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/me", get(auth_me).patch(auth_update_me))
         .route("/api/auth/status", get(auth_status))
+        .route("/api/health", get(health))
         .route("/api/auth/request-access", post(auth_request_access))
         .route("/api/admin/signup-requests", get(admin_list_signup_requests))
         .route("/api/admin/signup-requests/purge-flagged", post(admin_purge_flagged))

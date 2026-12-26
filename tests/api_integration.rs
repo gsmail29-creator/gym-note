@@ -8831,3 +8831,13 @@ async fn intake_forms_seed_assign_submit_and_review() {
         .iter()
         .any(|f| f["id"] == form_id));
 }
+
+#[tokio::test]
+async fn health_endpoint_reports_ok_without_auth() {
+    let s = TestServer::start().await;
+    let resp = request_with_cookie(s.addr, "GET", "/api/health", None, None).await;
+    resp.assert_status(200);
+    let body = resp.json();
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["db"], true);
+}

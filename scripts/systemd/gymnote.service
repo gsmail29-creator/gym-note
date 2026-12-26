@@ -1,0 +1,31 @@
+[Unit]
+Description=GymNote backend (API + web)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gymnote
+Group=gymnote
+WorkingDirectory=/opt/gymnote
+Environment=GYM_NOTE_DB=/opt/gymnote/data/gym-note.db
+Environment=GYM_NOTE_PORT=3000
+Environment=GYM_NOTE_WEB_DIR=/opt/gymnote/web/dist
+Environment=GYM_NOTE_EXERCISE_MEDIA_DIR=/opt/gymnote/uploads/exercises
+EnvironmentFile=-/etc/gymnote.env
+ExecStart=/opt/gymnote/gym_note
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/gymnote/data /opt/gymnote/uploads /opt/gymnote/backups
+
+[Install]
+WantedBy=multi-user.target

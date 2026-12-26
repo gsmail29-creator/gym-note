@@ -1,0 +1,11 @@
+[Unit]
+Description=Run GymNote backup nightly
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=600
+Persistent=true
+Unit=gymnote-backup.service
+
+[Install]
+WantedBy=timers.target

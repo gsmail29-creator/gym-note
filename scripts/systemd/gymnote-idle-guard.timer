@@ -1,0 +1,11 @@
+[Unit]
+Description=Run GymNote keepalive every 20 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=20min
+AccuracySec=1min
+Unit=gymnote-idle-guard.service
+
+[Install]
+WantedBy=timers.target
