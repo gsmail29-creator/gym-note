@@ -1,8 +1,8 @@
 # GymNote Handoff
 
-**Last commit:** `0f2572c` on `main` — `feat: multi-week programs v2, session-style previews, demo seed, card polish` (+ uncommitted Programs extras & intake forms work)
+**Last commit:** `0701d46` on `main` — `feat: program sync/progression/calendar, intake forms, client training plan and consistency` (pushed to `origin/main`)
 
-**Working tree:** **uncommitted changes on top of `0f2572c`** (program assignment sync on edit, auto-progression/%1RM suggestions, program calendar view, intake/PAR-Q/waiver forms). See §7 for exact resume state.
+**Working tree:** **clean** on `0701d46` (pushed). See §8/§9 for what landed.
 
 **Verification (last run):**
 - `cargo test` → **113 passed, 0 failed**
@@ -113,9 +113,9 @@ Priority suggestion: Programs v2 → messaging/chat → exercise media/licensing
 
 ---
 
-## 7. Latest Uncommitted State (resume here)
+## 7. Programs v2 State (committed in `0f2572c`)
 
-**Git:** `0625886` is last commit. Uncommitted: `src/db.rs`, `src/lib.rs`, `tests/api_integration.rs`, `web/src/App.tsx`, `web/src/api.ts`, `web/src/styles.css`, untracked `scripts/seed_program_demo.py`. Commit when ready (update HANDOFF last-commit line after).
+**Git:** committed in `0f2572c` (Programs v2), then extras in `0701d46`.
 
 **Programs v2 (multi-week) — implemented:**
 - DB migration `migrate_programs_v2`: tables `programs`, `program_weeks`, `program_days`; added `workout_assignments.program_id` / `program_day_id`.
@@ -141,11 +141,14 @@ Priority suggestion: Programs v2 → messaging/chat → exercise media/licensing
 - 3 programs: **4-Week Strength Foundation** (4 weeks × 3 days; assigned to Test Client starting 2026-12-28 → 12 assignments), **4-Week Push Pull Legs Hypertrophy** (4 weeks × 4 days), **2-Week Beginner Kickstart** (2 weeks × 3 days).
 - DB now: 8 custom templates, 3 programs, 20 workout assignments.
 
-**Pending next steps:**
-1. Commit the uncommitted v2/fixes + `scripts/seed_program_demo.py` (and update handoff last commit).
-2. Programs extras: auto-progression/%1RM suggestions; sync existing assignments when program edited; program calendar view; client-side view of program context (generated assignments already appear in client Today/assignments).
-3. Exercise media licensing decision (free-exercise-db images demo-only/unclear; RepDB free tier attribution/local WebP was tried but disliked visually; Kinetic MIT text/YouTube links option).
-4. Broader roadmap from §3: messaging/chat, check-ins/nutrition, payments/offboarding, calendar sync, analytics, DB pooling/WAL/Postgres path.
+**Pending next steps (resume here):**
+1. Reminder/notification worker: scheduled upcoming-session reminders, per-user prefs/lead time, notification deep links, billing renewal alerts.
+2. External calendar sync: start with tokenized read-only ICS feed; Google one-way push later; two-way sync is a larger project.
+3. Messaging/chat, check-ins/nutrition/habits/task tracking.
+4. Payments extras: trials/coupons, refunds/credit notes, proration, dunning, package credits, cancellation/offboarding, email delivery.
+5. Scheduling polish: drag-to-reschedule, waitlist, location/video-call links, availability templates.
+6. Analytics/ops: adherence %, churn/retention, revenue reports, payouts, roles, reassignment, audit log.
+7. Exercise media licensing decision + instruction curation; account security (email verify/reset/2FA/GDPR); DB concurrency path (WAL/pool/Postgres); optional trainer-side card styling alignment.
 
 
 ---
