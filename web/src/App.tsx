@@ -72,6 +72,7 @@ import {
   getClientProfile,
   getMyProfile,
   getMySessions,
+  getCalendarSummary,
   getMyBookingPolicy,
   updateMyBookingPolicy,
   updateTrainerSlotCapacity,
@@ -145,8 +146,9 @@ import {
   register,
   rejectSignupRequest,
   requestAccess,
+  fetchPowProof,
+  type PowProof,
   resetSession,
-  restoreSession,
   saveSessionAsTemplate,
   setTemplateScheduleDay,
   updateAssignment,
@@ -228,6 +230,7 @@ import type {
   MySessionsResponse,
   ClientBookingRow,
   ClientAvailableSlot,
+  CalendarDaySummary,
   ClientGoal,
   ItemComment,
   UpdateSetRequest,
@@ -959,6 +962,17 @@ function computeSetPr(
   return computeSetPrAchievements(set, prBest, unit)[0]?.label ?? null;
 }
 
+function isBarbellExercise(name: string): boolean {
+  const n = name.toLowerCase();
+  if (/barbell/.test(n)) return true;
+  const nonBarbell =
+    /(dumbbell|\bdb\b|kettlebell|\bkb\b|cable|machine|smith|band|bodyweight|\bbw\b|trx|lunge|push[- ]?up|pull[- ]?up|chin[- ]?up|plank|crunch|sit[- ]?up|leg press|leg extension|leg curl|pulldown|seated row|pec deck|farmer'?s? carry|sled|bike|rower|rowing|cycling|cardio|sprint|walking|hack squat|glute bridge|step[- ]?up|box jump|dip\b)/;
+  if (nonBarbell.test(n)) return false;
+  return /(back squat|front squat|bench press|deadlift|overhead press|shoulder press|push press|push jerk|bent over row|pendlay row|romanian|\brdl\b|good morning|hip thrust|snatch|clean|jerk|thruster|ez bar|skull crusher|floor press|rack pull)/.test(
+    n,
+  );
+}
+
 function calcPlatesPerSide(targetWeight: number, barWeight: number, unit: WeightUnit): { plates: number[]; remainder: number } {
   const available = unit === "kg" ? [25, 20, 15, 10, 5, 2.5, 1.25] : [45, 35, 25, 10, 5, 2.5];
   let perSide = Math.max(0, (targetWeight - barWeight) / 2);
@@ -1010,6 +1024,9 @@ export default function App() {
   function handleAuthenticated(user: User) {
     try {
       localStorage.setItem(LAST_ACTIVITY_KEY, String(Date.now()));
+      // Fresh login always starts at the role default (trainer dashboard / client today).
+      localStorage.removeItem(`gymnote:route:v1:${user.id}`);
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
     } catch {
       // ignore unavailable storage
     }
@@ -1019,6 +1036,7 @@ export default function App() {
   function handleLoggedOut() {
     clearLastActivity();
     try {
+      if (currentUser) localStorage.removeItem(`gymnote:route:v1:${currentUser.id}`);
       window.history.replaceState(null, "", window.location.pathname + window.location.search);
     } catch {
       // ignore history errors
@@ -1052,21 +1070,357 @@ export default function App() {
     );
   }
 
-  if (currentUser === null) {
-    return <AuthScreen onAuthenticated={handleAuthenticated} />;
-  }
-
   return (
-    <WorkoutApp
-      key={currentUser.id}
-      currentUser={currentUser}
-      onUserUpdated={setCurrentUser}
-      onLoggedOut={handleLoggedOut}
-    />
+    <>
+      <InstallPromptHost />
+      {currentUser === null ? (
+        <AuthScreen onAuthenticated={handleAuthenticated} />
+      ) : (
+        <WorkoutApp
+          key={currentUser.id}
+          currentUser={currentUser}
+          onUserUpdated={setCurrentUser}
+          onLoggedOut={handleLoggedOut}
+        />
+      )}
+    </>
   );
 }
 
 type AuthMode = "signin" | "setup" | "request" | "code";
+
+type BeforeInstallPromptEvent = Event & {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
+};
+
+function isStandalonePwa(): boolean {
+  if (typeof window === "undefined") return false;
+  const standaloneMatch = window.matchMedia?.("(display-mode: standalone)").matches;
+  const iosStandalone = (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  return Boolean(standaloneMatch || iosStandalone);
+}
+
+function isIosDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/iphone|ipad|ipod/i.test(ua)) return true;
+  // iPadOS 13+ reports MacIntel with touch support.
+  return navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+}
+
+type InstallPlatform = "ios" | "android" | "desktop-chromium" | "safari-mac" | "firefox" | "other";
+
+function getInstallPlatform(): InstallPlatform {
+  if (isIosDevice()) return "ios";
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  const android = /android/i.test(ua);
+  if (android) return "android";
+  const firefox = /firefox|fxios/i.test(ua);
+  const safariMac =
+    /macintosh|mac os x/i.test(ua) && /safari/i.test(ua) && !/(chrome|chromium|edg|firefox)/i.test(ua);
+  if (safariMac) return "safari-mac";
+  if (firefox) return "firefox";
+  if (/(chrome|chromium|edg\/|opr\/|brave)/i.test(ua)) return "desktop-chromium";
+  return "other";
+}
+
+const INSTALL_ICON = (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path
+      d="M12 3v11m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+/** App-level host: owns beforeinstallprompt + install instructions modal across auth/app. */
+function InstallPromptHost() {
+  const [deferred, setDeferred] = useState<BeforeInstallPromptEvent | null>(null);
+  const [showHelp, setShowHelp] = useState(false);
+  const [installed, setInstalled] = useState<boolean>(() => isStandalonePwa());
+
+  useEffect(() => {
+    function onBeforeInstall(e: Event) {
+      e.preventDefault();
+      setDeferred(e as BeforeInstallPromptEvent);
+    }
+    function onInstalled() {
+      setInstalled(true);
+      setDeferred(null);
+      setShowHelp(false);
+    }
+    function onOpenHelp() {
+      if (isStandalonePwa()) return;
+      setShowHelp(true);
+    }
+    window.addEventListener("beforeinstallprompt", onBeforeInstall);
+    window.addEventListener("appinstalled", onInstalled);
+    window.addEventListener("gymnote:install-help", onOpenHelp);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onBeforeInstall);
+      window.removeEventListener("appinstalled", onInstalled);
+      window.removeEventListener("gymnote:install-help", onOpenHelp);
+    };
+  }, []);
+
+  useEffect(() => {
+    function onInstallRequest() {
+      if (installed || isStandalonePwa()) return;
+      if (deferred) {
+        void deferred
+          .prompt()
+          .then(() => deferred.userChoice)
+          .then((choice) => {
+            if (choice.outcome === "accepted") {
+              setInstalled(true);
+              setDeferred(null);
+            } else {
+              setDeferred(null);
+            }
+          })
+          .catch(() => {
+            setShowHelp(true);
+          });
+      } else {
+        setShowHelp(true);
+      }
+    }
+    window.addEventListener("gymnote:install-app", onInstallRequest);
+    return () => window.removeEventListener("gymnote:install-app", onInstallRequest);
+  }, [deferred, installed]);
+
+  useEffect(() => {
+    if (!showHelp) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setShowHelp(false);
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showHelp]);
+
+  if (!showHelp) return null;
+  return createPortal(
+    <div
+      className="modal-backdrop"
+      role="presentation"
+      onClick={(e) => e.target === e.currentTarget && setShowHelp(false)}
+    >
+      <div
+        className="card modal install-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Install GymNote"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-head">
+          <div>
+            <h3>Install GymNote</h3>
+            <p className="muted small" style={{ margin: 0 }}>
+              Add it to your home screen or desktop for a full-screen, app-like experience.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn icon"
+            onClick={() => setShowHelp(false)}
+            aria-label="Close install instructions"
+          >
+            ✕
+          </button>
+        </div>
+        <div className="install-steps">
+          {(() => {
+            const platform = getInstallPlatform();
+            if (platform === "ios") {
+              return (
+                <>
+                  <div className="install-step">
+                    <span className="install-step-num">1</span>
+                    <span>
+                      Open this page in <strong>Safari</strong> (if you&apos;re not already).
+                    </span>
+                  </div>
+                  <div className="install-step">
+                    <span className="install-step-num">2</span>
+                    <span>
+                      Tap the <strong>Share</strong> button (square with arrow) in the toolbar.
+                    </span>
+                  </div>
+                  <div className="install-step">
+                    <span className="install-step-num">3</span>
+                    <span>
+                      Scroll down and tap <strong>Add to Home Screen</strong>, then <strong>Add</strong>.
+                    </span>
+                  </div>
+                </>
+              );
+            }
+            if (platform === "android") {
+              return (
+                <>
+                  <div className="install-step">
+                    <span className="install-step-num">1</span>
+                    <span>
+                      In <strong>Chrome</strong>: open the menu (⋮) → <strong>Install app</strong> or{" "}
+                      <strong>Add to Home screen</strong>.
+                    </span>
+                  </div>
+                  <div className="install-step">
+                    <span className="install-step-num">2</span>
+                    <span>
+                      In <strong>Firefox</strong>: menu (⋮) → <strong>Install</strong> or{" "}
+                      <strong>Add to Home screen</strong>.
+                    </span>
+                  </div>
+                  <div className="install-step">
+                    <span className="install-step-num">3</span>
+                    <span>Confirm — GymNote appears as an app icon on your home screen.</span>
+                  </div>
+                </>
+              );
+            }
+            if (platform === "safari-mac") {
+              return (
+                <>
+                  <div className="install-step">
+                    <span className="install-step-num">1</span>
+                    <span>
+                      In Safari&apos;s menu bar, choose <strong>File → Add to Dock…</strong>
+                    </span>
+                  </div>
+                  <div className="install-step">
+                    <span className="install-step-num">2</span>
+                    <span>
+                      Click <strong>Add</strong> — GymNote opens from the Dock like a native app.
+                    </span>
+                  </div>
+                </>
+              );
+            }
+            if (platform === "firefox") {
+              return (
+                <>
+                  <div className="install-step">
+                    <span className="install-step-num">1</span>
+                    <span>
+                      Firefox desktop doesn&apos;t support installing PWAs natively. For an app-like
+                      install, open this page in <strong>Chrome</strong>, <strong>Edge</strong>, or{" "}
+                      <strong>Safari</strong> (macOS).
+                    </span>
+                  </div>
+                  <div className="install-step">
+                    <span className="install-step-num">2</span>
+                    <span>
+                      Or just bookmark this page — everything works in the browser too.
+                    </span>
+                  </div>
+                </>
+              );
+            }
+            if (platform === "desktop-chromium") {
+              return (
+                <>
+                  <div className="install-step">
+                    <span className="install-step-num">1</span>
+                    <span>
+                      Click the <strong>install icon</strong> in the address bar (a screen with a down
+                      arrow), or open the browser menu.
+                    </span>
+                  </div>
+                  <div className="install-step">
+                    <span className="install-step-num">2</span>
+                    <span>
+                      <strong>Chrome:</strong> Cast, save, and share → <strong>Install page as app</strong>.
+                      <br />
+                      <strong>Edge:</strong> Apps → <strong>Install this site as an app</strong>.
+                    </span>
+                  </div>
+                  <div className="install-step">
+                    <span className="install-step-num">3</span>
+                    <span>Click <strong>Install</strong> — GymNote gets its own window and taskbar icon.</span>
+                  </div>
+                </>
+              );
+            }
+            return (
+              <>
+                <div className="install-step">
+                  <span className="install-step-num">1</span>
+                  <span>
+                    On <strong>iPhone/iPad</strong>: Safari → Share → Add to Home Screen.
+                  </span>
+                </div>
+                <div className="install-step">
+                  <span className="install-step-num">2</span>
+                  <span>
+                    On <strong>Android</strong>: Chrome menu (⋮) → Install app / Add to Home screen.
+                  </span>
+                </div>
+                <div className="install-step">
+                  <span className="install-step-num">3</span>
+                  <span>
+                    On <strong>Desktop</strong>: Chrome/Edge address-bar install icon; Safari macOS → File
+                    → Add to Dock.
+                  </span>
+                </div>
+              </>
+            );
+          })()}
+        </div>
+        <div className="survey-modal-actions">
+          <button type="button" className="btn" onClick={() => setShowHelp(false)}>
+            Close
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function InstallAppButton({
+  variant = "topbar",
+  onTrigger,
+}: {
+  variant?: "topbar" | "auth" | "menu";
+  onTrigger?: () => void;
+}) {
+  const [installed, setInstalled] = useState<boolean>(() => isStandalonePwa());
+  useEffect(() => {
+    function onInstalled() {
+      setInstalled(true);
+    }
+    window.addEventListener("appinstalled", onInstalled);
+    return () => window.removeEventListener("appinstalled", onInstalled);
+  }, []);
+  if (installed || isStandalonePwa()) return null;
+  function handleClick() {
+    onTrigger?.();
+    window.dispatchEvent(new Event("gymnote:install-app"));
+  }
+  return (
+    <button
+      type="button"
+      className={
+        variant === "topbar"
+          ? "btn icon install-btn-topbar"
+          : variant === "menu"
+            ? "install-menu-btn"
+            : "btn small install-btn-auth"
+      }
+      onClick={handleClick}
+      aria-label="Install app"
+      title="Install app"
+    >
+      {variant === "topbar" || variant === "menu" ? INSTALL_ICON : "Install app"}
+      {variant === "menu" && <span>Install app</span>}
+    </button>
+  );
+}
 
 function AuthScreen({ onAuthenticated }: { onAuthenticated: (user: User) => void }) {
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
@@ -1080,6 +1434,27 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (user: User) => void
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [requested, setRequested] = useState<string | null>(null);
+  const [powProof, setPowProof] = useState<PowProof | null>(null);
+  const [powBusy, setPowBusy] = useState(false);
+  const [powError, setPowError] = useState<string | null>(null);
+  const powReqRef = useRef(0);
+
+  const loadPow = useCallback(async () => {
+    const reqId = ++powReqRef.current;
+    setPowBusy(true);
+    setPowError(null);
+    setPowProof(null);
+    try {
+      const proof = await fetchPowProof();
+      if (reqId !== powReqRef.current) return;
+      setPowProof(proof);
+    } catch (err) {
+      if (reqId !== powReqRef.current) return;
+      setPowError(errorMessage(err));
+    } finally {
+      if (reqId === powReqRef.current) setPowBusy(false);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -1107,13 +1482,19 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (user: User) => void
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
+    if (!powProof) {
+      setError(powError ?? "Please complete the human verification check below first.");
+      return;
+    }
     if (mode === "request") {
       setBusy(true);
       try {
-        const res = await requestAccess(email.trim(), website);
+        const res = await requestAccess(email.trim(), website, powProof);
         setRequested(res.message);
+        setPowProof(null);
       } catch (err) {
         setError(errorMessage(err));
+        setPowProof(null);
       } finally {
         setBusy(false);
       }
@@ -1137,17 +1518,19 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (user: User) => void
     try {
       const user =
         mode === "signin"
-          ? await login({ email: email.trim(), password })
+          ? await login({ email: email.trim(), password, ...powProof })
           : await register({
               name: name.trim(),
               email: email.trim(),
               password,
               phone: phone.trim() === "" ? undefined : phone.trim(),
               invite_code: mode === "code" ? inviteCode.trim() : undefined,
+              ...powProof,
             });
       onAuthenticated(user);
     } catch (err) {
       setError(errorMessage(err));
+      setPowProof(null);
     } finally {
       setBusy(false);
     }
@@ -1204,6 +1587,49 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (user: User) => void
           ))}
         </div>
 
+        {!(mode === "request" && requested !== null) && (
+          <div className={"pow-widget" + (powProof ? " verified" : "") + (powBusy ? " checking" : "")}>
+            <button
+              type="button"
+              className="pow-check"
+              role="checkbox"
+              aria-checked={powProof !== null}
+              aria-busy={powBusy}
+              disabled={powBusy || powProof !== null}
+              onClick={() => void loadPow()}
+            >
+              <span className="pow-box" aria-hidden="true">
+                {powProof ? (
+                  <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                    <path
+                      d="M5 12.5l4.2 4.2L19 7"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.6"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                ) : powBusy ? (
+                  <span className="pow-spinner" />
+                ) : null}
+              </span>
+              <span className="pow-label">
+                {powProof ? "Verified" : powBusy ? "Verifying…" : "Verify"}
+              </span>
+            </button>
+            <span className="pow-brand">GymNote security</span>
+            {powError !== null && (
+              <p className="auth-error pow-error" role="alert">
+                {powError}{" "}
+                <button type="button" className="btn link small" onClick={() => void loadPow()}>
+                  Retry
+                </button>
+              </p>
+            )}
+          </div>
+        )}
+
         {mode === "request" ? (
           requested !== null ? (
             <p className="auth-ok request-done" role="status">
@@ -1240,7 +1666,7 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (user: User) => void
                   {error}
                 </p>
               )}
-              <button type="submit" className="btn primary auth-submit" disabled={busy}>
+              <button type="submit" className="btn primary auth-submit" disabled={busy || powBusy || !powProof}>
                 {busy ? "Please wait…" : "Request Invite"}
               </button>
             </>
@@ -1305,7 +1731,7 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (user: User) => void
               </p>
             )}
 
-            <button type="submit" className="btn primary auth-submit" disabled={busy}>
+            <button type="submit" className="btn primary auth-submit" disabled={busy || powBusy || !powProof}>
               {busy
                 ? "Please wait…"
                 : mode === "signin"
@@ -1491,6 +1917,7 @@ function AccountModal({
   onClose,
   onUserUpdated,
   onLoggedOut,
+  embedded = false,
 }: {
   user: User;
   coachLinks: CoachLink[];
@@ -1498,11 +1925,11 @@ function AccountModal({
   onClose: () => void;
   onUserUpdated: (user: User) => void;
   onLoggedOut: () => void;
+  embedded?: boolean;
 }) {
   const pendingCoachLinks = coachLinks.filter((l) => l.status === "pending");
   const activeCoachLinks = coachLinks.filter((l) => l.status === "active");
   const declinedCoachLinks = coachLinks.filter((l) => l.status === "declined");
-  const hasCoach = pendingCoachLinks.length > 0 || activeCoachLinks.length > 0;
   const [name, setName] = useState(user.name);
   const [phone, setPhone] = useState(user.phone ?? "");
   const [accountTimezone, setAccountTimezone] = useState(user.timezone || browserTimezone());
@@ -1523,10 +1950,6 @@ function AccountModal({
   const [detailsError, setDetailsError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!hasCoach) {
-      setDetailsLoaded(true);
-      return;
-    }
     let cancelled = false;
     getMyProfile()
       .then((p) => {
@@ -1546,8 +1969,7 @@ function AccountModal({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasCoach]);
+  }, [user.id]);
 
   async function saveDetails(e: FormEvent) {
     e.preventDefault();
@@ -1699,15 +2121,16 @@ function AccountModal({
     }
   }
 
-  return (
-    <div className="wizard-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="card account-modal" role="dialog" aria-modal="true" aria-label="Account">
-        <div className="account-top">
-          <h2>Account</h2>
-          <button type="button" className="btn link" onClick={onClose} aria-label="Close account">
-            ✕
-          </button>
-        </div>
+  const content = (
+      <div className={embedded ? "card account-modal account-page" : "card account-modal"} role={embedded ? undefined : "dialog"} aria-modal={embedded ? undefined : true} aria-label="Account">
+        {!embedded && (
+          <div className="account-top">
+            <h2>Account</h2>
+            <button type="button" className="btn link" onClick={onClose} aria-label="Close account">
+              ✕
+            </button>
+          </div>
+        )}
         <p className="muted small account-meta">
           {user.email}
         </p>
@@ -1746,10 +2169,9 @@ function AccountModal({
           </button>
         </form>
 
-        {hasCoach && (
         <form className="account-section" onSubmit={saveDetails}>
           <h3>Personal details</h3>
-          <p className="muted small">Shared with your coach (shown on your client profile).</p>
+          <p className="muted small">Shown on your profile and shared with your coach if you have one.</p>
           {detailsLoaded && (
             <>
               <label className="auth-field">
@@ -1798,7 +2220,6 @@ function AccountModal({
             </>
           )}
         </form>
-        )}
 
         <div className="account-section">
           <h3>Coaches</h3>
@@ -1948,6 +2369,20 @@ function AccountModal({
           Log out
         </button>
       </div>
+  );
+  if (embedded) {
+    return (
+      <section className="screen settings-screen profile-screen">
+        <div className="trainer-client-head">
+          <h2 className="screen-title">Profile</h2>
+        </div>
+        <div className="profile-page">{content}</div>
+      </section>
+    );
+  }
+  return (
+    <div className="wizard-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      {content}
     </div>
   );
 }
@@ -1972,6 +2407,7 @@ type Screen =
   | "business"
   | "billing"
   | "settings"
+  | "profile"
   | "invoice";
 
 type ReviewBack = "reviews" | "clients" | "client";
@@ -2068,12 +2504,14 @@ function parseHashRoute(hash: string, isCoach: boolean): RouteState | null {
     }
     case "settings":
       return { ...base, screen: "settings" };
+    case "profile":
+      return { ...base, screen: "profile" };
     case "sessions":
       return !isCoach ? { ...base, screen: "sessions" } : null;
     case "templates":
       return !isCoach ? { ...base, screen: "templates" } : null;
     case "history":
-      return !isCoach ? { ...base, screen: "history" } : null;
+      return !isCoach ? { ...base, screen: "progress" } : null;
     case "exercises":
       return { ...base, screen: "exercises" };
     default:
@@ -2110,6 +2548,8 @@ function buildHashRoute(route: RouteState, isCoach: boolean): string {
       return "#/billing";
     case "settings":
       return "#/settings";
+    case "profile":
+      return "#/profile";
     case "invoice":
       return route.selectedInvoiceId != null ? `#/invoice/${route.selectedInvoiceId}` : "#/billing";
     case "sessions":
@@ -2117,9 +2557,15 @@ function buildHashRoute(route: RouteState, isCoach: boolean): string {
     case "templates":
       return "#/templates";
     case "history":
-      return "#/history";
+      return "#/progress";
     case "exercises":
       return "#/exercises";
+    case "intake":
+      return "#/intake";
+    case "plan":
+      return "#/plan";
+    case "progress":
+      return "#/progress";
     default:
       return isCoach ? "#/dashboard" : "#/today";
   }
@@ -2204,6 +2650,142 @@ function readClientTab(clientId: number): ClientTab {
     // ignore storage errors
   }
   return "overview";
+}
+
+function NavIcon({ name }: { name: Screen }) {
+  const common = {
+    width: 18,
+    height: 18,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.9,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true,
+  };
+  switch (name) {
+    case "dashboard":
+      return (
+        <svg {...common}>
+          <rect x="3" y="3" width="7" height="7" rx="1.5" />
+          <rect x="14" y="3" width="7" height="7" rx="1.5" />
+          <rect x="3" y="14" width="7" height="7" rx="1.5" />
+          <rect x="14" y="14" width="7" height="7" rx="1.5" />
+        </svg>
+      );
+    case "clients":
+    case "client":
+      return (
+        <svg {...common}>
+          <circle cx="9" cy="8" r="3.2" />
+          <path d="M2.5 20c.9-3.4 3.5-5.2 6.5-5.2s5.6 1.8 6.5 5.2" />
+          <path d="M16 8.2a2.7 2.7 0 110 5.4M18 14.8c1.9.6 3.1 2.2 3.6 4.4" />
+        </svg>
+      );
+    case "invites":
+      return (
+        <svg {...common}>
+          <path d="M4 6h16v12H4z" rx="2" />
+          <path d="M4 7l8 6 8-6" />
+        </svg>
+      );
+    case "reviews":
+    case "review":
+      return (
+        <svg {...common}>
+          <path d="M12 3l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.4 6.8 19.1l1-5.8L3.5 9.2l5.9-.9L12 3z" />
+        </svg>
+      );
+    case "schedule":
+      return (
+        <svg {...common}>
+          <rect x="3" y="5" width="18" height="16" rx="2" />
+          <path d="M8 3v4M16 3v4M3 10h18" />
+        </svg>
+      );
+    case "programs":
+      return (
+        <svg {...common}>
+          <path d="M4 5h16M4 12h16M4 19h10" />
+          <circle cx="19" cy="19" r="2.4" />
+        </svg>
+      );
+    case "intake":
+      return (
+        <svg {...common}>
+          <path d="M7 3h10a2 2 0 012 2v16l-3-2-3 2-3-2-5 2V5a2 2 0 012-2z" />
+          <path d="M9 8h6M9 12h6M9 16h3" />
+        </svg>
+      );
+    case "business":
+      return (
+        <svg {...common}>
+          <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />
+        </svg>
+      );
+    case "exercises":
+      return (
+        <svg {...common}>
+          <path d="M6.5 6.5v11M17.5 6.5v11M3 9v6M21 9v6M6.5 12h11" />
+        </svg>
+      );
+    case "today":
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 7v5l3 2" />
+        </svg>
+      );
+    case "plan":
+      return (
+        <svg {...common}>
+          <path d="M5 4h14a1 1 0 011 1v15l-4-2.5L12 20l-4-2.5L4 20V5a1 1 0 011-1z" />
+          <path d="M8 8h8M8 12h6" />
+        </svg>
+      );
+    case "sessions":
+      return (
+        <svg {...common}>
+          <path d="M12 21a9 9 0 100-18 9 9 0 000 18z" />
+          <path d="M12 8v4l2.5 2.5" />
+        </svg>
+      );
+    case "templates":
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M3 9h18M8 4v16" />
+        </svg>
+      );
+    case "history":
+      return (
+        <svg {...common}>
+          <path d="M3 12a9 9 0 103-6.7L3 8" />
+          <path d="M3 3v5h5M12 7v5l3 2" />
+        </svg>
+      );
+    case "progress":
+      return (
+        <svg {...common}>
+          <path d="M4 19V5M4 19h16" />
+          <path d="M7 15l4-4 3 2 5-6" />
+        </svg>
+      );
+    case "billing":
+      return (
+        <svg {...common}>
+          <rect x="2.5" y="5" width="19" height="14" rx="2" />
+          <path d="M2.5 10h19M6 15h4" />
+        </svg>
+      );
+    default:
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="8" />
+        </svg>
+      );
+  }
 }
 
 function WorkoutApp({
@@ -2316,10 +2898,67 @@ function WorkoutApp({
       window.removeEventListener("hashchange", applyFromUrl);
     };
   }, [isCoachWorkspace]);
-  const [selectedDate, setSelectedDate] = useState<string>(todayIso());
+  const [selectedDate, setSelectedDate] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem("gymnote:selected-date:v1:" + currentUser.id);
+      if (saved && /^\d{4}-\d{2}-\d{2}$/.test(saved)) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return todayIso();
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem("gymnote:selected-date:v1:" + currentUser.id, selectedDate);
+    } catch {
+      // ignore storage errors
+    }
+  }, [selectedDate, currentUser.id]);
   const [myAssignments, setMyAssignments] = useState<Assignment[]>([]);
   const [coachLinks, setCoachLinks] = useState<CoachLink[]>([]);
   const [trainerSlots, setTrainerSlots] = useState<TrainerSlot[]>([]);
+  const [syncTick, setSyncTick] = useState(0);
+  const [startedSessions, setStartedSessions] = useState<Set<number>>(() => {
+    try {
+      const raw = localStorage.getItem("gymnote:started-sessions:v1:" + currentUser.id);
+      const arr = raw ? (JSON.parse(raw) as unknown) : [];
+      return new Set(Array.isArray(arr) ? arr.filter((x): x is number => typeof x === "number") : []);
+    } catch {
+      return new Set();
+    }
+  });
+  const markSessionStarted = useCallback(
+    (id: number) => {
+      setStartedSessions((prev) => {
+        if (prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.add(id);
+        try {
+          localStorage.setItem(
+            "gymnote:started-sessions:v1:" + currentUser.id,
+            JSON.stringify(Array.from(next).slice(-200)),
+          );
+        } catch {
+          // ignore storage errors
+        }
+        return next;
+      });
+    },
+    [currentUser.id],
+  );
+
+  useEffect(() => {
+    function onLogged() {
+      if (activeIdRef.current !== null) markSessionStarted(activeIdRef.current);
+    }
+    window.addEventListener("gymnote:set-logged", onLogged);
+    window.addEventListener("gymnote:set-completed", onLogged);
+    return () => {
+      window.removeEventListener("gymnote:set-logged", onLogged);
+      window.removeEventListener("gymnote:set-completed", onLogged);
+    };
+  }, [markSessionStarted]);
+
   // Which session tab is open on the selected day (null = first one).
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<SessionDetail | null>(null);
@@ -2355,7 +2994,6 @@ function WorkoutApp({
   const [presetAssignmentId, setPresetAssignmentId] = useState<number | null>(null);
   const [timerKick, setTimerKick] = useState(0);
 
-  const [accountOpen, setAccountOpen] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
 
   const [menuOpen, setMenuOpen] = useState(false);
@@ -2691,10 +3329,21 @@ function WorkoutApp({
 
   const silentSync = useCallback(async () => {
     if (document.visibilityState !== "visible" || !navigator.onLine) return;
-    const tag = document.activeElement?.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    const active = document.activeElement as HTMLInputElement | null;
+    const tag = active?.tagName;
+    if (tag === "TEXTAREA" || tag === "SELECT" || (tag === "INPUT" && active?.type !== "file")) return;
     await syncOutbox();
-    await loadSessions(true);
+    await Promise.all([
+      loadSessions(true),
+      loadTrainerCalendar(),
+      listAssignments()
+        .then((list) => setMyAssignments(Array.isArray(list) ? list : []))
+        .catch(() => {}),
+      getCoachLinks()
+        .then((list) => setCoachLinks(Array.isArray(list) ? list : []))
+        .catch(() => {}),
+    ]);
+    setSyncTick((t) => t + 1);
     if (activeId !== null && getOutbox().length === 0) {
       try {
         const fresh = normalizeDetail(await getSession(activeId));
@@ -2705,7 +3354,7 @@ function WorkoutApp({
         // Ignore transient background sync errors
       }
     }
-  }, [activeId, currentUser.id, loadSessions, syncOutbox]);
+  }, [activeId, currentUser.id, loadSessions, loadTrainerCalendar, syncOutbox]);
 
   useEffect(() => {
     function onOnline() {
@@ -2836,10 +3485,10 @@ function WorkoutApp({
     }
     swipeBusyRef.current = true;
     track.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)";
-    track.style.transform = delta < 0 ? "translate3d(0%, 0, 0)" : "translate3d(-66.6667%, 0, 0)";
+    track.style.transform = delta < 0 ? "translate3d(100%, 0, 0)" : "translate3d(-100%, 0, 0)";
     window.setTimeout(() => {
       track.style.transition = "none";
-      track.style.transform = "translate3d(-33.3333%, 0, 0)";
+      track.style.transform = "translate3d(0%, 0, 0)";
       goToDay(shiftIsoDate(selectedDate, delta));
       swipeBusyRef.current = false;
     }, 220);
@@ -2891,6 +3540,7 @@ function WorkoutApp({
 
   async function handleSessionStarted(created: SessionSummary) {
     const safe = { ...created, session_date: safeDate(created.session_date, created.created_at) };
+    markSessionStarted(created.id);
     setSessions((current) => [safe, ...current.filter((x) => x.id !== safe.id)]);
     setSelectedDate(safe.session_date);
     setSelectedId(created.id);
@@ -3233,6 +3883,58 @@ function WorkoutApp({
 
   const today = todayIso();
   const isToday = selectedDate === today;
+  const showTimers =
+    screen === "today" &&
+    detail !== null &&
+    activeId !== null &&
+    detail.id === activeId &&
+    (startedSessions.has(detail.id) ||
+      (detail.blocks ?? []).some((b) => (b.sets ?? []).some((s) => s.completed))) &&
+    !detail.finished_at &&
+    detail.session_date <= today;
+
+  // Keep the screen awake during an active workout session (Wake Lock API).
+  const timersActive =
+    screen === "today" &&
+    detail !== null &&
+    activeId !== null &&
+    detail.id === activeId &&
+    startedSessions.has(detail.id) &&
+    !detail.finished_at &&
+    detail.session_date <= todayIso();
+  useEffect(() => {
+    type WakeLockNav = Navigator & {
+      wakeLock?: { request(type: "screen"): Promise<{ release(): Promise<void> }> };
+    };
+    const nav = navigator as WakeLockNav;
+    if (!timersActive || !nav.wakeLock) return;
+    let sentinel: { release(): Promise<void> } | null = null;
+    let cancelled = false;
+    async function acquire() {
+      if (cancelled || document.visibilityState !== "visible") return;
+      try {
+        sentinel?.release().catch(() => {});
+        sentinel = await nav.wakeLock!.request("screen");
+        if (cancelled) {
+          sentinel.release().catch(() => {});
+          sentinel = null;
+        }
+      } catch {
+        // Wake lock unavailable/denied; timers still work.
+      }
+    }
+    void acquire();
+    const onVis = () => {
+      if (document.visibilityState === "visible") void acquire();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVis);
+      sentinel?.release().catch(() => {});
+    };
+  }, [timersActive]);
+
   
   const navItems: { id: Screen; label: string }[] = isCoachWorkspace
     ? [
@@ -3242,20 +3944,25 @@ function WorkoutApp({
         { id: "reviews", label: "Reviews" },
         { id: "schedule", label: "Calendar" },
         { id: "programs", label: "Programs" },
-        { id: "intake", label: "Intake" },
+        { id: "intake", label: "Forms" },
         { id: "business", label: "Business" },
         { id: "exercises", label: "Exercises" },
       ]
     : [
         { id: "today", label: "Today" },
+        { id: "plan", label: "Training Plan" },
         { id: "sessions", label: "Sessions" },
-        { id: "templates", label: "Templates" },
-        { id: "history", label: "History & Stats" },
+        { id: "templates", label: "My Templates" },
+        { id: "progress", label: "Progress" },
         { id: "exercises", label: "Exercises" },
         { id: "intake", label: "Forms" },
         { id: "billing", label: "Billing" },
       ];
   const selectedDateAssignments = myAssignments.filter((a) => assignmentMatchesDate(a, selectedDate));
+  const activeProgramName =
+    myAssignments.find(
+      (a) => a.program_id != null && !a.completed_at && (a.scheduled_date ?? a.start_date ?? "") >= today,
+    )?.program_name ?? null;
 
   return (
     <div
@@ -3322,14 +4029,18 @@ function WorkoutApp({
         >
           ☰
         </button>
-        <h1>GymNote</h1>
-        <span className="topbar-sub">Workout log</span>
-        <div className={"timers-slot" + (screen === "today" ? "" : " timers-slot-hidden")}>
+        <div className="topbar-brand">
+          <h1>GymNote</h1>
+          <span className="topbar-sub">Workout log</span>
+        </div>
+        <div className="topbar-right">
+        <div className={"timers-slot" + (showTimers ? "" : " timers-slot-hidden")}>
           <TimersBar
             timerKick={timerKick}
             stopTimerKick={stopTimerKick}
             defaultRest={defaultRest}
             warnMinutes={warnMinutes}
+            sessionActive={showTimers}
             onElapsedChange={(sec) => {
               sessionElapsedRef.current = sec;
             }}
@@ -3430,22 +4141,39 @@ function WorkoutApp({
           </button>
           {menuOpen && (
             <div className="user-dropdown" role="menu">
-              <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); setAccountOpen(true); }}>
-                Account
+              <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); setScreen("profile"); }}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <circle cx="12" cy="8" r="4" stroke="currentColor" strokeWidth="2" />
+                  <path d="M4 20c1.6-4 4.7-6 8-6s6.4 2 8 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                </svg>
+                <span>Profile</span>
               </button>
               <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); setScreen("settings"); }}>
-                Settings
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="2" />
+                  <path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                <span>Settings</span>
               </button>
               {currentUser.is_admin && (
                 <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); setAdminOpen(true); }}>
-                  Admin
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path d="M12 3l7 3v5c0 4.5-2.9 8.2-7 10-4.1-1.8-7-5.5-7-10V6l7-3z" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
+                    <path d="M9.5 12l1.8 1.8 3.4-3.6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <span>Admin</span>
                 </button>
               )}
+              <InstallAppButton variant="menu" onTrigger={() => setMenuOpen(false)} />
               <button type="button" role="menuitem" className="menu-logout" onClick={() => void handleLogout()}>
-                Log out
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M10 4H5a2 2 0 00-2 2v12a2 2 0 002 2h5M15 8l4 4-4 4M19 12H9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                <span>Log out</span>
               </button>
             </div>
           )}
+        </div>
         </div>
       </header>
 
@@ -3515,14 +4243,6 @@ function WorkoutApp({
                 </select>
               </label>
             )}
-            {!isCoachWorkspace && (
-              <MonthCalendar
-                sessionsByDate={sessionsByDate}
-                scheduleByDay={scheduleByDay}
-                selectedDate={selectedDate}
-                onSelectDate={goToDay}
-              />
-            )}
             <nav className="card side-nav" aria-label="Main">
               {navItems.map((item) => (
                 <button
@@ -3535,7 +4255,8 @@ function WorkoutApp({
                     setScreen(item.id);
                   }}
                 >
-                  {item.label}
+                  <NavIcon name={item.id} />
+                  <span>{item.label}</span>
                 </button>
               ))}
             </nav>
@@ -3595,22 +4316,15 @@ function WorkoutApp({
             </div>
           )}
 
+
           {screen === "today" && (
-            <div className="trainer-client-head">
-              <div>
-                <h2 className="screen-title">Today</h2>
-                {(() => {
-                  const activeProgram = myAssignments.find(
-                    (a) => a.program_id != null && !a.completed_at && (a.scheduled_date ?? a.start_date ?? "") >= today,
-                  );
-                  return activeProgram?.program_name ? (
-                    <span className="muted small">Following {activeProgram.program_name}</span>
-                  ) : null;
-                })()}
+            <div className="today-page-head">
+              <div className="today-page-title-wrap">
+                <h2 className="screen-title">{isToday ? "Today" : formatDayLong(selectedDate)}</h2>
+                {activeProgramName && (
+                  <span className="muted small">Following {activeProgramName}</span>
+                )}
               </div>
-              <button type="button" className="btn small" onClick={() => setScreen("plan")}>
-                Training Plan
-              </button>
             </div>
           )}
 
@@ -3662,7 +4376,7 @@ function WorkoutApp({
                   }
                   if (s.axis === "h") {
                     track.style.transition = "none";
-                    track.style.transform = `translate3d(calc(-33.3333% + ${dx}px), 0, 0)`;
+                    track.style.transform = `translate3d(${dx}px, 0, 0)`;
                   }
                 }}
                 onTouchEnd={(e) => {
@@ -3677,7 +4391,7 @@ function WorkoutApp({
                     stepDay(-1, true);
                   } else if (track) {
                     track.style.transition = "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
-                    track.style.transform = "translate3d(-33.3333%, 0, 0)";
+                    track.style.transform = "translate3d(0%, 0, 0)";
                   }
                 }}
                 onTouchCancel={() => {
@@ -3685,7 +4399,7 @@ function WorkoutApp({
                   const track = carouselTrackRef.current;
                   if (track) {
                     track.style.transition = "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
-                    track.style.transform = "translate3d(-33.3333%, 0, 0)";
+                    track.style.transform = "translate3d(0%, 0, 0)";
                   }
                 }}
               >
@@ -3753,21 +4467,26 @@ function WorkoutApp({
               {sessionsError !== null && <ErrorBox error={sessionsError} onRetry={() => void loadSessions()} />}
 
               {daySessions.length > 1 && (
-                <div className="session-tabs" role="tablist" aria-label="Sessions on this day">
-                  {daySessions.map((s) => (
-                    <span key={s.id} className={"session-tab" + (s.id === activeId ? " active" : "")}>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={s.id === activeId}
-                        className="session-tab-btn"
-                        onClick={() => setSelectedId(s.id)}
-                      >
-                        {s.title}
-                      </button>
-                      <DeleteSessionButton session={s} onDelete={handleDeleteSession} compact />
-                    </span>
-                  ))}
+                <div className="session-day-picker">
+                  <label className="small">
+                    <span className="muted small">Workout on this day</span>
+                    <select
+                      className="input"
+                      value={activeId ?? daySessions[0].id}
+                      onChange={(e) => setSelectedId(Number(e.target.value))}
+                      aria-label="Choose a workout on this day"
+                    >
+                      {daySessions.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.title}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {(() => {
+                    const active = daySessions.find((s) => s.id === activeId) ?? daySessions[0];
+                    return <DeleteSessionButton session={active} onDelete={handleDeleteSession} compact />;
+                  })()}
                 </div>
               )}
 
@@ -3788,7 +4507,7 @@ function WorkoutApp({
                         className="btn primary"
                         onClick={() => openWizard(plannedTemplate)}
                       >
-                        Start {plannedEntry.template_name}
+                        {selectedDate > today ? "Plan" : "Start"} {plannedEntry.template_name}
                       </button>
                     </>
                   ) : (
@@ -3801,7 +4520,7 @@ function WorkoutApp({
                         className="btn primary"
                         onClick={() => openWizard(null)}
                       >
-                        + Start Session
+                        {selectedDate > today ? "+ Plan Session" : "+ Start Session"}
                       </button>
                     </>
                   )}
@@ -3849,7 +4568,7 @@ function WorkoutApp({
                     className="btn small"
                     onClick={() => openWizard(plannedTemplate)}
                   >
-                    + Add another session
+                    {selectedDate > today ? "+ Plan another session" : "+ Add another session"}
                   </button>
                 </div>
               )}
@@ -3876,6 +4595,7 @@ function WorkoutApp({
               onSelectBlock={setActiveBlockId}
               onSetUpdated={replaceSet}
               onChanged={refreshDetail}
+              futureLocked={detail.session_date > today}
             />
           )}
 
@@ -3887,6 +4607,7 @@ function WorkoutApp({
               selectedDate={selectedDate}
               onSelectDate={setSelectedDate}
               slots={trainerSlots}
+              refreshTick={syncTick}
               onChanged={loadTrainerCalendar}
             />
           )}
@@ -3904,6 +4625,18 @@ function WorkoutApp({
                 else setScreen(isCoachWorkspace ? "business" : "billing");
               }}
               onChanged={() => window.dispatchEvent(new Event("gymnote:billing-changed"))}
+            />
+          )}
+
+          {screen === "profile" && (
+            <AccountModal
+              user={currentUser}
+              coachLinks={coachLinks}
+              onRespondCoach={respondCoach}
+              onClose={() => setScreen("today")}
+              onUserUpdated={onUserUpdated}
+              onLoggedOut={onLoggedOut}
+              embedded
             />
           )}
 
@@ -3934,6 +4667,7 @@ function WorkoutApp({
             <TrainerDashboardScreen
               workspaceId={activeWorkspace.id}
               currentUser={currentUser}
+              refreshTick={syncTick}
               onOpenClients={() => setScreen("clients")}
               onOpenCalendar={(date) => {
                 if (date) setSelectedDate(date);
@@ -4012,7 +4746,12 @@ function WorkoutApp({
           )}
 
           {screen === "sessions" && (
-            <ClientSessionsScreen currentUser={currentUser} />
+            <ClientSessionsScreen
+              currentUser={currentUser}
+              refreshTick={syncTick}
+              sessions={sessions}
+              onOpenSession={openSessionOnDay}
+            />
           )}
 
           {screen === "templates" && (
@@ -4038,21 +4777,14 @@ function WorkoutApp({
             <ClientProgressScreen
               currentUserId={currentUser.id}
               unit={defaultUnit}
-              onOpenAccount={() => setAccountOpen(true)}
-            />
-          )}
-
-          {screen === "history" && (
-            <HistoryScreen
-              userId={currentUser.id}
-              unit={defaultUnit}
               sessions={sessions}
               onOpenSession={openSessionOnDay}
-              onRestored={() => loadSessions()}
             />
           )}
 
-          {screen === "exercises" && <ExercisesScreen currentUserId={currentUser.id} />}
+          {screen === "exercises" && (
+            <ExercisesScreen currentUserId={currentUser.id} canManage={isCoachWorkspace} />
+          )}
         </main>
       </div>
 
@@ -4086,16 +4818,6 @@ function WorkoutApp({
 
       {adminOpen && currentUser.is_admin && <AdminModal onClose={() => setAdminOpen(false)} />}
 
-      {accountOpen && (
-        <AccountModal
-          user={currentUser}
-          coachLinks={coachLinks}
-          onRespondCoach={respondCoach}
-          onClose={() => setAccountOpen(false)}
-          onUserUpdated={onUserUpdated}
-          onLoggedOut={onLoggedOut}
-        />
-      )}
     </div>
   );
 }
@@ -4702,6 +5424,7 @@ function TrainerCalendarScreen({
   selectedDate,
   onSelectDate,
   slots,
+  refreshTick,
   onChanged,
 }: {
   trainerId: number;
@@ -4710,6 +5433,7 @@ function TrainerCalendarScreen({
   selectedDate: string;
   onSelectDate: (date: string) => void;
   slots: TrainerSlot[];
+  refreshTick?: number;
   onChanged: () => Promise<void>;
 }) {
   const [clients, setClients] = useState<RosterClient[]>([]);
@@ -4765,6 +5489,12 @@ function TrainerCalendarScreen({
   useEffect(() => {
     void loadSupport();
   }, [loadSupport]);
+
+  useEffect(() => {
+    if (!refreshTick) return;
+    void loadSupport();
+    void onChanged();
+  }, [refreshTick, loadSupport, onChanged]);
 
   const clientName = (id: number) =>
     clients.find((c) => c.id === id)?.name ?? `Client #${id}`;
@@ -5396,7 +6126,32 @@ function TrainerCalendarScreen({
   );
 }
 
-function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
+function ClientSessionsScreen({
+  currentUser,
+  refreshTick,
+  sessions,
+  onOpenSession,
+}: {
+  currentUser: User;
+  refreshTick?: number;
+  sessions: SessionSummary[];
+  onOpenSession: (s: SessionSummary) => void;
+}) {
+  const tabKey = "gymnote:sessions-tab:v1:" + currentUser.id;
+  const [tab, setTab] = useState<"bookings" | "history">(() => {
+    try {
+      return localStorage.getItem(tabKey) === "history" ? "history" : "bookings";
+    } catch {
+      return "bookings";
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(tabKey, tab);
+    } catch {
+      // ignore storage errors
+    }
+  }, [tab, tabKey]);
   const [data, setData] = useState<MySessionsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
@@ -5412,7 +6167,14 @@ function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
   const [calMonth, setCalMonth] = useState(
     () => parseIsoDate(todayIsoInTimezone(currentUser.timezone ?? "")).getMonth(),
   );
-  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [fcTitle, setFcTitle] = useState("");
+  const calRef = useRef<any>(null);
+  const [historyView, setHistoryView] = useState<"month" | "week">("month");
+  const [historyTitle, setHistoryTitle] = useState("");
+  const historyCalRef = useRef<any>(null);
+  const [histRange, setHistRange] = useState<{ from: string; to: string } | null>(null);
+  const [calendarDays, setCalendarDays] = useState<CalendarDaySummary[]>([]);
+  const [historyDay, setHistoryDay] = useState<string | null>(null);
   const [monthSlots, setMonthSlots] = useState<ClientAvailableSlot[]>([]);
   const [calLoading, setCalLoading] = useState(false);
   const [trainerFilter, setTrainerFilter] = useState<number | "all">("all");
@@ -5432,6 +6194,11 @@ function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
     void load();
   }, [load]);
 
+  useEffect(() => {
+    if (!refreshTick) return;
+    void load();
+  }, [refreshTick, load]);
+
   const monthStart = toIsoDate(new Date(calYear, calMonth, 1));
   const monthEnd = toIsoDate(new Date(calYear, calMonth + 1, 0));
 
@@ -5450,6 +6217,11 @@ function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
   useEffect(() => {
     void loadMonth();
   }, [loadMonth]);
+
+  useEffect(() => {
+    if (!refreshTick) return;
+    void loadMonth();
+  }, [refreshTick, loadMonth]);
 
   const filteredMonthSlots = useMemo(
     () =>
@@ -5474,18 +6246,32 @@ function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
   }, [filteredMonthSlots]);
 
   function shiftCalMonth(delta: number) {
-    const d = new Date(calYear, calMonth + delta, 1);
-    setCalYear(d.getFullYear());
-    setCalMonth(d.getMonth());
-    setSelectedDay(null);
+    const api = calRef.current?.getApi();
+    if (!api) return;
+    if (delta < 0) api.prev();
+    else api.next();
   }
 
   function goCalToday() {
-    const now = new Date();
-    setCalYear(now.getFullYear());
-    setCalMonth(now.getMonth());
-    setSelectedDay(todayIso());
+    calRef.current?.getApi()?.today();
   }
+
+  const fcBookingEvents = useMemo(
+    () =>
+      filteredMonthSlots.map((sl) => ({
+        id: String(sl.slot_id),
+        title: `${sl.starts_at.slice(11, 16)} ${sl.trainer_name}`,
+        start: sl.starts_at,
+        end: sl.ends_at,
+        classNames: ["booking-slot-event"],
+        extendedProps: {
+          slot_id: sl.slot_id,
+          trainer_name: sl.trainer_name,
+          spots_remaining: sl.spots_remaining,
+        },
+      })),
+    [filteredMonthSlots],
+  );
 
   const fmtRange = (starts_at: string, ends_at: string) =>
     `${formatDayLong(starts_at.slice(0, 10))} · ${starts_at.slice(11, 16)}–${ends_at.slice(11, 16)}`;
@@ -5586,18 +6372,89 @@ function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
     return b.status;
   };
 
-  const calFirst = new Date(calYear, calMonth, 1);
-  const calLeadingBlanks = (calFirst.getDay() + 6) % 7;
-  const calDaysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
-  const calCells: (string | null)[] = [];
-  for (let i = 0; i < calLeadingBlanks; i++) calCells.push(null);
-  for (let day = 1; day <= calDaysInMonth; day++) {
-    calCells.push(toIsoDate(new Date(calYear, calMonth, day)));
-  }
-  while (calCells.length % 7 !== 0) calCells.push(null);
-  const calToday = todayIsoInTimezone(currentUser.timezone ?? "");
-  const calMonthLabel = calFirst.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const selectedDaySlots = selectedDay ? slotsByDate.get(selectedDay) ?? [] : [];
+  const historySessions = useMemo(
+    () =>
+      [...(sessions ?? [])].sort((a, b) =>
+        a.session_date === b.session_date ? b.id - a.id : a.session_date < b.session_date ? 1 : -1,
+      ),
+    [sessions],
+  );
+  const [historyDayDetails, setHistoryDayDetails] = useState<Record<number, SessionDetail>>({});
+  const [historyDayLoading, setHistoryDayLoading] = useState(false);
+
+  useEffect(() => {
+    if (!historyDay) return;
+    const daySessions = historySessions.filter((s) => s.session_date === historyDay);
+    if (daySessions.length === 0) return;
+    let cancelled = false;
+    setHistoryDayLoading(true);
+    setHistoryDayDetails({});
+    Promise.all(
+      daySessions.map((s) => getSession(s.id).catch(() => null)),
+    )
+      .then((rows) => {
+        if (cancelled) return;
+        const map: Record<number, SessionDetail> = {};
+        for (const d of rows) {
+          if (d) map[d.id] = d;
+        }
+        setHistoryDayDetails(map);
+      })
+      .finally(() => {
+        if (!cancelled) setHistoryDayLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [historyDay, historySessions]);
+
+  useEffect(() => {
+    if (!histRange) return;
+    let cancelled = false;
+    getCalendarSummary({ start: histRange.from, end: histRange.to })
+      .then((res) => {
+        if (!cancelled) setCalendarDays(Array.isArray(res.days) ? res.days : []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [histRange, refreshTick]);
+
+  const daySummaryByDate = useMemo(
+    () => new Map(calendarDays.map((d) => [d.date, d])),
+    [calendarDays],
+  );
+  const historyRangeTotals = useMemo(() => {
+    let sessions = 0;
+    let sets = 0;
+    let reps = 0;
+    let volume = 0;
+    let prs = 0;
+    for (const d of calendarDays) {
+      sessions += d.session_count;
+      sets += d.set_count;
+      reps += d.total_reps ?? 0;
+      volume += d.volume;
+      prs += d.prs.length;
+    }
+    return { sessions, sets, reps, volume, prs, unit: calendarDays[0]?.unit ?? "lb" };
+  }, [calendarDays]);
+  function shiftHistory(delta: number) {
+    const api = historyCalRef.current?.getApi();
+    if (!api) return;
+    if (delta < 0) api.prev();
+    else api.next();
+  }
+  function historyToday() {
+    historyCalRef.current?.getApi()?.today();
+  }
+  function changeHistoryView(mode: "month" | "week") {
+    setHistoryView(mode);
+    historyCalRef.current?.getApi()?.changeView(mode === "week" ? "dayGridWeek" : "dayGridMonth");
+  }
   const noSharedCalendars = data ? data.trainers.length > 0 && data.trainers.every((t) => !t.calendar_shared) : false;
   const sharedTrainers = data ? data.trainers.filter((t) => t.calendar_shared) : [];
   const unsharedTrainers = data ? data.trainers.filter((t) => !t.calendar_shared) : [];
@@ -5607,18 +6464,212 @@ function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
       <div className="trainer-client-head">
         <h2 className="screen-title">Sessions</h2>
       </div>
+      <div className="filter-pills" role="tablist" aria-label="Sessions sections">
+        {(
+          [
+            ["bookings", "Bookings"],
+            ["history", "History"],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={tab === key}
+            className={"pill" + (tab === key ? " active" : "")}
+            onClick={() => setTab(key)}
+          >
+            {label}
+            {key === "history" && historySessions.length > 0 ? ` (${historySessions.length})` : ""}
+          </button>
+        ))}
+      </div>
+      {tab === "history" && (
+        <>
+          {historyRangeTotals.sessions > 0 && (
+            <div className="stats-grid history-summary-strip">
+              <div className="card stat">
+                <span className="stat-value">{historyRangeTotals.sessions}</span>
+                <span className="muted small">Sessions</span>
+              </div>
+              <div className="card stat">
+                <span className="stat-value">{historyRangeTotals.sets}</span>
+                <span className="muted small">Sets</span>
+              </div>
+              <div className="card stat">
+                <span className="stat-value">{formatNumber(historyRangeTotals.reps)}</span>
+                <span className="muted small">Reps</span>
+              </div>
+              <div className="card stat">
+                <span className="stat-value">
+                  {formatNumber(historyRangeTotals.volume)} {historyRangeTotals.unit}
+                </span>
+                <span className="muted small">Volume</span>
+              </div>
+              <div className="card stat">
+                <span className="stat-value">{historyRangeTotals.prs}</span>
+                <span className="muted small">PRs</span>
+              </div>
+            </div>
+          )}
+          <div className="cal-toolbar">
+            <div className="cal-toolbar-nav">
+              <button type="button" className="btn small" onClick={historyToday}>
+                Today
+              </button>
+              <button type="button" className="btn icon" onClick={() => shiftHistory(-1)} aria-label="Previous">
+                ‹
+              </button>
+              <button type="button" className="btn icon" onClick={() => shiftHistory(1)} aria-label="Next">
+                ›
+              </button>
+              <strong className="cal-toolbar-title">
+                {historyTitle || new Date().toLocaleDateString(undefined, { month: "long", year: "numeric" })}
+              </strong>
+            </div>
+            <div className="cal-toolbar-controls">
+              <div className="cal-view-toggle" role="group" aria-label="History calendar view">
+                {(
+                  [
+                    ["month", "Month"],
+                    ["week", "Week"],
+                  ] as const
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={"btn small" + (historyView === mode ? " primary" : "")}
+                    onClick={() => changeHistoryView(mode)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+          <div className="card cal-fc-card history-calendar-card">
+            <FullCalendar
+              ref={historyCalRef}
+              plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin, classicThemePlugin]}
+              initialView="dayGridMonth"
+              firstDay={1}
+              headerToolbar={false}
+              height="auto"
+              events={[]}
+              datesSet={(arg) => {
+                setHistoryTitle(arg.view.title);
+                const type = arg.view.type;
+                setHistoryView(type === "dayGridWeek" ? "week" : "month");
+                const endDate = new Date(arg.end.getTime() - 86400000);
+                const from = toIsoDate(arg.start);
+                const to = toIsoDate(endDate);
+                setHistRange((prev) => (prev && prev.from === from && prev.to === to ? prev : { from, to }));
+              }}
+              dateClick={(arg) => {
+                const day = (arg.dateStr || "").slice(0, 10);
+                const daySessions = historySessions.filter((s) => s.session_date === day);
+                if (daySessions.length > 0) setHistoryDay(day);
+              }}
+              dayCellClass={(arg) => {
+                const day = toIsoDate(arg.date);
+                const has = historySessions.some((s) => s.session_date === day);
+                return has ? "history-day-cell has-workouts" : "history-day-cell";
+              }}
+              dayCellTopClass="history-day-top"
+              dayCellInnerClass="history-day-inner"
+              dayCellTopContent={(arg) => {
+                const date = toIsoDate(arg.date);
+                const list = historySessions.filter((s) => s.session_date === date);
+                if (list.length === 0) {
+                  return <span className="hist-cal-daynum">{arg.dayNumberText}</span>;
+                }
+                const summary = daySummaryByDate.get(date) ?? null;
+                const planned = summary !== null ? summary.set_count === 0 : false;
+                const tooltipLines = [
+                  ...list.map((s) => s.title),
+                  planned
+                    ? "Planned workout"
+                    : summary && summary.set_count > 0
+                      ? `${summary.set_count} sets · ${formatNumber(summary.total_reps ?? 0)} reps` +
+                        (summary.volume > 0
+                          ? ` · Vol: ${formatNumber(summary.volume)} ${summary.unit}`
+                          : "")
+                      : null,
+                  !planned && summary?.best_exercise && summary.best_weight
+                    ? `Top lift: ${summary.best_exercise} ${formatNumber(summary.best_weight)} ${summary.unit}`
+                    : null,
+                  ...(summary?.prs ?? []).map((name) => `🏆 PR: ${name}`),
+                ].filter(Boolean) as string[];
+                return (
+                  <div className="hist-cal-cell" title={tooltipLines.join("\n")}>
+                    <span className="hist-cal-daynum">{arg.dayNumberText}</span>
+                    {list.slice(0, 2).map((s) => (
+                      <span key={s.id} className="hist-cal-cell-title" title={s.title}>
+                        {s.title}
+                      </span>
+                    ))}
+                    {list.length > 2 ? (
+                      <span className="hist-cal-cell-meta">+{list.length - 2} more</span>
+                    ) : null}
+                    {summary?.prs?.map((name) => (
+                      <span key={name} className="hist-cal-cell-pr" title={`PR: ${name}`}>
+                        <span className="hist-cal-pr-icon">🏆</span>
+                        <span className="hist-cal-pr-name"> {name}</span>
+                      </span>
+                    ))}
+                    {planned ? (
+                      <span className="hist-cal-cell-meta hist-cal-planned">Planned</span>
+                    ) : summary && summary.set_count > 0 ? (
+                      <>
+                        <span className="hist-cal-cell-meta">
+                          {summary.set_count} sets · {formatNumber(summary.total_reps ?? 0)} reps
+                        </span>
+                        {summary.volume > 0 ? (
+                          <span className="hist-cal-cell-meta">
+                            <strong>Vol:</strong> {formatNumber(summary.volume)} {summary.unit}
+                          </span>
+                        ) : null}
+                      </>
+                    ) : null}
+                    {!planned && summary?.best_exercise && summary.best_weight ? (
+                      <span className="hist-cal-cell-meta">
+                        <strong>Top lift:</strong> {summary.best_exercise} {formatNumber(summary.best_weight)} {summary.unit}
+                      </span>
+                    ) : null}
+                  </div>
+                );
+              }}
+            />
+            <p className="muted small cal-week-hint">
+              {historySessions.length === 0
+                ? "No workout sessions yet."
+                : "Click a day to open its workouts. Logged sessions: " + historySessions.length + "."}
+            </p>
+          </div>
+        </>
+      )}
+      {tab === "bookings" && (
+        <>
       {error !== null && <p className="error-text">{errorMessage(error)}</p>}
       {message && <p className="auth-ok">{message}</p>}
       {loading && data === null && <p className="muted">Loading sessions…</p>}
       {data && (
         <>
-          {data.trainers.length > 0 && (
+          {data.trainers.length > 0 ? (
             <p className="muted small">
               Cancellation policy:{" "}
               {data.trainers
                 .map((t) => `${t.name} ${t.cancel_cutoff_hours}h notice · book up to ${t.advance_booking_days}d ahead${t.calendar_shared ? "" : " (calendar not shared)"}`)
                 .join(" · ")}
             </p>
+          ) : (
+            <div className="card client-empty-state">
+              <h3 className="section-title">No bookings yet</h3>
+              <p className="muted small" style={{ margin: 0 }}>
+                You are not connected to a coach yet. Once a coach shares their calendar, upcoming
+                sessions and available booking slots will appear here.
+              </p>
+            </div>
           )}
 
           {(data.weekly_schedule ?? []).length > 0 && (
@@ -5641,6 +6692,7 @@ function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
             </div>
           )}
 
+          {(data.trainers ?? []).length > 0 && (
           <div className="card dashboard-card">
             <h3 className="section-title">Upcoming sessions</h3>
             {data.bookings.length === 0 ? (
@@ -5768,6 +6820,9 @@ function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
             )}
           </div>
 
+          )}
+
+          {(data.trainers ?? []).length > 0 && (
           <div className="card dashboard-card">
             <h3 className="section-title">Book a session</h3>
             {noSharedCalendars ? (
@@ -5775,7 +6830,7 @@ function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
             ) : (
               <>
                 <p className="muted small">
-                  Days with availability are marked. Pick a day to see open slots and request a booking.
+                  Available slots appear as events on the calendar. Click a slot or day to request a booking.
                 </p>
                 {data.trainers.length > 1 && (
                   <div className="client-coach-filter" role="group" aria-label="Filter by coach">
@@ -5809,69 +6864,79 @@ function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
                     Calendar not shared by {unsharedTrainers.map((t) => t.name).join(", ")} — ask them to share it to request sessions.
                   </p>
                 )}
-                <div className="calendar client-booking-calendar">
-                  <div className="calendar-header">
-                    <button type="button" className="btn icon" onClick={() => shiftCalMonth(-1)} aria-label="Previous month">
-                      ‹
-                    </button>
-                    <span className="calendar-title">{calMonthLabel}</span>
-                    <button type="button" className="btn icon" onClick={() => shiftCalMonth(1)} aria-label="Next month">
-                      ›
-                    </button>
+                <div className="cal-toolbar">
+                  <div className="cal-toolbar-nav">
                     <button type="button" className="btn small" onClick={goCalToday}>
                       Today
                     </button>
+                    <button type="button" className="btn icon" onClick={() => shiftCalMonth(-1)} aria-label="Previous month">
+                      ‹
+                    </button>
+                    <button type="button" className="btn icon" onClick={() => shiftCalMonth(1)} aria-label="Next month">
+                      ›
+                    </button>
+                    <strong className="cal-toolbar-title">
+                      {fcTitle || new Date(calYear, calMonth, 1).toLocaleDateString(undefined, { month: "long", year: "numeric" })}
+                    </strong>
                   </div>
-                  <div className="calendar-grid">
-                    {WEEKDAYS.map((w) => (
-                      <div key={w} className="calendar-weekday">
-                        {w}
-                      </div>
-                    ))}
-                    {calCells.map((iso, i) => {
-                      if (iso === null) {
-                        return <div key={"blank-" + i} className="calendar-day blank" />;
-                      }
-                      const count = slotsByDate.get(iso)?.length ?? 0;
-                      if (count === 0) {
-                        return (
-                          <div
-                            key={iso}
-                            className="calendar-day unavailable"
-                            aria-disabled="true"
-                            aria-label={`${iso} no available slots`}
-                          >
-                            <span>{Number(iso.slice(8))}</span>
-                          </div>
-                        );
-                      }
+                </div>
+                <div className="card cal-fc-card client-booking-calendar">
+                  <FullCalendar
+                    ref={calRef}
+                    plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin, classicThemePlugin]}
+                    initialView="dayGridMonth"
+                    initialDate={`${calYear}-${pad2(calMonth + 1)}-01`}
+                    firstDay={1}
+                    timeZone={currentUser.timezone || "local"}
+                    headerToolbar={false}
+                    height="auto"
+                    dayMaxEvents={3}
+                    events={fcBookingEvents}
+                    datesSet={(arg) => {
+                      setFcTitle(arg.view.title);
+                      const d = arg.view.currentStart;
+                      setCalYear(d.getFullYear());
+                      setCalMonth(d.getMonth());
+                    }}
+                    dateClick={(arg) => {
+                      const day = (arg.dateStr || "").slice(0, 10);
+                      if (day && (slotsByDate.get(day)?.length ?? 0) > 0) setSelectedDay(day);
+                    }}
+                    eventClick={(arg) => {
+                      const day = (arg.event.startStr || "").slice(0, 10);
+                      if (day) setSelectedDay(day);
+                    }}
+                    dayCellClass="booking-day-cell"
+                    eventContent={(arg) => {
+                      const props = arg.event.extendedProps as {
+                        trainer_name?: string;
+                        spots_remaining?: number;
+                      };
                       return (
-                        <button
-                          key={iso}
-                          type="button"
-                          className={
-                            "calendar-day available" +
-                            (iso === selectedDay ? " selected" : "") +
-                            (iso === calToday ? " today" : "")
-                          }
-                          onClick={() => setSelectedDay(iso)}
-                          aria-label={`${iso}, ${count} available slot${count === 1 ? "" : "s"}`}
-                        >
-                          <span>{Number(iso.slice(8))}</span>
-                          <span className="dot scheduled" />
-                        </button>
+                        <div className="booking-slot-chip">
+                          <span className="booking-slot-time">
+                            {arg.event.startStr.slice(11, 16)}
+                          </span>
+                          <span className="booking-slot-name">
+                            {props.trainer_name ?? ""}
+                          </span>
+                        </div>
                       );
-                    })}
-                  </div>
+                    }}
+                  />
+                  {filteredMonthSlots.length === 0 && (
+                    <p className="muted small client-booking-empty">
+                      No open slots this month.
+                    </p>
+                  )}
                 </div>
-                <div className="calendar-legend muted small">
-                  <span><span className="dot scheduled" /> Available</span>
-                  <span className="calendar-legend-muted">No slots</span>
-                  {calLoading && <span>Loading…</span>}
-                </div>
+                <p className="muted small">Today is highlighted on the calendar.</p>
+                {calLoading && <p className="muted small">Loading availability…</p>}
               </>
             )}
           </div>
+
+          )}
 
           {selectedDay && (
             <div
@@ -5925,6 +6990,143 @@ function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
           )}
         </>
       )}
+        </>
+      )}
+      {historyDay && (() => {
+        const daySessions = historySessions.filter((s) => s.session_date === historyDay);
+        const sum = daySummaryByDate.get(historyDay);
+        return (
+          <div
+            className="modal-backdrop"
+            role="presentation"
+            onClick={() => setHistoryDay(null)}
+          >
+            <div
+              className="card modal program-modal history-day-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Workouts on ${formatDayLong(historyDay)}`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-head">
+                <div>
+                  <h3>{formatDayLong(historyDay)}</h3>
+                  {sum && (
+                    <p className="muted small" style={{ margin: 0 }}>
+                      {sum.set_count === 0
+                        ? "Planned workout — no sets logged yet"
+                        : `${sum.set_count} sets · ${formatNumber(sum.total_reps ?? 0)} reps${sum.volume > 0 ? ` · Vol ${formatNumber(sum.volume)} ${sum.unit}` : ""}${sum.duration_min ? ` · ${sum.duration_min} min` : ""}${sum.max_rpe ? ` · RPE ${sum.max_rpe}` : ""}`}
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="btn icon"
+                  onClick={() => setHistoryDay(null)}
+                  aria-label="Close day details"
+                >
+                  ✕
+                </button>
+              </div>
+              {sum?.best_exercise && sum.best_weight ? (
+                <p className="small" style={{ margin: 0 }}>
+                  <strong>Top lift:</strong> {sum.best_exercise} {formatNumber(sum.best_weight)} {sum.unit}
+                </p>
+              ) : null}
+              {sum?.prs?.length ? (
+                <p className="small hist-cal-pr" style={{ margin: 0 }}>
+                  🏆 PR: {sum.prs.join(", ")}
+                </p>
+              ) : null}
+              {sum?.notes?.length ? (
+                <div>
+                  <h4 className="section-title">Notes</h4>
+                  {sum.notes.map((n, i) => (
+                    <p key={i} className="small exercise-multiline" style={{ margin: 0 }}>
+                      {n}
+                    </p>
+                  ))}
+                </div>
+              ) : null}
+              <h4 className="section-title">Workouts</h4>
+              {historyDayLoading && <p className="muted small">Loading workout details…</p>}
+              <ul className="history-day-list">
+                {daySessions.map((s) => {
+                  const detail = historyDayDetails[s.id];
+                  return (
+                    <li key={s.id} className="card history-day-item history-day-workout">
+                      <div className="history-day-workout-head">
+                        <div>
+                          <strong>{s.title}</strong>
+                          {s.goal ? (
+                            <span className="muted small"> · {GOAL_LABELS[s.goal] ?? s.goal}</span>
+                          ) : null}
+                          {s.post_rpe ? <span className="muted small"> · RPE {s.post_rpe}</span> : null}
+                          {s.duration_seconds ? (
+                            <span className="muted small"> · {Math.round(s.duration_seconds / 60)} min</span>
+                          ) : null}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn small primary"
+                          onClick={() => {
+                            setHistoryDay(null);
+                            onOpenSession(s);
+                          }}
+                        >
+                          Open workout
+                        </button>
+                      </div>
+                      {s.notes && <p className="muted small" style={{ margin: 0 }}>{s.notes}</p>}
+                      {detail && (
+                        <div className="history-day-blocks">
+                          {detail.blocks.map((b) => (
+                            <div key={b.id} className="history-day-block">
+                              <div className="history-day-block-head">
+                                <strong>{b.exercise_name}</strong>
+                                {b.block_type === "conditioning" && (
+                                  <span className="badge">conditioning</span>
+                                )}
+                              </div>
+                              {b.notes && (
+                                <p className="muted small" style={{ margin: 0 }}>
+                                  {b.notes}
+                                </p>
+                              )}
+                              {b.sets.length === 0 ? (
+                                <p className="muted small" style={{ margin: 0 }}>
+                                  No sets logged
+                                </p>
+                              ) : (
+                                <div className="history-day-sets">
+                                  {b.sets.map((st) => {
+                                    const parts: string[] = [];
+                                    if (st.weight != null) parts.push(`${formatNumber(st.weight)} ${b.weight_unit}`);
+                                    if (st.reps != null) parts.push(`${st.reps} reps`);
+                                    if (parts.length === 0) parts.push(st.completed ? "done" : "—");
+                                    if (!st.completed) parts.push("not done");
+                                    if (st.set_type !== "working") parts.push(st.set_type);
+                                    if (st.notes) parts.push(st.notes);
+                                    return (
+                                      <span key={st.id} className="history-day-set">
+                                        <span className="muted">{st.set_number}.</span> {parts.join(" · ")}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          </div>
+        );
+      })()}
     </section>
   );
 }
@@ -5932,12 +7134,14 @@ function ClientSessionsScreen({ currentUser }: { currentUser: User }) {
 function TrainerDashboardScreen({
   workspaceId,
   currentUser,
+  refreshTick,
   onOpenClients,
   onOpenCalendar,
   onOpenClient,
 }: {
   workspaceId: number;
   currentUser: User;
+  refreshTick?: number;
   onOpenClients: () => void;
   onOpenCalendar: (date?: string) => void;
   onOpenClient: (clientId: number) => void;
@@ -5962,6 +7166,11 @@ function TrainerDashboardScreen({
     setLoading(true);
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!refreshTick) return;
+    void load();
+  }, [refreshTick, load]);
 
   async function actOnBooking(bookingId: number, action: "approve" | "decline") {
     setBusyBooking(bookingId);
@@ -7067,7 +8276,6 @@ function TrainerClientScreen({
           defaultUnit={defaultUnit}
           sessions={sessions}
           onOpenReview={onOpenReview}
-          onRestored={loadClient}
         />
       )}
 
@@ -7642,14 +8850,12 @@ function ClientGrowthPanel({
   defaultUnit,
   sessions,
   onOpenReview,
-  onRestored,
 }: {
   workspaceId: number;
   clientId: number;
   defaultUnit: WeightUnit;
   sessions: SessionSummary[];
   onOpenReview: (sessionId: number) => void;
-  onRestored: () => Promise<void>;
 }) {
   const [metrics, setMetrics] = useState<BodyMetric[]>([]);
   const [photos, setPhotos] = useState<ProgressPhoto[]>([]);
@@ -7745,7 +8951,6 @@ function ClientGrowthPanel({
         sessions={sessions}
         goals={goals}
         onOpenSession={(s) => onOpenReview(s.id)}
-        onRestored={onRestored}
       />
 
       <div className="card dashboard-card">
@@ -8626,24 +9831,6 @@ function ClientBillingScreen() {
         ))}
       </div>
       <InvoiceListPanel mode="client" />
-      <div className="card dashboard-card">
-        <h3 className="section-title">Unapplied payments</h3>
-        {!billing || (billing.payments ?? []).filter((p) => !p.invoice_id).length === 0 ? (
-          <p className="muted small">No unapplied payments/credits.</p>
-        ) : (
-          <ul className="coach-link-list cal-recurring-list">
-            {(billing.payments ?? []).filter((p) => !p.invoice_id).map((p: BillingPayment) => (
-              <li key={p.id}>
-                <span>
-                  <strong>{money(p.amount_cents, p.currency.toUpperCase())}</strong> · {p.method} ·{" "}
-                  {formatDateTimeShort(p.paid_at)}
-                  {p.note ? ` · ${p.note}` : ""}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
     </section>
   );
 }
@@ -12516,6 +13703,41 @@ function SettingsScreen({
       setPolicyBusy(false);
     }
   }
+  const [restVolume, setRestVolume] = useState(() => {
+    try {
+      const v = Number(localStorage.getItem("gymnote:restVolume"));
+      return Number.isFinite(v) && localStorage.getItem("gymnote:restVolume") !== null
+        ? Math.max(0, Math.min(100, v))
+        : 70;
+    } catch {
+      return 70;
+    }
+  });
+  const [restVibrate, setRestVibrate] = useState(() => {
+    try {
+      return localStorage.getItem("gymnote:restVibrate") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  function changeRestVolume(v: number) {
+    const next = Math.max(0, Math.min(100, Math.round(v)));
+    setRestVolume(next);
+    try {
+      localStorage.setItem("gymnote:restVolume", String(next));
+    } catch {
+      // ignore storage errors
+    }
+  }
+  function changeRestVibrate(on: boolean) {
+    setRestVibrate(on);
+    try {
+      localStorage.setItem("gymnote:restVibrate", on ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   const [reviewScope, setReviewScope] = useState<WorkspaceSummary["review_scope"]>(
     activeWorkspace?.review_scope ?? "all",
   );
@@ -12585,6 +13807,43 @@ function SettingsScreen({
               const n = Number(e.target.value);
               if (Number.isFinite(n) && n > 0) onWarn(Math.round(n));
             }}
+          />
+        </label>
+        <div className="settings-row">
+          <span>Rest timer chime volume</span>
+          <div className="settings-volume">
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              value={restVolume}
+              onChange={(e) => changeRestVolume(Number(e.target.value))}
+              aria-label="Rest timer chime volume"
+            />
+            <span className="muted small settings-volume-value">{restVolume}%</span>
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => beep(false)}
+              title="Play test chime"
+            >
+              Test
+            </button>
+          </div>
+        </div>
+        <label className="settings-row">
+          <span>
+            Rest timer vibration
+            <br />
+            <span className="muted small">Mobile devices with vibration (e.g. Android Chrome)</span>
+          </span>
+          <input
+            type="checkbox"
+            className="checkbox"
+            checked={restVibrate}
+            onChange={(e) => changeRestVibrate(e.target.checked)}
+            aria-label="Rest timer vibration"
           />
         </label>
         <label className="settings-row">
@@ -12897,7 +14156,7 @@ function TemplatesScreen({
       <div className="filter-pills" role="tablist">
         {(
           [
-            ["mine", "My Templates"],
+            ["mine", "Saved"],
             ["starters", "Starter Templates"],
           ] as const
         ).map(([key, label]) => (
@@ -13071,7 +14330,6 @@ function ProgressionChart({
   periodLabel,
   goalLine = null,
   onExerciseChange,
-  onMetricChange,
 }: {
   exerciseName: string | null;
   exercises: string[];
@@ -13081,7 +14339,6 @@ function ProgressionChart({
   periodLabel: string;
   goalLine?: { value: number; label: string } | null;
   onExerciseChange: (name: string) => void;
-  onMetricChange: (m: ProgressionMetric) => void;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const safePoints = points ?? [];
@@ -13166,25 +14423,6 @@ function ProgressionChart({
               ))}
             </select>
           )}
-          <div className="stats-metric-pills" role="group" aria-label="Progression metric">
-            {(
-              [
-                ["max_weight", "Max"],
-                ["est_1rm", "Est. 1RM"],
-                ["volume", "Volume"],
-              ] as const
-            ).map(([k, label]) => (
-              <button
-                key={k}
-                type="button"
-                className={"pill" + (metric === k ? " active" : "")}
-                aria-pressed={metric === k}
-                onClick={() => onMetricChange(k)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
         </div>
       </div>
 
@@ -13298,8 +14536,6 @@ function ActivityConsistencyChart({
   unit,
   level,
   metric,
-  onLevelChange,
-  onMetricChange,
 }: {
   weeks: WeeklyStat[];
   months: MonthlyStat[];
@@ -13307,8 +14543,6 @@ function ActivityConsistencyChart({
   unit: WeightUnit;
   level: ActivityLevel;
   metric: ActivityMetric;
-  onLevelChange: (l: ActivityLevel) => void;
-  onMetricChange: (m: ActivityMetric) => void;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -13376,49 +14610,6 @@ function ActivityConsistencyChart({
           <p className="muted small">
             {activeCount} of {items.length} {levelPlural} active
           </p>
-        </div>
-        <div className="stats-chart-controls">
-          <div className="stats-metric-pills" role="group" aria-label="Time grouping">
-            {(
-              [
-                ["week", "Week"],
-                ["month", "Month"],
-                ["year", "Year"],
-              ] as const
-            ).map(([k, label]) => (
-              <button
-                key={k}
-                type="button"
-                className={"pill" + (level === k ? " active" : "")}
-                aria-pressed={level === k}
-                onClick={() => {
-                  setHoverIdx(null);
-                  onLevelChange(k);
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <div className="stats-metric-pills" role="group" aria-label="Activity metric">
-            {(
-              [
-                ["workouts", "Workouts"],
-                ["completed_sets", "Sets"],
-                ["volume", "Volume"],
-              ] as const
-            ).map(([k, label]) => (
-              <button
-                key={k}
-                type="button"
-                className={"pill" + (metric === k ? " active" : "")}
-                aria-pressed={metric === k}
-                onClick={() => onMetricChange(k)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
         </div>
       </div>
 
@@ -13616,36 +14807,40 @@ function MuscleBalanceCard({ groups }: { groups: MuscleGroupStat[] }) {
 }
 
 function HistoryScreen({
-  userId,
   clientId,
   unit,
   sessions,
   goals,
+  hideHistoryTab,
+  hideChrome,
   onOpenSession,
-  onRestored,
 }: {
   userId: number;
   clientId?: number;
   unit: WeightUnit;
   sessions: SessionSummary[];
   goals?: ClientGoal[];
+  hideHistoryTab?: boolean;
+  hideChrome?: boolean;
   onOpenSession: (s: SessionSummary) => void;
-  onRestored: () => Promise<void>;
 }) {
-  const targetUserId = clientId ?? userId;
-  const [tab, setTab] = useState<"stats" | "history" | "archived">("stats");
+  const [tab, setTab] = useState<"stats" | "history">("stats");
   const [stats, setStats] = useState<Stats | null>(null);
   const [statsError, setStatsError] = useState<unknown>(null);
   const [selectedExercise, setSelectedExercise] = useState<string>("");
   const [progMetric, setProgMetric] = useState<ProgressionMetric>("max_weight");
   const [weeklyMetric, setWeeklyMetric] = useState<ActivityMetric>("workouts");
-  const [activityLevel, setActivityLevel] = useState<ActivityLevel>("week");
   const [period, setPeriod] = useState<StatsPeriod>("all");
+  const activityLevel: ActivityLevel =
+    period === "week"
+      ? "week"
+      : period === "month"
+        ? "month"
+        : period === "year" || period === "all"
+          ? "year"
+          : "month";
   const [customStart, setCustomStart] = useState<string>(() => shiftIsoDate(todayIso(), -89));
   const [customEnd, setCustomEnd] = useState<string>(() => todayIso());
-  const [archived, setArchived] = useState<SessionSummary[]>([]);
-  const [archivedError, setArchivedError] = useState<unknown>(null);
-  const [restoringId, setRestoringId] = useState<number | null>(null);
   const chartRef = useRef<HTMLDivElement | null>(null);
   const statsReqRef = useRef(0);
 
@@ -13718,37 +14913,9 @@ function HistoryScreen({
     }
   }, [unit, selectedExercise, startDate, endDate, clientId]);
 
-  const loadArchived = useCallback(async () => {
-    setArchivedError(null);
-    try {
-      const list = await listSessions({ archived: true, user_id: targetUserId });
-      setArchived(
-        Array.isArray(list) ? list.map((s) => ({ ...s, session_date: safeDate(s.session_date, s.created_at) })) : [],
-      );
-    } catch (err) {
-      setArchivedError(err);
-    }
-  }, [targetUserId]);
-
   useEffect(() => {
     void loadStats();
   }, [loadStats, sessions]);
-
-  useEffect(() => {
-    void loadArchived();
-  }, [loadArchived, sessions]);
-
-  async function restore(id: number) {
-    setRestoringId(id);
-    try {
-      await restoreSession(id);
-      await Promise.all([loadArchived(), onRestored()]);
-    } catch (err) {
-      setArchivedError(err);
-    } finally {
-      setRestoringId(null);
-    }
-  }
 
   function jumpToExercise(name: string) {
     setSelectedExercise(name);
@@ -13760,84 +14927,36 @@ function HistoryScreen({
   );
 
   return (
-    <section className="screen">
-      <div className="trainer-client-head">
-        <h2 className="screen-title">History &amp; Stats</h2>
-      </div>
-      <div className="filter-pills" role="tablist">
-        {(
-          [
-            ["stats", "Stats"],
-            ["history", "History"],
-            ["archived", "Archived"],
-          ] as const
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            role="tab"
-            aria-selected={tab === key}
-            className={"pill" + (tab === key ? " active" : "")}
-            onClick={() => setTab(key)}
-          >
-            {label}
-            {key === "archived" && archived.length > 0 ? " (" + archived.length + ")" : ""}
-          </button>
-        ))}
-      </div>
+    <section className={hideChrome ? "progress-stats-embed" : "screen"}>
+      {!hideChrome && (
+        <div className="trainer-client-head">
+          <h2 className="screen-title">{hideHistoryTab ? "Stats" : "History & Stats"}</h2>
+        </div>
+      )}
+      {!hideChrome && !(hideHistoryTab) && (
+        <div className="filter-pills" role="tablist">
+          {(
+            [
+              ["stats", "Stats"],
+              ["history", "History"],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={tab === key}
+              className={"pill" + (tab === key ? " active" : "")}
+              onClick={() => setTab(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
 
       {tab === "stats" && (
         <>
-          <div className="card stats-period-bar">
-            <div className="stats-period-row">
-              <span className="muted small">Period</span>
-              <div className="stats-metric-pills" role="group" aria-label="Stats period">
-                {(
-                  [
-                    ["all", "All"],
-                    ["week", "Week"],
-                    ["month", "Month"],
-                    ["year", "Year"],
-                    ["custom", "Custom"],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    className={"pill" + (period === key ? " active" : "")}
-                    aria-pressed={period === key}
-                    onClick={() => setPeriod(key)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            {period === "custom" && (
-              <div className="stats-date-range">
-                <label className="stats-date-field">
-                  <span className="muted small">Start</span>
-                  <input
-                    type="date"
-                    className="input"
-                    value={customStart}
-                    max={customEnd || undefined}
-                    onChange={(e) => setCustomStart(e.target.value)}
-                  />
-                </label>
-                <label className="stats-date-field">
-                  <span className="muted small">End</span>
-                  <input
-                    type="date"
-                    className="input"
-                    value={customEnd}
-                    min={customStart || undefined}
-                    onChange={(e) => setCustomEnd(e.target.value)}
-                  />
-                </label>
-              </div>
-            )}
-          </div>
           {statsError !== null && <p className="error-text">{errorMessage(statsError)}</p>}
           {stats && (
             <>
@@ -13847,6 +14966,92 @@ function HistoryScreen({
                 <div className="card stat"><span className="stat-value">{stats.this_month}</span><span className="muted small">This month</span></div>
                 <div className={"card stat" + (stats.weekly_streak > 0 ? " streak" : "")}><span className="stat-value">{stats.weekly_streak}</span><span className="muted small">Weekly streak</span></div>
                 <div className="card stat"><span className="stat-value">{stats.completed_sets}</span><span className="muted small">Completed sets</span></div>
+              </div>
+
+              <div className="card stats-controls-bar">
+                <div className="stats-controls-group" role="group" aria-label="Period">
+                  {(
+                    [
+                      ["all", "All"],
+                      ["week", "Week"],
+                      ["month", "Month"],
+                      ["year", "Year"],
+                      ["custom", "Custom"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={"pill" + (period === key ? " active" : "")}
+                      aria-pressed={period === key}
+                      onClick={() => setPeriod(key)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="stats-controls-group" role="group" aria-label="Activity metric">
+                  {(
+                    [
+                      ["workouts", "Workouts"],
+                      ["completed_sets", "Sets"],
+                      ["volume", "Volume"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={"pill" + (weeklyMetric === key ? " active" : "")}
+                      aria-pressed={weeklyMetric === key}
+                      onClick={() => setWeeklyMetric(key)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="stats-controls-group" role="group" aria-label="Progression metric">
+                  {(
+                    [
+                      ["max_weight", "Max weight"],
+                      ["est_1rm", "Est. 1RM"],
+                      ["volume", "Volume"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={"pill" + (progMetric === key ? " active" : "")}
+                      aria-pressed={progMetric === key}
+                      onClick={() => setProgMetric(key)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {period === "custom" && (
+                  <div className="stats-date-range stats-controls-dates">
+                    <label className="stats-date-field">
+                      <span className="muted small">Start</span>
+                      <input
+                        type="date"
+                        className="input"
+                        value={customStart}
+                        max={customEnd || undefined}
+                        onChange={(e) => setCustomStart(e.target.value)}
+                      />
+                    </label>
+                    <label className="stats-date-field">
+                      <span className="muted small">End</span>
+                      <input
+                        type="date"
+                        className="input"
+                        value={customEnd}
+                        min={customStart || undefined}
+                        onChange={(e) => setCustomEnd(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                )}
               </div>
 
               <div ref={chartRef}>
@@ -13859,7 +15064,6 @@ function HistoryScreen({
                   periodLabel={periodLabel}
                   goalLine={goalLine}
                   onExerciseChange={setSelectedExercise}
-                  onMetricChange={setProgMetric}
                 />
               </div>
 
@@ -13870,8 +15074,6 @@ function HistoryScreen({
                 unit={stats.unit}
                 level={activityLevel}
                 metric={weeklyMetric}
-                onLevelChange={setActivityLevel}
-                onMetricChange={setWeeklyMetric}
               />
 
               <div className="stats-two-col">
@@ -13938,31 +15140,6 @@ function HistoryScreen({
         </div>
       )}
 
-      {tab === "archived" && (
-        <div className="card">
-          <p className="muted small">Archived sessions keep all their exercises and sets.</p>
-          {archivedError !== null && <p className="error-text">{errorMessage(archivedError)}</p>}
-          {archivedError === null && archived.length === 0 && <p className="muted">No archived sessions.</p>}
-          <ul className="archived-list">
-            {archived.map((s) => (
-              <li key={s.id} className="archived-row">
-                <span className="archived-info">
-                  <span className="session-item-title">{s.title}</span>
-                  <span className="muted small">{formatDayLong(s.session_date)}</span>
-                </span>
-                <button
-                  type="button"
-                  className="btn small"
-                  disabled={restoringId !== null}
-                  onClick={() => void restore(s.id)}
-                >
-                  {restoringId === s.id ? "Restoring…" : "Restore"}
-                </button>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
     </section>
   );
 }
@@ -14239,7 +15416,7 @@ const EXERCISE_EQUIPMENT_OPTIONS = [
   "other",
 ];
 
-function ExercisesScreen({ currentUserId }: { currentUserId: number }) {
+function ExercisesScreen({ currentUserId, canManage }: { currentUserId: number; canManage: boolean }) {
   const [queryText, setQueryText] = useState("");
   const [group, setGroup] = useState<MuscleGroup | "all">("all");
   const [equipment, setEquipment] = useState("all");
@@ -14335,9 +15512,11 @@ function ExercisesScreen({ currentUserId }: { currentUserId: number }) {
     <section className="screen exercises-screen">
       <div className="trainer-client-head">
         <h2 className="screen-title">Exercises</h2>
-        <button type="button" className="btn primary" onClick={() => setForm({})}>
-          + Add exercise
-        </button>
+        {canManage && (
+          <button type="button" className="btn primary" onClick={() => setForm({})}>
+            + Add exercise
+          </button>
+        )}
       </div>
 
       <div className="card exercises-toolbar">
@@ -14424,6 +15603,7 @@ function ExercisesScreen({ currentUserId }: { currentUserId: number }) {
         <ExerciseDetailModal
           exerciseId={selectedId}
           currentUserId={currentUserId}
+          canManage={canManage}
           onClose={() => setSelectedId(null)}
           onChanged={() => setVersion((v) => v + 1)}
           onEdit={(ex) => {
@@ -14436,7 +15616,7 @@ function ExercisesScreen({ currentUserId }: { currentUserId: number }) {
           }}
         />
       )}
-      {form !== null && (
+      {form !== null && canManage && (
         <ExerciseFormModal
           initial={form.editing}
           onClose={() => setForm(null)}
@@ -14453,6 +15633,7 @@ function ExercisesScreen({ currentUserId }: { currentUserId: number }) {
 function ExerciseDetailModal({
   exerciseId,
   currentUserId,
+  canManage,
   onClose,
   onChanged,
   onEdit,
@@ -14460,6 +15641,7 @@ function ExerciseDetailModal({
 }: {
   exerciseId: number;
   currentUserId: number;
+  canManage: boolean;
   onClose: () => void;
   onChanged: () => void;
   onEdit: (ex: Exercise) => void;
@@ -14658,18 +15840,21 @@ function ExerciseDetailModal({
                 </div>
               </div>
               {detail.history.recent_sessions.length > 0 && (
-                <ul className="exercise-recent-list small">
-                  {detail.history.recent_sessions.map((rs: ExerciseRecentSession) => (
-                    <li key={rs.session_id}>
-                      <span>{rs.title}</span>
-                      <span className="muted">{formatShortDate(rs.session_date)}</span>
-                    </li>
-                  ))}
-                </ul>
+                <>
+                  <h4 className="section-title" style={{ marginTop: 10 }}>Recent sessions</h4>
+                  <ul className="exercise-recent-list small">
+                    {detail.history.recent_sessions.map((rs: ExerciseRecentSession) => (
+                      <li key={rs.session_id}>
+                        <span className="exercise-recent-title">{rs.title}</span>
+                        <span className="muted">{formatShortDate(rs.session_date)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </>
               )}
             </div>
 
-            {owned && (
+            {owned && canManage && (
               <div className="survey-actions">
                 <button
                   type="button"
@@ -14877,108 +16062,6 @@ function ErrorBox({ error, onRetry }: { error: unknown; onRetry: () => void }) {
 // Monthly calendar (Mon-Sun)
 // ---------------------------------------------------------------------------
 
-function MonthCalendar({
-  sessionsByDate,
-  scheduleByDay,
-  eventsByDate,
-  selectedDate,
-  onSelectDate,
-}: {
-  sessionsByDate: Map<string, SessionSummary[]>;
-  scheduleByDay: Map<number, TemplateScheduleEntry>;
-  eventsByDate?: Map<string, { count: number; label: string }>;
-  selectedDate: string;
-  onSelectDate: (date: string) => void;
-}) {
-  const selected = parseIsoDate(selectedDate);
-  // First day of the month currently shown.
-  const [viewYear, setViewYear] = useState(selected.getFullYear());
-  const [viewMonth, setViewMonth] = useState(selected.getMonth());
-
-  // Follow the selection if it moves to another month (e.g. opening a session).
-  useEffect(() => {
-    setViewYear(selected.getFullYear());
-    setViewMonth(selected.getMonth());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedDate]);
-
-  function shiftMonth(delta: number) {
-    const d = new Date(viewYear, viewMonth + delta, 1);
-    setViewYear(d.getFullYear());
-    setViewMonth(d.getMonth());
-  }
-
-  function goToday() {
-    const t = todayIso();
-    onSelectDate(t);
-  }
-
-  // Build the grid: leading blanks so the 1st lands on its weekday (Mon = 0).
-  const firstOfMonth = new Date(viewYear, viewMonth, 1);
-  const leadingBlanks = (firstOfMonth.getDay() + 6) % 7;
-  const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
-  const cells: (string | null)[] = [];
-  for (let i = 0; i < leadingBlanks; i++) cells.push(null);
-  for (let day = 1; day <= daysInMonth; day++) cells.push(toIsoDate(new Date(viewYear, viewMonth, day)));
-  while (cells.length % 7 !== 0) cells.push(null);
-
-  const today = todayIso();
-  const monthLabel = firstOfMonth.toLocaleDateString(undefined, { month: "long", year: "numeric" });
-
-  return (
-    <div className="card calendar">
-      <div className="calendar-header">
-        <button type="button" className="btn icon" onClick={() => shiftMonth(-1)} aria-label="Previous month">
-          ‹
-        </button>
-        <span className="calendar-title">{monthLabel}</span>
-        <button type="button" className="btn icon" onClick={() => shiftMonth(1)} aria-label="Next month">
-          ›
-        </button>
-        <button type="button" className="btn small" onClick={goToday}>
-          Today
-        </button>
-      </div>
-      <div className="calendar-grid">
-        {WEEKDAYS.map((w) => (
-          <div key={w} className="calendar-weekday">
-            {w}
-          </div>
-        ))}
-        {cells.map((iso, i) =>
-          iso === null ? (
-            <div key={"blank-" + i} className="calendar-day blank" />
-          ) : (
-            <button
-              key={iso}
-              type="button"
-              className={
-                "calendar-day" +
-                (iso === selectedDate ? " selected" : "") +
-                (iso === today ? " today" : "")
-              }
-              onClick={() => onSelectDate(iso)}
-              aria-label={iso}
-            >
-              <span>{Number(iso.slice(8))}</span>
-              {eventsByDate?.has(iso) ? (
-                <span className="dot scheduled" title={eventsByDate.get(iso)!.label} />
-              ) : sessionsByDate.has(iso) ? (
-                <span className="dot" title={sessionsByDate.get(iso)!.length + " session(s)"} />
-              ) : scheduleByDay.has(weekdayIndex(iso)) ? (
-                <span
-                  className="dot planned"
-                  title={"Planned: " + scheduleByDay.get(weekdayIndex(iso))!.template_name}
-                />
-              ) : null}
-            </button>
-          ),
-        )}
-      </div>
-    </div>
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Selected day: sessions on that day + Start Workout
 // ---------------------------------------------------------------------------
@@ -14988,42 +16071,94 @@ function MonthCalendar({
 // ---------------------------------------------------------------------------
 
 /** Plays a short beep. Silently does nothing if the browser blocks audio. */
+let sharedAudioCtx: AudioContext | null = null;
+function getAudioCtx(): AudioContext | null {
+  try {
+    if (!sharedAudioCtx) {
+      const Ctx =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return null;
+      sharedAudioCtx = new Ctx();
+    }
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+/** Call from a user gesture (tap/key) so the browser allows alarm audio later. */
+function unlockAudio() {
+  const ctx = getAudioCtx();
+  if (ctx && ctx.state === "suspended") {
+    void ctx.resume().catch(() => {});
+  }
+}
+
 function beep(muted = false) {
-  if ("vibrate" in navigator) {
+  let volume = 70;
+  let vibrate = true;
+  try {
+    const rawVol = localStorage.getItem("gymnote:restVolume");
+    if (rawVol !== null && rawVol.trim() !== "") {
+      const v = Number(rawVol);
+      if (Number.isFinite(v)) volume = Math.max(0, Math.min(100, v));
+    }
+    const rawVib = localStorage.getItem("gymnote:restVibrate");
+    if (rawVib !== null) vibrate = rawVib !== "0";
+  } catch {
+    // use defaults
+  }
+  if (vibrate && "vibrate" in navigator) {
     try {
-      navigator.vibrate([120, 60, 120]);
+      navigator.vibrate([220, 100, 220, 100, 220]);
     } catch {
       // Ignore vibration errors
     }
   }
-  if (muted) return;
-  try {
-    const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctx) return;
-    const ctx = new Ctx();
-    const now = ctx.currentTime;
-    const playTone = (freq: number, startOffset: number, dur: number) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = "sine";
-      osc.frequency.value = freq;
-      gain.gain.setValueAtTime(0.001, now + startOffset);
-      gain.gain.exponentialRampToValueAtTime(0.16, now + startOffset + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + dur);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + startOffset);
-      osc.stop(now + startOffset + dur);
-      return osc;
-    };
-    playTone(880, 0, 0.16);
-    const last = playTone(1174.66, 0.18, 0.25);
-    last.onended = () => void ctx.close();
-  } catch {
-    // Audio blocked: ignore.
+  if (muted || volume <= 0) return;
+  const ctx = getAudioCtx();
+  if (!ctx) return;
+  const volScale = volume / 100;
+  const play = () => {
+    try {
+      if (ctx.state === "suspended") {
+        void ctx.resume().catch(() => {});
+      }
+      const now = ctx.currentTime + 0.02;
+      const playTone = (freq: number, startOffset: number, dur: number, rawPeak = 0.5) => {
+        const peak = Math.max(0.001, Math.min(1, rawPeak * volScale));
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "triangle";
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.001, now + startOffset);
+        gain.gain.linearRampToValueAtTime(peak, now + startOffset + 0.01);
+        gain.gain.setValueAtTime(peak, now + startOffset + dur * 0.7);
+        gain.gain.linearRampToValueAtTime(0.001, now + startOffset + dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + startOffset);
+        osc.stop(now + startOffset + dur);
+      };
+      // 5 clear beeps over ~1.4s
+      const times = [0, 0.28, 0.56, 0.84, 1.12];
+      for (let i = 0; i < times.length; i++) {
+        playTone(i % 2 === 0 ? 1200 : 1560, times[i], 0.12, i >= 3 ? 0.6 : 0.5);
+      }
+    } catch {
+      // Audio blocked: ignore.
+    }
+  };
+  if (ctx.state === "suspended") {
+    void ctx
+      .resume()
+      .then(play)
+      .catch(() => {});
+  } else {
+    play();
   }
 }
-
 const noop = () => {};
 const asyncNoop = async () => {};
 
@@ -15126,6 +16261,7 @@ function TimersBar({
   stopTimerKick,
   defaultRest,
   warnMinutes,
+  sessionActive = false,
   onElapsedChange,
   onOverThreshold,
 }: {
@@ -15133,6 +16269,7 @@ function TimersBar({
   stopTimerKick: number;
   defaultRest: number;
   warnMinutes: number;
+  sessionActive?: boolean;
   onElapsedChange: (seconds: number) => void;
   onOverThreshold: () => void;
 }) {
@@ -15145,7 +16282,7 @@ function TimersBar({
         onElapsedChange={onElapsedChange}
         onOverThreshold={onOverThreshold}
       />
-      <RestTimer defaultRest={defaultRest} />
+      <RestTimer defaultRest={defaultRest} active={sessionActive} />
     </div>
   );
 }
@@ -15280,9 +16417,7 @@ function SessionTimer({
   );
 }
 
-const REST_PRESETS = [60, 90, 120, 180];
-
-function RestTimer({ defaultRest }: { defaultRest: number }) {
+function RestTimer({ defaultRest, active = false }: { defaultRest: number; active?: boolean }) {
   const [duration, setDuration] = useState(defaultRest); // seconds
   const [remaining, setRemaining] = useState(defaultRest);
   // Follow a changed default rest (Settings) only while the rest timer is idle.
@@ -15294,7 +16429,6 @@ function RestTimer({ defaultRest }: { defaultRest: number }) {
     }
   }, [defaultRest]);
   const [running, setRunning] = useState(false);
-  const [custom, setCustom] = useState("");
   const [expanded, setExpanded] = useState(false);
   const [muted, setMuted] = useState(() => {
     try {
@@ -15305,6 +16439,50 @@ function RestTimer({ defaultRest }: { defaultRest: number }) {
   });
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
+  const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() =>
+    "Notification" in window ? Notification.permission : "denied",
+  );
+  const notifSupported = "Notification" in window;
+
+  useEffect(() => {
+    const onGesture = () => unlockAudio();
+    window.addEventListener("pointerdown", onGesture, { passive: true });
+    window.addEventListener("keydown", onGesture);
+    return () => {
+      window.removeEventListener("pointerdown", onGesture);
+      window.removeEventListener("keydown", onGesture);
+    };
+  }, []);
+
+  async function requestAlerts() {
+    if (!notifSupported) return;
+    try {
+      const perm = await Notification.requestPermission();
+      setNotifPerm(perm);
+      if (perm === "granted") {
+        new Notification("GymNote alerts enabled", {
+          body: "You'll get a notification when rest finishes, even if this tab is in the background.",
+          tag: "gymnote-alerts",
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function notifyRestDone() {
+    if (!notifSupported || Notification.permission !== "granted") return;
+    try {
+      new Notification("Rest complete — next set ready", {
+        body: "Your rest timer finished. Time for the next set.",
+        tag: "gymnote-rest-timer",
+        // @ts-expect-error renotify is supported by Chromium/Android
+        renotify: true,
+      });
+    } catch {
+      // ignore
+    }
+  }
   const endAt = useRef<number | null>(null);
   const beeped = useRef(false);
 
@@ -15331,10 +16509,32 @@ function RestTimer({ defaultRest }: { defaultRest: number }) {
         if (!beeped.current) {
           beeped.current = true;
           beep(mutedRef.current);
+          notifyRestDone();
+          setExpanded(true);
         }
       }
     }, 200);
     return () => window.clearInterval(id);
+  }, [running]);
+
+  // If the tab was backgrounded/suspended, recompute immediately when visible again.
+  useEffect(() => {
+    function onVisible() {
+      if (document.visibilityState !== "visible" || !running || endAt.current === null) return;
+      const left = Math.max(0, (endAt.current - Date.now()) / 1000);
+      setRemaining(left);
+      if (left <= 0) {
+        setRunning(false);
+        if (!beeped.current) {
+          beeped.current = true;
+          beep(mutedRef.current);
+          notifyRestDone();
+          setExpanded(true);
+        }
+      }
+    }
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
   }, [running]);
 
   const startWith = useCallback((seconds: number) => {
@@ -15344,6 +16544,12 @@ function RestTimer({ defaultRest }: { defaultRest: number }) {
     setRemaining(seconds);
     endAt.current = Date.now() + seconds * 1000;
     setRunning(true);
+    unlockAudio();
+    if ("Notification" in window && Notification.permission === "default") {
+      void Notification.requestPermission()
+        .then((p) => setNotifPerm(p))
+        .catch(() => {});
+    }
   }, []);
 
   // Checking off a set fires this event so the rest timer can auto-start.
@@ -15389,101 +16595,205 @@ function RestTimer({ defaultRest }: { defaultRest: number }) {
     idleRef.current = true;
   }
 
-  function applyCustom(e: FormEvent) {
-    e.preventDefault();
-    const n = Number(custom);
-    if (Number.isFinite(n) && n > 0) startWith(Math.round(n));
-    setCustom("");
+  function adjust(delta: number) {
+    setRemaining((r) => {
+      const next = Math.max(0, Math.min(3600, Math.ceil(r) + delta));
+      if (next > 0) beeped.current = false;
+      if (running && endAt.current !== null) endAt.current += delta * 1000;
+      return next;
+    });
+    setDuration((d) => Math.max(5, Math.min(3600, d + delta)));
   }
 
   const finished = remaining <= 0;
 
+  useEffect(() => {
+    const base = "GymNote";
+    if (finished) document.title = "⏳ Rest done — next set · GymNote";
+    else if (running) document.title = `⏳ ${formatClock(Math.ceil(remaining))} rest · GymNote`;
+    else document.title = base;
+    return () => {
+      document.title = base;
+    };
+  }, [running, finished, remaining]);
+
+  const remainingCeil = Math.max(0, Math.ceil(remaining));
+  const progressPct = duration > 0 ? Math.max(0, Math.min(100, (remaining / duration) * 100)) : 0;
+  const fabRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const [panelPos, setPanelPos] = useState<{
+    left?: number;
+    right?: number;
+    bottom: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!expanded || !active) return;
+    function place() {
+      const el = fabRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const spaceLeft = r.left;
+      const spaceRight = window.innerWidth - r.right;
+      const side = spaceLeft >= spaceRight ? "left" : "right";
+      setPanelPos(
+        side === "left"
+          ? { right: window.innerWidth - r.left + 12, bottom: window.innerHeight - r.bottom }
+          : { left: r.right + 12, bottom: window.innerHeight - r.bottom },
+      );
+    }
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [expanded, active]);
+
+  useEffect(() => {
+    if (!expanded) return;
+    function onDown(e: PointerEvent) {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (panelRef.current?.contains(target)) return;
+      if (fabRef.current?.contains(target)) return;
+      setExpanded(false);
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setExpanded(false);
+    }
+    document.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [expanded]);
+
   return (
-    <div className="timer-wrap">
-      <button
-        type="button"
-        className={"timer-chip" + (running ? " running" : "") + (finished ? " rest-done" : "")}
-        onClick={() => setExpanded((v) => !v)}
-        aria-expanded={expanded}
-        aria-label={`Rest timer ${formatClock(Math.ceil(remaining))}`}
-        title="Rest timer"
-      >
-        <span aria-hidden="true">⏳</span>
-        <span className="timer-chip-clock">{formatClock(Math.ceil(remaining))}</span>
-      </button>
-      {expanded && (
-        <div className="timer-popover card">
-          <div className="timer-popover-title">Rest · {formatClock(Math.ceil(remaining))}</div>
-          <div className="timer-controls">
-            <button
-              type="button"
-              className="btn small"
-              onClick={() => {
-                if (running) pause();
-                else resume();
-                setExpanded(false);
-              }}
-              disabled={finished}
-            >
-              {running ? "Pause" : "Start"}
-            </button>
-            <button
-              type="button"
-              className="btn small"
-              onClick={() => {
-                reset();
-                setExpanded(false);
-              }}
-            >
-              Reset
-            </button>
-          </div>
-          <div className="timer-controls">
-            {REST_PRESETS.map((p) => (
-              <button
-                key={p}
-                type="button"
-                className={"pill" + (duration === p ? " active" : "")}
-                onClick={() => {
-                  startWith(p);
-                  setExpanded(false);
-                }}
+    <>
+      {active &&
+        createPortal(
+          <>
+            {expanded && panelPos && (
+              <div
+                ref={panelRef}
+                className="card rest-fab-panel"
+                style={panelPos}
+                role="group"
+                aria-label="Rest timer controls"
               >
-                {p}s
+                <button
+                  type="button"
+                  className="rest-side-btn"
+                  onClick={() => adjust(-15)}
+                  disabled={remaining <= 0}
+                  title="Subtract 15 seconds"
+                  aria-label="Subtract 15 seconds"
+                >
+                  −15
+                </button>
+                <button
+                  type="button"
+                  className="rest-side-btn rest-side-main"
+                  onClick={() => {
+                    if (finished) {
+                      reset();
+                      void startWith(duration);
+                    } else if (running) {
+                      pause();
+                    } else {
+                      resume();
+                      if (remaining >= duration) startWith(duration);
+                    }
+                  }}
+                  title={
+                    finished
+                      ? "Restart rest timer"
+                      : running
+                        ? "Pause rest timer"
+                        : "Start rest timer"
+                  }
+                  aria-label={
+                    finished ? "Restart rest timer" : running ? "Pause rest timer" : "Start rest timer"
+                  }
+                >
+                  {finished ? "↻" : running ? "❚❚" : "▶"}
+                </button>
+                <button
+                  type="button"
+                  className="rest-side-btn"
+                  onClick={() => adjust(15)}
+                  title="Add 15 seconds"
+                  aria-label="Add 15 seconds"
+                >
+                  +15
+                </button>
+                <button
+                  type="button"
+                  className={"rest-side-btn" + (muted ? " off" : "")}
+                  onClick={toggleMuted}
+                  title={muted ? "Turn chime on" : "Turn chime off"}
+                  aria-label={muted ? "Turn chime on" : "Turn chime off"}
+                >
+                  {muted ? "🔇" : "🔔"}
+                </button>
+                {notifSupported && notifPerm !== "granted" && (
+                  <button
+                    type="button"
+                    className="rest-side-btn rest-side-text"
+                    onClick={() => void requestAlerts()}
+                    title="Notify when rest ends while in background"
+                  >
+                    Alerts
+                  </button>
+                )}
+              </div>
+            )}
+            <div className="rest-fab-wrap">
+              <button
+                ref={fabRef}
+                type="button"
+                className={
+                  "rest-fab" +
+                  (running ? " running" : "") +
+                  (finished ? " done" : "") +
+                  (!running && !finished ? " idle" : "")
+                }
+                style={{
+                  background: finished
+                    ? "var(--success)"
+                    : running
+                      ? `conic-gradient(var(--accent) ${Math.max(0, Math.min(360, progressPct * 3.6))}deg, var(--border) 0deg)`
+                      : "var(--border)",
+                }}
+                onClick={() => {
+                  if (finished) {
+                    reset();
+                    setExpanded(false);
+                  } else {
+                    setExpanded((v) => !v);
+                  }
+                }}
+                aria-expanded={expanded}
+                aria-label={`Rest timer ${finished ? "complete" : formatClock(remainingCeil)}`}
+                title="Rest timer — tap for controls"
+              >
+                <span className="rest-fab-inner">
+                  <span className="rest-fab-time">{finished ? "Go!" : formatClock(remainingCeil)}</span>
+                  <span className="rest-fab-label">
+                    {finished
+                      ? "Next set"
+                      : running
+                        ? "Rest"
+                        : remaining < duration
+                          ? "Paused"
+                          : "Rest"}
+                  </span>
+                </span>
               </button>
-            ))}
-            <form
-              className="custom-rest"
-              onSubmit={(e) => {
-                applyCustom(e);
-                setExpanded(false);
-              }}
-            >
-              <input
-                className="input tiny"
-                type="number"
-                min="1"
-                placeholder="sec"
-                value={custom}
-                onChange={(e) => setCustom(e.target.value)}
-                aria-label="Custom rest seconds"
-              />
-            </form>
-          </div>
-          <div className="timer-popover-footer">
-            <span className="muted small">Auto-starts when you check off a set</span>
-            <button
-              type="button"
-              className="btn small"
-              onClick={toggleMuted}
-              title={muted ? "Unmute timer chime" : "Mute timer chime"}
-            >
-              {muted ? "🔇 Muted" : "🔔 Chime"}
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
+            </div>
+          </>,
+          document.body,
+        )}
+    </>
   );
 }
 
@@ -15529,6 +16839,7 @@ function SessionView({
   reviewMode?: boolean;
 }) {
   const blocks = detail.blocks ?? [];
+  const isFutureSession = detail.session_date > todayIso();
   const [itemComments, setItemComments] = useState<ItemComment[]>([]);
   const loadItemComments = useCallback(() => {
     getSessionItemComments(detail.id)
@@ -15776,6 +17087,18 @@ function SessionView({
 
   return (
     <div className="session-view">
+      {!reviewMode && isFutureSession && (
+        <div className="card future-session-banner" role="status">
+          <span>
+            <strong>Planned session</strong> — scheduled for {formatDayLong(detail.session_date)}. You can
+            plan exercises and targets, but sets can't be marked done until you move it to today.
+          </span>
+          <div className="overtime-actions">
+            <MoveSessionToTodayButton session={detail} onMoved={onMoved} />
+          </div>
+        </div>
+      )}
+
       {!reviewMode && dateEditWarn && (
         <div className="card overtime-banner" role="alert">
           <span>
@@ -15898,20 +17221,20 @@ function SessionView({
               <span className="badge">Supervised</span>
             </p>
           )}
-          <SessionMetaPills detail={detail} />
         </div>
         <div className="session-header-primary">
           {!reviewMode && (
             <button
               type="button"
-              className="btn small"
+              className="btn primary checkin-btn"
               onClick={() => setSurveyOpen((v) => !v)}
               aria-expanded={surveyOpen}
             >
-              {surveyOpen ? "Close check-in" : "Check-in"}
+              {surveyOpen ? "Close check-in" : hasCheckin ? "Edit check-in" : "Check-in"}
             </button>
           )}
         </div>
+        <SessionMetaPills detail={detail} />
         {headerActionsOpen && !reviewMode && (
           <div className="session-header-actions" role="toolbar" aria-label="Session options">
             <SaveAsTemplate sessionId={detail.id} defaultName={detail.title} />
@@ -15968,6 +17291,7 @@ function SessionView({
             onSetUpdated={onSetUpdated}
             onChanged={onChanged}
             readOnly={readOnly}
+            futureLocked={isFutureSession}
             blockComments={itemComments.filter((c) => c.block_id === block.id)}
             onPostBlockComment={(body) => postBlockComment(block.id, body)}
             setComments={(setId) => itemComments.filter((c) => c.set_id === setId)}
@@ -16035,7 +17359,13 @@ function SessionView({
             );
           })()
         ) : (
-          <button type="button" className="btn primary big finish-workout-btn" onClick={onFinishWorkout}>
+          <button
+            type="button"
+            className="btn primary big finish-workout-btn"
+            onClick={onFinishWorkout}
+            disabled={isFutureSession}
+            title={isFutureSession ? "Move this session to today before finishing" : undefined}
+          >
             ✓ Finish Workout
           </button>
         )}
@@ -16051,12 +17381,14 @@ function VoiceLogFab({
   onSelectBlock,
   onSetUpdated,
   onChanged,
+  futureLocked = false,
 }: {
   blocks: Block[];
   activeBlockId: number | null;
   onSelectBlock: (blockId: number) => void;
   onSetUpdated: (set: WorkoutSet) => void;
   onChanged: () => Promise<void>;
+  futureLocked?: boolean;
 }) {
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
@@ -16218,6 +17550,11 @@ function VoiceLogFab({
       }
       await onChanged();
       showToast(`✓ Added ${action.count} sets to ${block.exercise_name}`);
+      return;
+    }
+
+    if (futureLocked && (action.kind === "multi_log" || action.kind === "log" || action.kind === "same")) {
+      showToast("Move this session to today before marking sets done.", "err");
       return;
     }
 
@@ -16938,6 +18275,7 @@ function BlockCard({
   onSetUpdated,
   onChanged,
   readOnly = false,
+  futureLocked = false,
   blockComments = [],
   onPostBlockComment,
   setComments,
@@ -16955,6 +18293,7 @@ function BlockCard({
   onSetUpdated: (set: WorkoutSet) => void;
   onChanged: () => Promise<void>;
   readOnly?: boolean;
+  futureLocked?: boolean;
   blockComments?: ItemComment[];
   onPostBlockComment?: (body: string) => Promise<void>;
   setComments?: (setId: number) => ItemComment[];
@@ -17497,7 +18836,7 @@ function BlockCard({
               </>
             ) : (
               <>
-                {block.block_type === "strength" && (
+                {block.block_type === "strength" && isBarbellExercise(block.exercise_name) && (
                   <button
                     type="button"
                     className={"btn small" + (plateOpen ? " active-pill" : "")}
@@ -17622,7 +18961,7 @@ function BlockCard({
         </div>
       )}
 
-      {plateOpen && !readOnly && (
+      {plateOpen && !readOnly && isBarbellExercise(block.exercise_name) && (
         <PlateWarmupPanel
           unit={unit}
           defaultWeight={
@@ -17728,6 +19067,7 @@ function BlockCard({
                 prBest={block.pr_best ?? null}
                 editMode={editMode}
                 readOnly={readOnly}
+                futureLocked={futureLocked}
                 comments={setComments?.(set.id) ?? []}
                 onPostComment={onPostSetComment ? (body) => onPostSetComment(set.id, body) : undefined}
                 rowDomRef={(el) => {
@@ -17770,23 +19110,47 @@ function PlateWarmupPanel({
   onAddWarmups: (workingWeight: number, barWeight: number) => void;
   onClose: () => void;
 }) {
+  const [panelUnit, setPanelUnit] = useState<WeightUnit>(unit);
   const [target, setTarget] = useState(String(defaultWeight));
   const [bar, setBar] = useState(unit === "kg" ? "20" : "45");
   const targetNum = Math.max(0, Number(target) || 0);
   const barNum = Math.max(0, Number(bar) || 0);
-  const { plates, remainder } = calcPlatesPerSide(targetNum, barNum, unit);
+  const { plates, remainder } = calcPlatesPerSide(targetNum, barNum, panelUnit);
+
+  function switchPanelUnit(next: WeightUnit) {
+    if (next === panelUnit) return;
+    const nextTarget = convertWeightClient(Number(target) || 0, panelUnit, next);
+    const nextBar = convertWeightClient(Number(bar) || 0, panelUnit, next);
+    setPanelUnit(next);
+    setTarget(String(Math.round(nextTarget * 10) / 10));
+    setBar(String(Math.round(nextBar * 10) / 10));
+  }
 
   return (
     <div className="plate-panel" role="region" aria-label="Plate and warmup calculator">
       <div className="plate-panel-head">
         <strong>Plate &amp; Warmup Calculator</strong>
+        <span className="unit-toggle mini" role="group" aria-label="Plate calculator unit">
+          {(["lb", "kg"] as WeightUnit[]).map((u) => (
+            <button
+              key={u}
+              type="button"
+              className={"unit-option" + (panelUnit === u ? " active" : "")}
+              onClick={() => switchPanelUnit(u)}
+              aria-pressed={panelUnit === u}
+              title={u === panelUnit ? "Current unit" : "Show plates in " + u}
+            >
+              {u}
+            </button>
+          ))}
+        </span>
         <button type="button" className="btn link small" onClick={onClose} aria-label="Close calculator">
           ✕
         </button>
       </div>
       <div className="plate-inputs">
         <label className="small">
-          Target ({unit})
+          Target ({panelUnit})
           <input
             className="input num"
             type="number"
@@ -17798,7 +19162,7 @@ function PlateWarmupPanel({
           />
         </label>
         <label className="small">
-          Bar ({unit})
+          Bar ({panelUnit})
           <input
             className="input num"
             type="number"
@@ -17826,7 +19190,7 @@ function PlateWarmupPanel({
           </span>
         )}
         {remainder > 0 && (
-          <span className="muted small"> (short {remainder} {unit})</span>
+          <span className="muted small"> (short {remainder} {panelUnit})</span>
         )}
       </div>
       <div className="plate-actions">
@@ -17834,7 +19198,11 @@ function PlateWarmupPanel({
           type="button"
           className="btn small"
           disabled={busy || targetNum <= barNum}
-          onClick={() => onAddWarmups(targetNum, barNum)}
+          onClick={() => {
+            const w = panelUnit === unit ? targetNum : convertWeightClient(targetNum, panelUnit, unit);
+            const b = panelUnit === unit ? barNum : convertWeightClient(barNum, panelUnit, unit);
+            onAddWarmups(Math.round(w * 10) / 10, Math.round(b * 10) / 10);
+          }}
         >
           {busy ? "Adding…" : "+ Add 4 Warmup Sets"}
         </button>
@@ -17855,6 +19223,7 @@ function SetRow({
   prBest,
   editMode,
   readOnly = false,
+  futureLocked = false,
   comments = [],
   onPostComment,
   rowDomRef,
@@ -17870,6 +19239,7 @@ function SetRow({
   prBest?: ExercisePrBest | null;
   editMode: boolean;
   readOnly?: boolean;
+  futureLocked?: boolean;
   comments?: ItemComment[];
   onPostComment?: (body: string) => Promise<void>;
   rowDomRef?: (el: HTMLTableRowElement | null) => void;
@@ -18153,9 +19523,10 @@ function SetRow({
               type="checkbox"
               className="checkbox"
               checked={set.completed}
-              disabled={saving || readOnly}
+              disabled={saving || readOnly || futureLocked}
               onChange={(e) => void save({ completed: e.target.checked })}
               aria-label={"Set " + set.set_number + " done"}
+              title={futureLocked ? "Move this session to today before marking sets done" : undefined}
             />
           )}
         </td>
@@ -18717,7 +20088,12 @@ function PreSessionWizard({
   onCancel: () => void;
   onStarted: (created: SessionSummary) => Promise<void>;
 }) {
-  const [step, setStep] = useState(1);
+  const isFutureDate = date > todayIso();
+  const wizardSteps = isFutureDate ? [2, 3, 4] : [1, 2, 3, 4];
+  const stepTitles = isFutureDate
+    ? ["Session Goal", "Session Plan", "Quote"]
+    : STEP_TITLES;
+  const [step, setStep] = useState(isFutureDate ? 2 : 1);
   const [readiness, setReadiness] = useState<Readiness>({ sleep: null, energy: null, stress: null, mood: null });
   // "Use template" presets the template and a compatible goal so plan-step filtering keeps it visible.
   const [goal, setGoal] = useState<Goal | null>(presetTemplate ? presetTemplate.goal : null);
@@ -18815,7 +20191,7 @@ function PreSessionWizard({
       <div className="card wizard">
         <div className="wizard-top">
           <div>
-            <h2>Start Session</h2>
+            <h2>{isFutureDate ? "Plan Session" : "Start Session"}</h2>
             <p className="muted small">{formatDayLong(date)}</p>
           </div>
           <button type="button" className="btn icon" onClick={onCancel} aria-label="Close">
@@ -18823,18 +20199,28 @@ function PreSessionWizard({
           </button>
         </div>
 
-        <div className="wizard-steps" aria-label={"Step " + step + " of 4"}>
-          {[1, 2, 3, 4].map((n) => (
+        {isFutureDate && (
+          <div className="future-warning" role="status">
+            <p>
+              <strong>Planning future session.</strong> {formatDayLong(date)} is in the future — you can
+              add exercises, targets, weights and reps now. Sets can only be marked done after moving the
+              session to today.
+            </p>
+          </div>
+        )}
+
+        <div className="wizard-steps" aria-label={`Step ${wizardSteps.indexOf(step) + 1} of ${wizardSteps.length}`}>
+          {wizardSteps.map((n, i) => (
             <button
               key={n}
               type="button"
               className={"wizard-step" + (n === step ? " active" : "") + (n < step ? " done" : "")}
               onClick={() => setStep(n)}
             >
-              {n}
+              {i + 1}
             </button>
           ))}
-          <span className="wizard-step-title">{STEP_TITLES[step - 1]}</span>
+          <span className="wizard-step-title">{stepTitles[wizardSteps.indexOf(step)] ?? ""}</span>
         </div>
 
         {step === 1 && (
@@ -19020,23 +20406,48 @@ function PreSessionWizard({
         )}
 
         <div className="wizard-footer">
-          <button type="button" className="btn" onClick={() => (step === 1 ? onCancel() : setStep(step - 1))}>
-            {step === 1 ? "Cancel" : "Back"}
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              const idx = wizardSteps.indexOf(step);
+              if (idx <= 0) onCancel();
+              else setStep(wizardSteps[idx - 1]);
+            }}
+          >
+            {wizardSteps.indexOf(step) <= 0 ? "Cancel" : "Back"}
           </button>
           <span className="grow" />
-          {step < 4 && (
+          {wizardSteps.indexOf(step) < wizardSteps.length - 1 && (
             <>
-              <button type="button" className="btn" onClick={() => setStep(step + 1)}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setStep(wizardSteps[wizardSteps.indexOf(step) + 1])}
+              >
                 Skip
               </button>
-              <button type="button" className="btn primary" onClick={() => setStep(step + 1)}>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => setStep(wizardSteps[wizardSteps.indexOf(step) + 1])}
+              >
                 Next
               </button>
             </>
           )}
           {step === 4 && (
-            <button type="button" className="btn primary big" onClick={() => void startSession()} disabled={starting}>
-              {starting ? "Starting…" : "Start Session →"}
+            <button
+              type="button"
+              className="btn primary big"
+              onClick={() => void startSession()}
+              disabled={starting}
+            >
+              {starting
+                ? "Saving…"
+                : isFutureDate
+                  ? `Plan Session for ${formatShortDate(date)} →`
+                  : "Start Session →"}
             </button>
           )}
         </div>
@@ -19089,7 +20500,6 @@ function SessionSurveyEditor({
   const [energy, setEnergy] = useState<number | null>(detail.readiness_energy ?? null);
   const [stress, setStress] = useState<number | null>(detail.readiness_stress ?? null);
   const [mood, setMood] = useState<number | null>(detail.readiness_mood ?? null);
-  const [goal, setGoal] = useState<Goal | null>((detail.goal as Goal | null) ?? null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -19098,9 +20508,16 @@ function SessionSurveyEditor({
     setEnergy(detail.readiness_energy ?? null);
     setStress(detail.readiness_stress ?? null);
     setMood(detail.readiness_mood ?? null);
-    setGoal((detail.goal as Goal | null) ?? null);
     setError(null);
-  }, [detail.id, detail.readiness_sleep, detail.readiness_energy, detail.readiness_stress, detail.readiness_mood, detail.goal]);
+  }, [detail.id, detail.readiness_sleep, detail.readiness_energy, detail.readiness_stress, detail.readiness_mood]);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape" && !saving) onClose();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, saving]);
 
   async function saveSurvey() {
     setSaving(true);
@@ -19111,7 +20528,6 @@ function SessionSurveyEditor({
         readiness_energy: energy ?? 0,
         readiness_stress: stress ?? 0,
         readiness_mood: mood ?? 0,
-        goal: goal ?? "",
       });
       await onUpdated();
       onClose();
@@ -19125,7 +20541,6 @@ function SessionSurveyEditor({
             readiness_energy: energy ?? 0,
             readiness_stress: stress ?? 0,
             readiness_mood: mood ?? 0,
-            goal: goal ?? "",
           },
         });
         window.dispatchEvent(new Event("gymnote:outbox-changed"));
@@ -19145,54 +20560,59 @@ function SessionSurveyEditor({
     { label: "Mood", value: mood, set: setMood },
   ];
 
-  return (
-    <div className="card survey-editor">
-      <div className="survey-grid">
-        {rows.map((r) => (
-          <div className="survey-row" key={r.label}>
-            <span className="survey-label">{r.label}</span>
-            <div className="readiness-pills" role="group" aria-label={r.label}>
-              {[1, 2, 3, 4, 5].map((n) => (
-                <button
-                  key={n}
-                  type="button"
-                  className={"pill score" + (r.value === n ? " active" : "")}
-                  onClick={() => r.set(r.value === n ? null : n)}
-                  aria-pressed={r.value === n}
-                >
-                  {n}
-                </button>
-              ))}
-            </div>
+  return createPortal(
+    <div className="modal-backdrop" role="presentation" onClick={(e) => e.target === e.currentTarget && !saving && onClose()}>
+      <div
+        className="card modal survey-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Pre-session check-in"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-head">
+          <div>
+            <h3>Pre-session check-in</h3>
+            <p className="muted small" style={{ margin: 0 }}>
+              Optional — rate how you feel before starting. 1 = low, 5 = best (5 = calm for stress).
+            </p>
           </div>
-        ))}
-      </div>
-      <div className="survey-goal-row">
-        <span className="survey-label">Goal</span>
-        <div className="filter-pills">
-          {GOAL_CARDS.map((g) => (
-            <button
-              key={g.goal}
-              type="button"
-              className={"pill" + (goal === g.goal ? " active" : "")}
-              onClick={() => setGoal(goal === g.goal ? null : g.goal)}
-              aria-pressed={goal === g.goal}
-            >
-              {g.title}
-            </button>
+          <button type="button" className="btn icon" onClick={onClose} disabled={saving} aria-label="Close check-in">
+            ✕
+          </button>
+        </div>
+        <div className="survey-grid">
+          {rows.map((r) => (
+            <div className="survey-row" key={r.label}>
+              <span className="survey-label">{r.label}</span>
+              <div className="readiness-pills" role="group" aria-label={r.label}>
+                {[1, 2, 3, 4, 5].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    className={"pill score" + (r.value === n ? " active" : "")}
+                    onClick={() => r.set(r.value === n ? null : n)}
+                    aria-pressed={r.value === n}
+                    aria-label={`${r.label} ${n}`}
+                  >
+                    {n}
+                  </button>
+                ))}
+              </div>
+            </div>
           ))}
         </div>
+        {error !== null && <p className="error-text">{error}</p>}
+        <div className="survey-modal-actions">
+          <button type="button" className="btn" onClick={onClose} disabled={saving}>
+            Cancel
+          </button>
+          <button type="button" className="btn primary" onClick={() => void saveSurvey()} disabled={saving}>
+            {saving ? "Saving…" : "Save check-in"}
+          </button>
+        </div>
       </div>
-      {error !== null && <p className="error-text">{error}</p>}
-      <div className="survey-actions">
-        <button type="button" className="btn small primary" onClick={() => void saveSurvey()} disabled={saving}>
-          {saving ? "Saving…" : "Save check-in"}
-        </button>
-        <button type="button" className="btn small" onClick={onClose} disabled={saving}>
-          Cancel
-        </button>
-      </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -20217,7 +21637,7 @@ function IntakeScreen({
   return (
     <section className="screen intake-screen">
       <div className="trainer-client-head">
-        <h2 className="screen-title">{isCoach ? "Intake forms" : "Forms"}</h2>
+        <h2 className="screen-title">Forms</h2>
         {isCoach && (
           <div className="coach-link-actions">
             <button type="button" className="btn primary" onClick={startNewForm}>
@@ -20236,7 +21656,7 @@ function IntakeScreen({
             className={"pill" + (tab === "forms" ? " active" : "")}
             onClick={() => setTab("forms")}
           >
-            Forms
+            Form templates
           </button>
           <button
             type="button"
@@ -20838,35 +22258,15 @@ function ClientTrainingPlanScreen({
 function ClientProgressScreen({
   currentUserId,
   unit,
-  onOpenAccount,
+  sessions,
+  onOpenSession,
 }: {
   currentUserId: number;
   unit: WeightUnit;
-  onOpenAccount: () => void;
+  sessions: SessionSummary[];
+  onOpenSession: (s: SessionSummary) => void;
 }) {
-  const [tab, setTab] = useState<"goals" | "body" | "profile">("goals");
-  const [profile, setProfile] = useState<ClientProfile | null>(null);
-  const [profileError, setProfileError] = useState<unknown>(null);
-  const [profileLoading, setProfileLoading] = useState(false);
-
-  useEffect(() => {
-    if (tab !== "profile" || profile !== null) return;
-    let cancelled = false;
-    setProfileLoading(true);
-    getMyProfile()
-      .then((p) => {
-        if (!cancelled) setProfile(p);
-      })
-      .catch((err) => {
-        if (!cancelled) setProfileError(err);
-      })
-      .finally(() => {
-        if (!cancelled) setProfileLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [tab, profile]);
+  const [tab, setTab] = useState<"stats" | "goals" | "body">("stats");
 
   return (
     <section className="screen">
@@ -20876,9 +22276,9 @@ function ClientProgressScreen({
       <div className="filter-pills" role="tablist" aria-label="Progress sections">
         {(
           [
+            ["stats", "Stats"],
             ["goals", "Goals"],
             ["body", "Body & Photos"],
-            ["profile", "Profile"],
           ] as const
         ).map(([key, label]) => (
           <button
@@ -20893,36 +22293,18 @@ function ClientProgressScreen({
           </button>
         ))}
       </div>
+      {tab === "stats" && (
+        <HistoryScreen
+          userId={currentUserId}
+          unit={unit}
+          sessions={sessions}
+          hideHistoryTab
+          hideChrome
+          onOpenSession={onOpenSession}
+        />
+      )}
       {tab === "goals" && <MyGoalsPanel />}
       {tab === "body" && <SelfBodyMetricsPanel userId={currentUserId} unit={unit} />}
-      {tab === "profile" && (
-        <div className="card plan-program-card">
-          <div className="program-card-head">
-            <strong>Personal details</strong>
-            <button type="button" className="btn small" onClick={onOpenAccount}>
-              Edit in Account
-            </button>
-          </div>
-          {profileLoading && <p className="muted small" style={{ margin: 0 }}>Loading profile…</p>}
-          {profileError !== null && (
-            <p className="muted small" style={{ margin: 0 }}>
-              Profile details aren't available yet — add them from your Account.
-            </p>
-          )}
-          {profile && (
-            <dl className="client-profile-list">
-              <div><dt>Name</dt><dd>{profile.name}</dd></div>
-              <div><dt>Email</dt><dd>{profile.email}</dd></div>
-              <div><dt>Phone</dt><dd>{profile.phone || "—"}</dd></div>
-              <div><dt>Date of birth</dt><dd>{profile.date_of_birth || "—"}</dd></div>
-              <div><dt>Address</dt><dd>{profile.address || "—"}</dd></div>
-              <div><dt>Emergency contact</dt><dd>{profile.emergency_contact_name ? `${profile.emergency_contact_name} · ${profile.emergency_contact_phone ?? ""}` : "—"}</dd></div>
-              <div><dt>Goals</dt><dd>{profile.goals || "—"}</dd></div>
-              <div><dt>Tags</dt><dd>{profile.tags || "—"}</dd></div>
-            </dl>
-          )}
-        </div>
-      )}
     </section>
   );
 }

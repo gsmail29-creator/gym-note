@@ -147,6 +147,15 @@ fn next_wall_occurrence_in_viewer(
 struct AppState {
     db: Arc<Mutex<rusqlite::Connection>>,
     rate_limiter: Arc<RateLimiter>,
+    challenges: Arc<std::sync::Mutex<std::collections::HashMap<String, AuthChallenge>>>,
+}
+
+#[derive(Clone)]
+struct AuthChallenge {
+    nonce: String,
+    difficulty: usize,
+    expires_at: i64,
+    ip: String,
 }
 
 #[derive(Serialize)]
@@ -18282,12 +18291,16 @@ struct RegisterRequest {
     phone: Option<String>,
     role: Option<String>,
     invite_code: Option<String>,
+    challenge_id: Option<String>,
+    solution: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct LoginRequest {
     email: String,
     password: String,
+    challenge_id: Option<String>,
+    solution: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -18500,6 +18513,7 @@ async fn auth_register(
     Json(payload): Json<RegisterRequest>,
 ) -> Result<(StatusCode, [(HeaderName, HeaderValue); 1], Json<UserSummary>), ApiError> {
     enforce_rate_limit(&state, &headers, "register", 5)?;
+    verify_pow(&state, &headers, payload.challenge_id.as_deref(), payload.solution.as_deref())?;
     let name = payload.name.trim().to_string();
     let email = normalize_email(&payload.email);
     let role = payload.role.as_deref().map(str::trim).unwrap_or("client").to_string();
@@ -18578,6 +18592,16 @@ async fn auth_register(
     tx.commit().map_err(|_| db_error())?;
     let token = create_auth_session(&conn, user_id)?;
     let user = load_user_summary(&conn, user_id)?.ok_or_else(db_error)?;
+    let client_ip = request_client_ip(&headers, None);
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    println!(
+        "AUTH ts={} event=register_ok user_id={} email=\"{}\" ip={} bootstrap={}",
+        ts,
+        user_id,
+        sanitize_log_value(&email, 200),
+        client_ip,
+        bootstrap
+    );
     Ok((
         StatusCode::CREATED,
         [(header::SET_COOKIE, session_cookie(&token))],
@@ -18585,14 +18609,116 @@ async fn auth_register(
     ))
 }
 
+const POW_DIFFICULTY: usize = 4;
+const POW_TTL_SECS: i64 = 180;
+
+fn random_hex(bytes: usize) -> String {
+    use rand::RngCore;
+    let mut buf = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+async fn auth_challenge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    enforce_rate_limit(&state, &headers, "challenge", 120)?;
+    let ip = request_client_ip(&headers, None);
+    let now = chrono::Utc::now().timestamp();
+    let id = random_hex(16);
+    let nonce = random_hex(16);
+    {
+        let mut map = state.challenges.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, c| c.expires_at > now);
+        if map.len() > 5000 {
+            // Bound memory under flood: drop expired/all if huge.
+            map.retain(|_, c| c.expires_at > now + POW_TTL_SECS / 2);
+            if map.len() > 5000 {
+                return Err(api_error(StatusCode::TOO_MANY_REQUESTS, "Too many pending security checks"));
+            }
+        }
+        map.insert(
+            id.clone(),
+            AuthChallenge {
+                nonce: nonce.clone(),
+                difficulty: POW_DIFFICULTY,
+                expires_at: now + POW_TTL_SECS,
+                ip,
+            },
+        );
+    }
+    Ok(Json(serde_json::json!({
+        "challenge_id": id,
+        "nonce": nonce,
+        "difficulty": POW_DIFFICULTY,
+        "expires_in": POW_TTL_SECS,
+    })))
+}
+
+/// Verifies and consumes a one-time proof-of-work challenge. Binds to client IP and short TTL.
+fn verify_pow(
+    state: &AppState,
+    headers: &HeaderMap,
+    challenge_id: Option<&str>,
+    solution: Option<&str>,
+) -> Result<(), ApiError> {
+    let ip = request_client_ip(headers, None);
+    let fail = |reason: &str| -> ApiError {
+        println!(
+            "AUTH ts={} event=challenge_failed ip={} reason={}",
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            ip,
+            reason
+        );
+        api_error(StatusCode::BAD_REQUEST, "Security check failed. Please refresh and try again.")
+    };
+    let Some(id) = challenge_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(fail("missing_challenge"));
+    };
+    let Some(sol) = solution.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(fail("missing_solution"));
+    };
+    let entry = {
+        let mut map = state.challenges.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(id)
+    };
+    let Some(ch) = entry else {
+        return Err(fail("unknown_or_used_challenge"));
+    };
+    let now = chrono::Utc::now().timestamp();
+    if ch.expires_at < now {
+        return Err(fail("expired"));
+    }
+    if ch.ip != ip {
+        return Err(fail("ip_mismatch"));
+    }
+    let prefix = "0".repeat(ch.difficulty);
+    let digest = sha256_hex(&format!("{}:{}", ch.nonce, sol));
+    if !digest.starts_with(&prefix) {
+        return Err(fail("bad_solution"));
+    }
+    Ok(())
+}
+
 async fn auth_login(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<LoginRequest>,
 ) -> Result<(StatusCode, [(HeaderName, HeaderValue); 1], Json<UserSummary>), ApiError> {
-    enforce_rate_limit(&state, &headers, "login", 15)?;
+    let client_ip = request_client_ip(&headers, None);
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let login_email = sanitize_log_value(&normalize_email(&payload.email), 200);
+    enforce_rate_limit(&state, &headers, "login", 15).map_err(|e| {
+        println!("AUTH ts={} event=login_rate_limited email=\"{}\" ip={}", ts, login_email, client_ip);
+        e
+    })?;
+    verify_pow(&state, &headers, payload.challenge_id.as_deref(), payload.solution.as_deref())?;
     let email = normalize_email(&payload.email);
-    let invalid = || api_error(StatusCode::UNAUTHORIZED, "Invalid email or password");
+    let invalid = || {
+        println!("AUTH ts={} event=login_failed email=\"{}\" ip={} reason=invalid_credentials", ts, login_email, client_ip);
+        api_error(StatusCode::UNAUTHORIZED, "Invalid email or password")
+    };
     let conn = state.db.lock().await;
     let found: Option<(i64, Option<String>)> = conn
         .query_row(
@@ -18613,6 +18739,10 @@ async fn auth_login(
     }
     let token = create_auth_session(&conn, user_id)?;
     let user = load_user_summary(&conn, user_id)?.ok_or_else(db_error)?;
+    println!(
+        "AUTH ts={} event=login_ok user_id={} email=\"{}\" ip={}",
+        ts, user_id, login_email, client_ip
+    );
     Ok((
         StatusCode::OK,
         [(header::SET_COOKIE, session_cookie(&token))],
@@ -18624,9 +18754,12 @@ async fn auth_logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> (StatusCode, [(HeaderName, HeaderValue); 1]) {
+    let client_ip = request_client_ip(&headers, None);
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     if let Some(token) = extract_token(&headers) {
         let conn = state.db.lock().await;
         let _ = conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?1", [sha256_hex(&token)]);
+        println!("AUTH ts={} event=logout ip={}", ts, client_ip);
     }
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, clear_cookie())])
 }
@@ -19078,6 +19211,8 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<serde_json::
 struct RequestAccessBody {
     email: String,
     website: Option<String>,
+    challenge_id: Option<String>,
+    solution: Option<String>,
 }
 
 fn received(status: StatusCode) -> (StatusCode, Json<serde_json::Value>) {
@@ -19090,6 +19225,7 @@ async fn auth_request_access(
     Json(payload): Json<RequestAccessBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     enforce_rate_limit(&state, &headers, "request_access", 5)?;
+    verify_pow(&state, &headers, payload.challenge_id.as_deref(), payload.solution.as_deref())?;
     // Honeypot: bots fill the hidden "website" field. Pretend success, store nothing.
     if payload.website.as_deref().is_some_and(|w| !w.trim().is_empty()) {
         return Ok(received(StatusCode::OK));
@@ -20294,6 +20430,226 @@ async fn import_trainheroic_batch(
     }))
 }
 
+
+#[derive(Deserialize)]
+struct CalendarSummaryQuery {
+    start: Option<String>,
+    end: Option<String>,
+    user_id: Option<i64>,
+}
+
+async fn calendar_summary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<CalendarSummaryQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let conn = state.db.lock().await;
+    let user = extract_auth_user(&headers, &conn)
+        .map_err(|_| db_error())?
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+
+    let start = query
+        .start
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "start is required"))?;
+    let end = query
+        .end
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "end is required"))?;
+    if !is_valid_date(start) || !is_valid_date(end) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "start and end must be YYYY-MM-DD"));
+    }
+
+    let target_user_id = match query.user_id {
+        None => user.id,
+        Some(uid) if uid == user.id => user.id,
+        Some(uid) if can_access_user(&conn, uid, &user).map_err(|_| db_error())? => uid,
+        Some(_) => return Err(api_error(StatusCode::FORBIDDEN, "Not allowed to view this user")),
+    };
+
+    #[derive(Default)]
+    struct DayAgg {
+        session_count: i64,
+        titles: Vec<String>,
+        notes: Vec<String>,
+        set_count: i64,
+        rep_count: i64,
+        volume: f64,
+        duration_seconds: i64,
+        max_rpe: Option<i64>,
+        best_exercise: Option<String>,
+        best_weight: Option<f64>,
+        unit: Option<String>,
+    }
+
+    let mut days: std::collections::BTreeMap<String, DayAgg> = std::collections::BTreeMap::new();
+
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_date, title, notes, COALESCE(duration_seconds, 0), post_rpe, weight_unit
+                 FROM sessions
+                 WHERE user_id = ?1 AND archived_at IS NULL
+                   AND session_date IS NOT NULL AND session_date >= ?2 AND session_date <= ?3
+                 ORDER BY session_date ASC, id ASC",
+            )
+            .map_err(|_| db_error())?;
+        let rows = stmt
+            .query_map((target_user_id, start, end), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .map_err(|_| db_error())?;
+        for row in rows {
+            let (date, title, notes, duration, rpe, unit) = row.map_err(|_| db_error())?;
+            let agg = days.entry(date).or_default();
+            agg.session_count += 1;
+            agg.titles.push(title);
+            if let Some(n) = notes.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
+                agg.notes.push(n);
+            }
+            agg.duration_seconds += duration;
+            if let Some(r) = rpe {
+                agg.max_rpe = Some(agg.max_rpe.map_or(r, |cur| cur.max(r)));
+            }
+            if agg.unit.is_none() {
+                agg.unit = Some(unit);
+            }
+        }
+    }
+
+    // Per-day set stats in range.
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.session_date, b.exercise_name, st.weight, st.reps
+                 FROM sets st
+                 JOIN blocks b ON b.id = st.block_id
+                 JOIN sessions s ON s.id = b.session_id
+                 WHERE s.user_id = ?1 AND s.archived_at IS NULL AND b.archived_at IS NULL
+                   AND COALESCE(st.completed, 0) = 1
+                   AND s.session_date IS NOT NULL AND s.session_date >= ?2 AND s.session_date <= ?3",
+            )
+            .map_err(|_| db_error())?;
+        let rows = stmt
+            .query_map((target_user_id, start, end), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })
+            .map_err(|_| db_error())?;
+        for row in rows {
+            let (date, exercise, weight, reps) = row.map_err(|_| db_error())?;
+            let agg = days.entry(date).or_default();
+            agg.set_count += 1;
+            if let Some(rp) = reps {
+                if rp > 0 {
+                    agg.rep_count += rp;
+                }
+            }
+            if let (Some(w), Some(rp)) = (weight, reps) {
+                if w > 0.0 && rp > 0 {
+                    agg.volume += w * rp as f64;
+                }
+            }
+            if let Some(w) = weight {
+                if w > 0.0 && agg.best_weight.map_or(true, |b| w > b) {
+                    agg.best_weight = Some(w);
+                    agg.best_exercise = Some(exercise);
+                }
+            }
+        }
+    }
+
+    // PRs: completed working sets that beat the previous best weight for that exercise.
+    let mut prs_by_date: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut running_max: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.session_date,
+                        COALESCE(CAST(b.exercise_id AS TEXT), lower(trim(b.exercise_name))) AS ex_key,
+                        COALESCE(e.name, b.exercise_name) AS ex_name,
+                        st.weight
+                 FROM sets st
+                 JOIN blocks b ON b.id = st.block_id
+                 JOIN sessions s ON s.id = b.session_id
+                 LEFT JOIN exercises e ON e.id = b.exercise_id
+                 WHERE s.user_id = ?1 AND s.archived_at IS NULL AND b.archived_at IS NULL
+                   AND COALESCE(st.completed, 0) = 1
+                   AND st.weight IS NOT NULL AND st.weight > 0
+                   AND COALESCE(st.set_type, 'working') != 'warmup'
+                   AND s.session_date IS NOT NULL
+                 ORDER BY s.session_date ASC, s.id ASC, b.sort_order ASC, st.set_number ASC",
+            )
+            .map_err(|_| db_error())?;
+        let rows = stmt
+            .query_map([target_user_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, f64>(3)?,
+                ))
+            })
+            .map_err(|_| db_error())?;
+        for row in rows {
+            let (date, key, name, weight) = row.map_err(|_| db_error())?;
+            let is_pr = match running_max.get(&key) {
+                Some(prev) => weight > *prev,
+                None => false,
+            };
+            if is_pr {
+                let list = prs_by_date.entry(date).or_default();
+                if !list.iter().any(|n| n == &name) {
+                    list.push(name);
+                }
+            }
+            let entry = running_max.entry(key).or_insert(0.0);
+            if weight > *entry {
+                *entry = weight;
+            }
+        }
+    }
+
+    let out: Vec<serde_json::Value> = days
+        .into_iter()
+        .map(|(date, agg)| {
+            let prs = prs_by_date.remove(&date).unwrap_or_default();
+            serde_json::json!({
+                "date": date,
+                "session_count": agg.session_count,
+                "titles": agg.titles,
+                "notes": agg.notes,
+                "set_count": agg.set_count,
+                "total_reps": agg.rep_count,
+                "volume": (agg.volume * 10.0).round() / 10.0,
+                "unit": agg.unit.unwrap_or_else(|| "lb".to_string()),
+                "duration_min": if agg.duration_seconds > 0 { Some((agg.duration_seconds + 30) / 60) } else { None },
+                "max_rpe": agg.max_rpe,
+                "best_exercise": agg.best_exercise,
+                "best_weight": agg.best_weight,
+                "prs": prs,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({ "days": out })))
+}
+
 pub fn create_app(db_path: &str) -> rusqlite::Result<Router> {
     create_app_with_web(db_path, None)
 }
@@ -20321,6 +20677,7 @@ pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Re
     let state = AppState {
         db: Arc::new(Mutex::new(conn)),
         rate_limiter: Arc::new(RateLimiter::default()),
+        challenges: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
 
     let exercise_media_dir = std::env::var("GYM_NOTE_EXERCISE_MEDIA_DIR")
@@ -20332,6 +20689,7 @@ pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Re
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/me", get(auth_me).patch(auth_update_me))
         .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/challenge", get(auth_challenge))
         .route("/api/health", get(health))
         .route("/api/auth/request-access", post(auth_request_access))
         .route("/api/admin/signup-requests", get(admin_list_signup_requests))
@@ -20351,6 +20709,7 @@ pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Re
                 .layer(DefaultBodyLimit::max(15 * 1024 * 1024)),
         )
         .route("/api/me/photos/{id}", get(get_my_photo).delete(delete_my_photo))
+        .route("/api/sessions/calendar-summary", get(calendar_summary))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{id}", get(get_session).patch(update_session).delete(delete_session))
         .route("/api/users", get(list_users).post(create_user))
@@ -20795,12 +21154,109 @@ async fn frontend_cache_headers(req: Request, next: Next) -> Response {
     response
 }
 
+fn sanitize_log_value(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    for ch in raw.chars() {
+        if out.len() >= max_len {
+            out.push('…');
+            break;
+        }
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Real client IP: proxy headers first (Tailscale/Cloudflare/reverse proxies), then peer socket.
+fn request_client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> String {
+    for name in [
+        header::HeaderName::from_static("x-forwarded-for"),
+        header::HeaderName::from_static("cf-connecting-ip"),
+        header::HeaderName::from_static("x-real-ip"),
+        header::HeaderName::from_static("fly-client-ip"),
+    ] {
+        if let Some(v) = headers.get(&name).and_then(|v| v.to_str().ok()) {
+            let first = v.split(',').next().unwrap_or("").trim();
+            if !first.is_empty() {
+                return sanitize_log_value(first, 64);
+            }
+        }
+    }
+    match peer {
+        Some(addr) => addr.ip().to_string(),
+        None => "-".to_string(),
+    }
+}
+
 async fn log_requests(req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let uri = req.uri().clone();
+    let version = req.version();
+    let headers = req.headers().clone();
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0);
+    let client_ip = request_client_ip(&headers, peer);
+    let peer_str = peer
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| sanitize_log_value(v, 300))
+        .unwrap_or_else(|| "-".to_string());
+    let referer = headers
+        .get(header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| sanitize_log_value(v, 300))
+        .unwrap_or_else(|| "-".to_string());
+    let forwarded_proto = headers
+        .get(header::HeaderName::from_static("x-forwarded-proto"))
+        .and_then(|v| v.to_str().ok())
+        .map(|v| sanitize_log_value(v, 16))
+        .unwrap_or_else(|| "-".to_string());
+
     let start = Instant::now();
     let response = next.run(req).await;
     let ms = start.elapsed().as_secs_f64() * 1000.0;
-    println!("{} {} -> {} ({:.2}ms)", method, uri, response.status(), ms);
+
+    let status = response.status();
+    let bytes = response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let ts = chrono::Local::now().format("%d/%b/%Y:%H:%M:%S %z");
+    let version_str = match version {
+        axum::http::Version::HTTP_09 => "HTTP/0.9",
+        axum::http::Version::HTTP_10 => "HTTP/1.0",
+        axum::http::Version::HTTP_11 => "HTTP/1.1",
+        axum::http::Version::HTTP_2 => "HTTP/2.0",
+        axum::http::Version::HTTP_3 => "HTTP/3.0",
+        _ => "HTTP/1.1",
+    };
+    // Classic Apache Combined Log Format:
+    // %h %l %u %t "%r" %>s %b "%{Referer}i" "%{User-Agent}i"
+    println!(
+        "{} - - [{}] \"{} {} {}\" {} {} \"{}\" \"{}\"",
+        client_ip,
+        ts,
+        method,
+        sanitize_log_value(&uri.to_string(), 2048),
+        version_str,
+        status.as_u16(),
+        bytes,
+        referer,
+        ua
+    );
+    let _ = (peer_str, forwarded_proto, ms);
     response
 }

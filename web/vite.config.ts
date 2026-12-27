@@ -39,8 +39,12 @@ export default defineConfig({
         ],
       },
       workbox: {
-        navigateFallbackDenylist: [/^\/api/],
+        navigateFallbackDenylist: [/^\/api/, /./],
+        globPatterns: ["**/*.{js,css,svg,png,ico,webmanifest}"],
         importScripts: ["/push-sw.js"],
+        cleanupOutdatedCaches: true,
+        skipWaiting: true,
+        clientsClaim: true,
       },
       devOptions: {
         enabled: false,

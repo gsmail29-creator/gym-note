@@ -4873,6 +4873,38 @@ async fn auth_request(
     cookie: Option<&str>,
     bearer: Option<&str>,
 ) -> AuthResponse {
+    let mut body = body;
+    // Proof-of-work challenge is required for auth endpoints; solve it like the browser does.
+    if method == "POST"
+        && matches!(
+            path,
+            "/api/auth/login" | "/api/auth/register" | "/api/auth/request-access"
+        )
+    {
+        if let Some(obj) = body.as_mut().and_then(|b| b.as_object_mut()) {
+            if !obj.contains_key("challenge_id") {
+                let ch_resp = Box::pin(auth_request(s, "GET", "/api/auth/challenge", None, None, None)).await;
+                assert_eq!(ch_resp.status, 200, "challenge: {}", ch_resp.body);
+                let ch = ch_resp.json();
+                let nonce = ch["nonce"].as_str().expect("nonce").to_string();
+                let difficulty = ch["difficulty"].as_u64().expect("difficulty") as usize;
+                let prefix = "0".repeat(difficulty);
+                use sha2::{Digest, Sha256};
+                let mut counter: u64 = 0;
+                let solution = loop {
+                    let mut h = Sha256::new();
+                    h.update(format!("{nonce}:{counter}").as_bytes());
+                    let digest = format!("{:x}", h.finalize());
+                    if digest.starts_with(&prefix) {
+                        break counter.to_string();
+                    }
+                    counter += 1;
+                };
+                obj.insert("challenge_id".to_string(), ch["challenge_id"].clone());
+                obj.insert("solution".to_string(), Value::String(solution));
+            }
+        }
+    }
     let addr = s.addr;
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let body = body.map(|b| b.to_string()).unwrap_or_default();

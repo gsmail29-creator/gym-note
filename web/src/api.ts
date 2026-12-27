@@ -782,6 +782,18 @@ export type ThemeName =
   | "catppuccin"
   | "tokyo";
 
+export interface PowProof {
+  challenge_id: string;
+  solution: string;
+}
+
+export interface AuthChallenge {
+  challenge_id: string;
+  nonce: string;
+  difficulty: number;
+  expires_in: number;
+}
+
 export interface RegisterRequest {
   name: string;
   email: string;
@@ -809,13 +821,38 @@ export function getMe(): Promise<User> {
   return request<User>("GET", "/api/auth/me");
 }
 
+async function sha256Hex(input: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export async function fetchAuthChallenge(): Promise<AuthChallenge> {
+  return request<AuthChallenge>("GET", "/api/auth/challenge");
+}
+
+export async function solveAuthChallenge(challenge: AuthChallenge): Promise<string> {
+  const prefix = "0".repeat(challenge.difficulty);
+  for (let i = 0; ; i++) {
+    const hex = await sha256Hex(`${challenge.nonce}:${i}`);
+    if (hex.startsWith(prefix)) return String(i);
+  }
+}
+
+export async function fetchPowProof(): Promise<PowProof> {
+  const challenge = await fetchAuthChallenge();
+  const solution = await solveAuthChallenge(challenge);
+  return { challenge_id: challenge.challenge_id, solution };
+}
+
 /** POST /api/auth/register -> 201 + user, and sets the session cookie. */
-export function register(body: RegisterRequest): Promise<User> {
+export function register(body: RegisterRequest & PowProof): Promise<User> {
   return request<User>("POST", "/api/auth/register", body);
 }
 
 /** POST /api/auth/login -> 200 + user, and sets the session cookie. */
-export function login(body: { email: string; password: string }): Promise<User> {
+export function login(body: { email: string; password: string } & PowProof): Promise<User> {
   return request<User>("POST", "/api/auth/login", body);
 }
 
@@ -849,8 +886,8 @@ export function getAuthStatus(): Promise<{ needs_setup: boolean }> {
 }
 
 /** POST /api/auth/request-access -> waitlist request. "website" is the hidden honeypot field. */
-export function requestAccess(email: string, website = ""): Promise<{ message: string }> {
-  return request<{ message: string }>("POST", "/api/auth/request-access", { email, website });
+export function requestAccess(email: string, website: string, pow: PowProof): Promise<{ message: string }> {
+  return request<{ message: string }>("POST", "/api/auth/request-access", { email, website, ...pow });
 }
 
 /** GET /api/admin/signup-requests -> newest first (admin only). */
@@ -2188,6 +2225,35 @@ export function getMySessions(range?: { from?: string; to?: string }): Promise<M
   if (range?.to) params.set("to", range.to);
   const qs = params.toString();
   return request<MySessionsResponse>("GET", "/api/me/sessions" + (qs ? `?${qs}` : ""));
+}
+
+export interface CalendarDaySummary {
+  date: string;
+  session_count: number;
+  titles: string[];
+  notes: string[];
+  set_count: number;
+  total_reps: number;
+  volume: number;
+  unit: string;
+  duration_min: number | null;
+  max_rpe: number | null;
+  best_exercise: string | null;
+  best_weight: number | null;
+  prs: string[];
+}
+
+export function getCalendarSummary(range: {
+  start: string;
+  end: string;
+  user_id?: number;
+}): Promise<{ days: CalendarDaySummary[] }> {
+  const params = new URLSearchParams({ start: range.start, end: range.end });
+  if (range.user_id != null) params.set("user_id", String(range.user_id));
+  return request<{ days: CalendarDaySummary[] }>(
+    "GET",
+    "/api/sessions/calendar-summary?" + params.toString(),
+  );
 }
 
 export interface TrainerSlot {
