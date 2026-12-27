@@ -256,6 +256,9 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
     migrate_client_goals(&conn)?;
     migrate_client_goals_v2(&mut conn)?;
     migrate_goal_milestones(&conn)?;
+    migrate_goal_ranges(&conn)?;
+    migrate_dexa_scans(&conn)?;
+    migrate_client_goals_v3(&mut conn)?;
     migrate_workspaces(&mut conn)?;
     migrate_workspace_member_declined(&mut conn)?;
     migrate_billing_v2(&conn)?;
@@ -1464,6 +1467,130 @@ fn migrate_goal_milestones(conn: &Connection) -> rusqlite::Result<()> {
         ",
     )?;
     Ok(())
+}
+
+/// Adds target range + pace tolerance to goals and backfills a baseline start date.
+fn migrate_goal_ranges(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "client_goals", "range_low")? {
+        conn.execute_batch("ALTER TABLE client_goals ADD COLUMN range_low REAL;")?;
+    }
+    if !has_column(conn, "client_goals", "range_high")? {
+        conn.execute_batch("ALTER TABLE client_goals ADD COLUMN range_high REAL;")?;
+    }
+    if !has_column(conn, "client_goals", "tolerance_percent")? {
+        conn.execute_batch(
+            "ALTER TABLE client_goals ADD COLUMN tolerance_percent REAL NOT NULL DEFAULT 10;",
+        )?;
+    }
+    conn.execute_batch(
+        "UPDATE client_goals
+         SET start_date = date(created_at)
+         WHERE start_date IS NULL OR trim(start_date) = '';",
+    )?;
+    Ok(())
+}
+
+/// DEXA scan records imported from clinic CSV/PDF exports.
+fn migrate_dexa_scans(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS dexa_scans (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id            INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            scan_date          TEXT NOT NULL,
+            weight             REAL,
+            body_fat_pct       REAL,
+            lean_mass          REAL,
+            fat_mass           REAL,
+            bmc                REAL,
+            visceral_fat       REAL,
+            visceral_fat_unit  TEXT,
+            bone_density       REAL,
+            t_score            REAL,
+            z_score            REAL,
+            mass_unit          TEXT NOT NULL DEFAULT 'lb' CHECK(mass_unit IN ('lb', 'kg')),
+            source             TEXT,
+            raw_filename       TEXT,
+            notes              TEXT,
+            created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at         TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_dexa_scans_user_date ON dexa_scans (user_id, scan_date);
+        ",
+    )?;
+    Ok(())
+}
+
+/// Rebuilds client_goals to allow DEXA metric types (keeps range/tolerance columns).
+fn migrate_client_goals_v3(conn: &mut Connection) -> rusqlite::Result<()> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='client_goals'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sql) = sql else {
+        return Ok(());
+    };
+    if sql.contains("'dexa_lean_mass'") && sql.contains("tolerance_percent") {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let result = (|| -> rusqlite::Result<()> {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE client_goals_new (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                workspace_id  INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                client_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_by    INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                title         TEXT NOT NULL,
+                category      TEXT NOT NULL DEFAULT 'custom'
+                              CHECK(category IN ('strength', 'body', 'habit', 'custom')),
+                metric_type   TEXT NOT NULL
+                              CHECK(metric_type IN ('exercise_max_weight', 'exercise_e1rm', 'exercise_1rm', 'exercise_nrm',
+                                                    'exercise_volume', 'exercise_reps', 'body_weight', 'body_fat',
+                                                    'dexa_lean_mass', 'dexa_fat_mass', 'dexa_vat', 'dexa_bone_density',
+                                                    'custom')),
+                exercise_id   INTEGER REFERENCES exercises(id) ON DELETE SET NULL,
+                exercise_name TEXT,
+                rep_target    INTEGER,
+                start_value   REAL,
+                target_value  REAL,
+                range_low     REAL,
+                range_high    REAL,
+                tolerance_percent REAL NOT NULL DEFAULT 10,
+                unit          TEXT,
+                start_date    TEXT,
+                target_date   TEXT,
+                status        TEXT NOT NULL DEFAULT 'active'
+                              CHECK(status IN ('active', 'completed', 'abandoned', 'archived')),
+                completed_at  TEXT,
+                achieved_value REAL,
+                notes         TEXT,
+                created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO client_goals_new (id, workspace_id, client_id, created_by, title, category, metric_type,
+                exercise_id, exercise_name, rep_target, start_value, target_value, range_low, range_high,
+                tolerance_percent, unit, start_date, target_date, status, completed_at, achieved_value, notes,
+                created_at, updated_at)
+            SELECT id, workspace_id, client_id, created_by, title, category, metric_type,
+                exercise_id, exercise_name, rep_target, start_value, target_value, range_low, range_high,
+                tolerance_percent, unit, start_date, target_date, status, completed_at, achieved_value, notes,
+                created_at, updated_at FROM client_goals;
+            DROP TABLE client_goals;
+            ALTER TABLE client_goals_new RENAME TO client_goals;
+            CREATE INDEX IF NOT EXISTS idx_client_goals_client ON client_goals (client_id, status, id);
+            CREATE INDEX IF NOT EXISTS idx_client_goals_workspace ON client_goals (workspace_id, client_id, status);
+            ",
+        )?;
+        tx.commit()
+    })();
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    result
 }
 
 /// Workspaces + membership model. Identity lives on users; coaching roles live

@@ -7,7 +7,7 @@ import classicThemePlugin from "@fullcalendar/react/themes/classic";
 import "@fullcalendar/react/skeleton.css";
 import "@fullcalendar/react/themes/classic/theme.css";
 import "@fullcalendar/react/themes/classic/palette.css";
-import type { FormEvent } from "react";
+import type { FormEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   ApiError,
@@ -108,6 +108,11 @@ import {
   listMyGoals,
   listMyMetrics,
   createMyMetric,
+  parseDexaCsv,
+  listMyDexaScans,
+  createMyDexaScans,
+  deleteMyDexaScan,
+  listClientDexaScans,
   deleteMyMetric,
   listMyPhotos,
   uploadMyPhoto,
@@ -224,6 +229,8 @@ import type {
   ClientProfile,
   ClientNote,
   BodyMetric,
+  DexaScan,
+  DexaScanDraft,
   ProgressPhoto,
   ClientReport,
   ClientBilling,
@@ -3010,6 +3017,7 @@ function WorkoutApp({
     null,
   );
   const goalToastTimerRef = useRef<number | null>(null);
+  const [goalCelebration, setGoalCelebration] = useState<{ title: string; body: string } | null>(null);
   const myGoalsRef = useRef<ClientGoal[]>([]);
 
   function setSidebar(open: boolean) {
@@ -3839,11 +3847,11 @@ function WorkoutApp({
       let toast: { title: string; body: string; celebrate: boolean } | null = null;
       if (newlyCompleted) {
         const unit = newlyCompleted.unit ?? "";
-        toast = {
+        setGoalCelebration({
           title: newlyCompleted.title,
-          body: `Goal achieved! ${newlyCompleted.current_value ?? newlyCompleted.target_value ?? "—"} / ${newlyCompleted.target_value ?? "—"} ${unit}`,
-          celebrate: true,
-        };
+          body: `Goal achieved! Current ${newlyCompleted.current_value ?? "—"} ${unit}`,
+        });
+        void loadNotifications();
       } else if (newlyMilestone) {
         const newMs = (newlyMilestone.milestones_reached ?? []).filter(
           (m) => !(prevById.get(newlyMilestone.id)?.milestones_reached ?? []).includes(m),
@@ -4198,6 +4206,43 @@ function WorkoutApp({
           </button>
         </div>
       )}
+      {goalCelebration &&
+        createPortal(
+          <div
+            className="modal-backdrop celebration-backdrop"
+            role="presentation"
+            onClick={(e) => e.target === e.currentTarget && setGoalCelebration(null)}
+          >
+            <div className="confetti-layer" aria-hidden="true">
+              {Array.from({ length: 28 }).map((_, i) => (
+                <span
+                  key={i}
+                  className={"confetti-piece confetti-" + (i % 5)}
+                  style={{
+                    left: `${(i * 37) % 100}%`,
+                    animationDelay: `${(i % 7) * 0.18}s`,
+                    animationDuration: `${2.2 + (i % 5) * 0.35}s`,
+                  }}
+                />
+              ))}
+            </div>
+            <div
+              className="card modal goal-celebration-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Goal achieved"
+            >
+              <div className="goal-celebration-emoji" aria-hidden="true">🏆</div>
+              <h3>Goal achieved!</h3>
+              <p className="goal-celebration-title">{goalCelebration.title}</p>
+              <p className="muted">{goalCelebration.body}</p>
+              <button type="button" className="btn primary" onClick={() => setGoalCelebration(null)}>
+                Awesome
+              </button>
+            </div>
+          </div>,
+          document.body,
+        )}
 
       <div
         className={"drawer-backdrop" + (sidebarOpen ? " open" : "")}
@@ -4774,12 +4819,7 @@ function WorkoutApp({
           )}
 
           {screen === "progress" && (
-            <ClientProgressScreen
-              currentUserId={currentUser.id}
-              unit={defaultUnit}
-              sessions={sessions}
-              onOpenSession={openSessionOnDay}
-            />
+            <ClientProgressScreen currentUserId={currentUser.id} unit={defaultUnit} />
           )}
 
           {screen === "exercises" && (
@@ -8365,6 +8405,9 @@ function ClientOverviewPanel({
       rep_target: "",
       start_value: "",
       target_value: "",
+      range_low: "",
+      range_high: "",
+      tolerance_percent: "10",
       unit: defaultUnit as string,
       target_mode: "relative" as "relative" | "custom",
       target_n: "1",
@@ -8499,7 +8542,9 @@ function ClientOverviewPanel({
     const metricMeta = GOAL_METRIC_OPTIONS.find((m) => m.value === goalForm.metric_type);
     if (metricMeta?.exercise && !goalForm.exercise_id) return;
     if (metricMeta?.needsReps && !goalForm.rep_target) return;
-    if (!goalForm.target_value) return;
+    const hasRange = goalForm.range_low !== "" && goalForm.range_high !== "";
+    if (!goalForm.target_value && !hasRange) return;
+    if (hasRange && Number(goalForm.range_low) >= Number(goalForm.range_high)) return;
     if (goalForm.metric_type !== "custom" && goalCurrent === null && !goalForm.start_value) return;
     const targetDate =
       goalForm.target_mode === "relative"
@@ -8511,7 +8556,11 @@ function ClientOverviewPanel({
       const ex = exercises.find((x) => x.id === Number(goalForm.exercise_id));
       await createClientGoal(workspaceId, clientId, {
         title: goalForm.title.trim(),
-        category: metricMeta?.exercise ? "strength" : goalForm.metric_type.startsWith("body") ? "body" : "custom",
+        category: metricMeta?.exercise
+          ? "strength"
+          : goalForm.metric_type.startsWith("body") || goalForm.metric_type.startsWith("dexa")
+            ? "body"
+            : "custom",
         metric_type: goalForm.metric_type as ClientGoal["metric_type"],
         exercise_id: metricMeta?.exercise && ex ? ex.id : undefined,
         exercise_name: metricMeta?.exercise && ex ? ex.name : undefined,
@@ -8521,7 +8570,10 @@ function ClientOverviewPanel({
           goalCurrent === null && goalForm.start_value !== ""
             ? Number(goalForm.start_value)
             : undefined,
-        target_value: Number(goalForm.target_value),
+        target_value: goalForm.target_value !== "" ? Number(goalForm.target_value) : undefined,
+        range_low: hasRange ? Number(goalForm.range_low) : undefined,
+        range_high: hasRange ? Number(goalForm.range_high) : undefined,
+        tolerance_percent: goalForm.tolerance_percent !== "" ? Number(goalForm.tolerance_percent) : undefined,
         unit: goalForm.unit || undefined,
         target_date: targetDate,
         notes: goalForm.notes.trim() || undefined,
@@ -8534,6 +8586,9 @@ function ClientOverviewPanel({
         rep_target: "",
         start_value: "",
         target_value: "",
+        range_low: "",
+        range_high: "",
+        tolerance_percent: "10",
         unit: defaultUnit,
         target_mode: "relative",
         target_n: "1",
@@ -8703,7 +8758,16 @@ function ClientOverviewPanel({
               </label>
             )}
             <label className="small">Target value
-              <input className="input" type="number" step="0.1" value={goalForm.target_value} onChange={(e) => setGoalForm({ ...goalForm, target_value: e.target.value })} />
+              <input className="input" type="number" step="0.1" placeholder="single value (or use range)" value={goalForm.target_value} onChange={(e) => setGoalForm({ ...goalForm, target_value: e.target.value })} />
+            </label>
+            <label className="small">Range low (optional)
+              <input className="input" type="number" step="0.1" value={goalForm.range_low} onChange={(e) => setGoalForm({ ...goalForm, range_low: e.target.value })} />
+            </label>
+            <label className="small">Range high (optional)
+              <input className="input" type="number" step="0.1" value={goalForm.range_high} onChange={(e) => setGoalForm({ ...goalForm, range_high: e.target.value })} />
+            </label>
+            <label className="small">Pace tolerance %
+              <input className="input" type="number" min={0} max={100} step={1} value={goalForm.tolerance_percent} onChange={(e) => setGoalForm({ ...goalForm, tolerance_percent: e.target.value })} />
             </label>
             <label className="small">Unit
               <select className="input" value={goalForm.unit} onChange={(e) => setGoalForm({ ...goalForm, unit: e.target.value })}>
@@ -8780,7 +8844,7 @@ function ClientOverviewPanel({
           <div className="goals-list">
             {goals.map((g) => (
               <div key={g.id} className="goal-row">
-                <GoalProgressView goal={g} />
+                <GoalProgressView goal={g} coach />
                 <RowMenu label="Goal actions">
                   {g.status === "active" && (
                     <>
@@ -8858,6 +8922,7 @@ function ClientGrowthPanel({
   onOpenReview: (sessionId: number) => void;
 }) {
   const [metrics, setMetrics] = useState<BodyMetric[]>([]);
+  const [dexaScans, setDexaScans] = useState<DexaScan[]>([]);
   const [photos, setPhotos] = useState<ProgressPhoto[]>([]);
   const [goals, setGoals] = useState<ClientGoal[]>([]);
   const [error, setError] = useState<unknown>(null);
@@ -8883,14 +8948,16 @@ function ClientGrowthPanel({
 
   const load = useCallback(async () => {
     try {
-      const [m, p, g] = await Promise.all([
+      const [m, p, g, dx] = await Promise.all([
         listBodyMetrics(workspaceId, clientId),
         listProgressPhotos(workspaceId, clientId),
         listClientGoals(workspaceId, clientId),
+        listClientDexaScans(workspaceId, clientId).catch(() => []),
       ]);
       setMetrics(Array.isArray(m) ? m : []);
       setPhotos(Array.isArray(p) ? p : []);
       setGoals(Array.isArray(g) ? g : []);
+      setDexaScans(Array.isArray(dx) ? dx : []);
       setError(null);
     } catch (err) {
       setError(err);
@@ -8947,6 +9014,7 @@ function ClientGrowthPanel({
       <HistoryScreen
         userId={clientId}
         clientId={clientId}
+        workspaceId={workspaceId}
         unit={defaultUnit}
         sessions={sessions}
         goals={goals}
@@ -8981,6 +9049,31 @@ function ClientGrowthPanel({
                     Delete metric
                   </button>
                 </RowMenu>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      <div className="card dashboard-card">
+        <h3 className="section-title">DEXA scans</h3>
+        {dexaScans.length === 0 ? (
+          <p className="muted small">No DEXA scans imported yet (client can import CSV from Progress → Body).</p>
+        ) : (
+          <ul className="history-list">
+            {dexaScans.map((sc) => (
+              <li key={sc.id} className="dashboard-session-row dexa-scan-row">
+                <span>
+                  <strong>{formatShortDate(sc.scan_date)}</strong>
+                  <span className="muted small">
+                    {sc.weight !== null ? ` · ${formatNumber(sc.weight)} ${sc.mass_unit}` : ""}
+                    {sc.body_fat_pct !== null ? ` · BF ${formatNumber(sc.body_fat_pct)}%` : ""}
+                    {sc.lean_mass !== null ? ` · Lean ${formatNumber(sc.lean_mass)} ${sc.mass_unit}` : ""}
+                    {sc.fat_mass !== null ? ` · Fat ${formatNumber(sc.fat_mass)} ${sc.mass_unit}` : ""}
+                    {sc.visceral_fat !== null ? ` · VAT ${formatNumber(sc.visceral_fat)}` : ""}
+                    {sc.bone_density !== null ? ` · BMD ${formatNumber(sc.bone_density)}` : ""}
+                  </span>
+                </span>
               </li>
             ))}
           </ul>
@@ -14808,15 +14901,15 @@ function MuscleBalanceCard({ groups }: { groups: MuscleGroupStat[] }) {
 
 function HistoryScreen({
   clientId,
+  workspaceId,
   unit,
   sessions,
   goals,
-  hideHistoryTab,
-  hideChrome,
   onOpenSession,
 }: {
   userId: number;
   clientId?: number;
+  workspaceId?: number;
   unit: WeightUnit;
   sessions: SessionSummary[];
   goals?: ClientGoal[];
@@ -14824,13 +14917,15 @@ function HistoryScreen({
   hideChrome?: boolean;
   onOpenSession: (s: SessionSummary) => void;
 }) {
-  const [tab, setTab] = useState<"stats" | "history">("stats");
+  const [tab, setTab] = useState<"overview" | "consistency" | "strength" | "history">("overview");
   const [stats, setStats] = useState<Stats | null>(null);
   const [statsError, setStatsError] = useState<unknown>(null);
+  const [assignments, setAssignments] = useState<Assignment[]>([]);
   const [selectedExercise, setSelectedExercise] = useState<string>("");
   const [progMetric, setProgMetric] = useState<ProgressionMetric>("max_weight");
   const [weeklyMetric, setWeeklyMetric] = useState<ActivityMetric>("workouts");
   const [period, setPeriod] = useState<StatsPeriod>("all");
+  const [showProjections, setShowProjections] = useState(true);
   const activityLevel: ActivityLevel =
     period === "week"
       ? "week"
@@ -14851,10 +14946,7 @@ function HistoryScreen({
     if (period === "year") return { startDate: shiftIsoDate(today, -364), endDate: today };
     if (period === "all") return { startDate: "1970-01-01", endDate: today };
     if (period === "custom") {
-      return {
-        startDate: customStart || "1970-01-01",
-        endDate: customEnd || today,
-      };
+      return { startDate: customStart || "1970-01-01", endDate: customEnd || today };
     }
     return { startDate: "1970-01-01", endDate: today };
   }, [period, customStart, customEnd]);
@@ -14879,10 +14971,11 @@ function HistoryScreen({
         g.status === "active" &&
         g.exercise_name?.toLowerCase() === stats.progression_exercise?.toLowerCase() &&
         metricMap[progMetric].includes(g.metric_type) &&
-        g.target_value !== null,
+        (g.target_value !== null || g.range_low !== null),
     );
-    if (!match || match.target_value === null) return null;
-    let target = match.target_value;
+    if (!match) return null;
+    let target = match.target_value ?? match.range_low;
+    if (target === null) return null;
     const goalUnit = match.unit ?? stats.unit;
     if ((goalUnit === "lb" || goalUnit === "kg") && goalUnit !== stats.unit) {
       target = convertWeightClient(target, goalUnit, stats.unit);
@@ -14917,8 +15010,16 @@ function HistoryScreen({
     void loadStats();
   }, [loadStats, sessions]);
 
+  useEffect(() => {
+    if (clientId == null || workspaceId == null) return;
+    listAssignments(clientId, workspaceId)
+      .then((rows) => setAssignments(Array.isArray(rows) ? rows : []))
+      .catch(() => {});
+  }, [clientId, workspaceId, sessions]);
+
   function jumpToExercise(name: string) {
     setSelectedExercise(name);
+    setTab("strength");
     chartRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
@@ -14926,134 +15027,252 @@ function HistoryScreen({
     a.session_date === b.session_date ? b.id - a.id : a.session_date < b.session_date ? 1 : -1,
   );
 
-  return (
-    <section className={hideChrome ? "progress-stats-embed" : "screen"}>
-      {!hideChrome && (
-        <div className="trainer-client-head">
-          <h2 className="screen-title">{hideHistoryTab ? "Stats" : "History & Stats"}</h2>
+  const periodControls = (extra?: ReactNode) => (
+    <div className="card stats-controls-bar">
+      <div className="stats-controls-group" role="group" aria-label="Period">
+        {(
+          [
+            ["all", "All"],
+            ["week", "Week"],
+            ["month", "Month"],
+            ["year", "Year"],
+            ["custom", "Custom"],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            className={"pill" + (period === key ? " active" : "")}
+            aria-pressed={period === key}
+            onClick={() => setPeriod(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {extra}
+      {period === "custom" && (
+        <div className="stats-date-range stats-controls-dates">
+          <label className="stats-date-field">
+            <span className="muted small">Start</span>
+            <input type="date" className="input" value={customStart} max={customEnd || undefined} onChange={(e) => setCustomStart(e.target.value)} />
+          </label>
+          <label className="stats-date-field">
+            <span className="muted small">End</span>
+            <input type="date" className="input" value={customEnd} min={customStart || undefined} onChange={(e) => setCustomEnd(e.target.value)} />
+          </label>
         </div>
       )}
-      {!hideChrome && !(hideHistoryTab) && (
-        <div className="filter-pills" role="tablist">
-          {(
-            [
-              ["stats", "Stats"],
-              ["history", "History"],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              role="tab"
-              aria-selected={tab === key}
-              className={"pill" + (tab === key ? " active" : "")}
-              onClick={() => setTab(key)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      )}
+    </div>
+  );
 
-      {tab === "stats" && (
+  const periodAssignments = assignments.filter((a) => {
+    const d = a.scheduled_date ?? a.start_date;
+    if (!d) return false;
+    if (a.scheduled_date) return d >= startDate && d <= endDate;
+    const aStart = a.start_date ?? d;
+    const aEnd = a.end_date ?? aStart;
+    return aStart <= endDate && aEnd >= startDate;
+  });
+  const completedAssignments = periodAssignments.filter((a) => a.completed_at).length;
+  const assignPct = periodAssignments.length > 0 ? Math.round((completedAssignments / periodAssignments.length) * 100) : 0;
+
+  const readinessAvgs = useMemo(() => {
+    const list = sessions.filter((s) => s.session_date >= startDate && s.session_date <= endDate);
+    const avg = (key: "readiness_sleep" | "readiness_energy" | "readiness_stress" | "readiness_mood") => {
+      const vals = list.map((s) => s[key]).filter((v): v is number => typeof v === "number" && v > 0);
+      if (vals.length === 0) return null;
+      return Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10;
+    };
+    return {
+      count: list.length,
+      sleep: avg("readiness_sleep"),
+      energy: avg("readiness_energy"),
+      stress: avg("readiness_stress"),
+      mood: avg("readiness_mood"),
+    };
+  }, [sessions, startDate, endDate]);
+
+  const activeGoals = (goals ?? []).filter((g) => g.status === "active");
+  const endedGoals = (goals ?? []).filter((g) => g.status !== "active");
+
+  return (
+    <section className="screen">
+      <div className="trainer-client-head">
+        <h2 className="screen-title">Stats &amp; Consistency</h2>
+      </div>
+      <div className="filter-pills" role="tablist">
+        {(
+          [
+            ["overview", "Overview"],
+            ["consistency", "Consistency"],
+            ["strength", "Strength"],
+            ["history", "History"],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            aria-selected={tab === key}
+            className={"pill" + (tab === key ? " active" : "")}
+            onClick={() => setTab(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === "overview" && (
         <>
+          <div className="card self-goals-card">
+            <div className="dashboard-card-head">
+              <h3 className="section-title">Goal diagnostics</h3>
+              <label className="small goal-proj-toggle">
+                <input
+                  type="checkbox"
+                  className="checkbox"
+                  checked={showProjections}
+                  onChange={(e) => setShowProjections(e.target.checked)}
+                />
+                Show projections
+              </label>
+            </div>
+            {activeGoals.length === 0 ? (
+              <p className="muted small">No active goals.</p>
+            ) : (
+              <div className="goals-list">
+                {activeGoals.map((g) => (
+                  <GoalProgressView key={g.id} goal={g} coach showProjections={showProjections} />
+                ))}
+              </div>
+            )}
+            {endedGoals.length > 0 && (
+              <details className="goal-ended-details">
+                <summary className="small muted">Completed / ended goals ({endedGoals.length})</summary>
+                <div className="goals-list">
+                  {endedGoals.map((g) => (
+                    <GoalProgressView key={g.id} goal={g} coach showProjections={showProjections} />
+                  ))}
+                </div>
+              </details>
+            )}
+          </div>
+
+          {periodControls()}
           {statsError !== null && <p className="error-text">{errorMessage(statsError)}</p>}
           {stats && (
             <>
               <div className="stats-grid">
-                <div className="card stat"><span className="stat-value">{stats.total_workouts}</span><span className="muted small">Total workouts</span></div>
+                <div className="card stat"><span className="stat-value">{stats.total_workouts}</span><span className="muted small">Workouts · {periodLabel}</span></div>
+                <div className="card stat"><span className="stat-value">{stats.completed_sets}</span><span className="muted small">Completed sets</span></div>
+                <div className={"card stat" + (stats.weekly_streak > 0 ? " streak" : "")}><span className="stat-value">{stats.weekly_streak}</span><span className="muted small">Weekly streak</span></div>
+                <div className="card stat">
+                  <span className="stat-value">{periodAssignments.length > 0 ? `${completedAssignments}/${periodAssignments.length}` : "—"}</span>
+                  <span className="muted small">Assigned completed{periodAssignments.length > 0 ? ` (${assignPct}%)` : ""}</span>
+                </div>
+              </div>
+              {periodAssignments.length > 0 && (
+                <div className="card plan-program-card">
+                  <div className="program-card-head">
+                    <strong>Adherence</strong>
+                    <span className="muted small">{completedAssignments} of {periodAssignments.length} assigned completed</span>
+                  </div>
+                  <div className="plan-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={assignPct}>
+                    <div className="plan-progress-fill" style={{ width: `${assignPct}%` }} />
+                  </div>
+                </div>
+              )}
+              <div className="card">
+                <h3 className="section-title">Check-ins (pre-session readiness)</h3>
+                <p className="muted small">{readinessAvgs.count} session{readinessAvgs.count === 1 ? "" : "s"} in {periodLabel.toLowerCase()}</p>
+                <div className="stats-grid">
+                  <div className="card stat"><span className="stat-value">{readinessAvgs.sleep ?? "—"}</span><span className="muted small">Sleep avg /5</span></div>
+                  <div className="card stat"><span className="stat-value">{readinessAvgs.energy ?? "—"}</span><span className="muted small">Energy avg /5</span></div>
+                  <div className="card stat"><span className="stat-value">{readinessAvgs.stress ?? "—"}</span><span className="muted small">Stress avg /5</span></div>
+                  <div className="card stat"><span className="stat-value">{readinessAvgs.mood ?? "—"}</span><span className="muted small">Mood avg /5</span></div>
+                </div>
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      {tab === "consistency" && (
+        <>
+          {periodControls(
+            <div className="stats-controls-group" role="group" aria-label="Activity metric">
+              {(
+                [
+                  ["workouts", "Workouts"],
+                  ["completed_sets", "Sets"],
+                  ["volume", "Volume"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={"pill" + (weeklyMetric === key ? " active" : "")}
+                  aria-pressed={weeklyMetric === key}
+                  onClick={() => setWeeklyMetric(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>,
+          )}
+          {statsError !== null && <p className="error-text">{errorMessage(statsError)}</p>}
+          {stats && (
+            <>
+              <div className="stats-grid">
+                <div className="card stat"><span className="stat-value">{stats.total_workouts}</span><span className="muted small">Workouts</span></div>
                 <div className="card stat"><span className="stat-value">{stats.this_week}</span><span className="muted small">This week</span></div>
                 <div className="card stat"><span className="stat-value">{stats.this_month}</span><span className="muted small">This month</span></div>
                 <div className={"card stat" + (stats.weekly_streak > 0 ? " streak" : "")}><span className="stat-value">{stats.weekly_streak}</span><span className="muted small">Weekly streak</span></div>
-                <div className="card stat"><span className="stat-value">{stats.completed_sets}</span><span className="muted small">Completed sets</span></div>
               </div>
-
-              <div className="card stats-controls-bar">
-                <div className="stats-controls-group" role="group" aria-label="Period">
-                  {(
-                    [
-                      ["all", "All"],
-                      ["week", "Week"],
-                      ["month", "Month"],
-                      ["year", "Year"],
-                      ["custom", "Custom"],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      className={"pill" + (period === key ? " active" : "")}
-                      aria-pressed={period === key}
-                      onClick={() => setPeriod(key)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <div className="stats-controls-group" role="group" aria-label="Activity metric">
-                  {(
-                    [
-                      ["workouts", "Workouts"],
-                      ["completed_sets", "Sets"],
-                      ["volume", "Volume"],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      className={"pill" + (weeklyMetric === key ? " active" : "")}
-                      aria-pressed={weeklyMetric === key}
-                      onClick={() => setWeeklyMetric(key)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <div className="stats-controls-group" role="group" aria-label="Progression metric">
-                  {(
-                    [
-                      ["max_weight", "Max weight"],
-                      ["est_1rm", "Est. 1RM"],
-                      ["volume", "Volume"],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      className={"pill" + (progMetric === key ? " active" : "")}
-                      aria-pressed={progMetric === key}
-                      onClick={() => setProgMetric(key)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                {period === "custom" && (
-                  <div className="stats-date-range stats-controls-dates">
-                    <label className="stats-date-field">
-                      <span className="muted small">Start</span>
-                      <input
-                        type="date"
-                        className="input"
-                        value={customStart}
-                        max={customEnd || undefined}
-                        onChange={(e) => setCustomStart(e.target.value)}
-                      />
-                    </label>
-                    <label className="stats-date-field">
-                      <span className="muted small">End</span>
-                      <input
-                        type="date"
-                        className="input"
-                        value={customEnd}
-                        min={customStart || undefined}
-                        onChange={(e) => setCustomEnd(e.target.value)}
-                      />
-                    </label>
-                  </div>
-                )}
+              <ActivityConsistencyChart
+                weeks={stats.weekly_activity ?? []}
+                months={stats.monthly_activity ?? []}
+                years={stats.yearly_activity ?? []}
+                unit={stats.unit}
+                level={activityLevel}
+                metric={weeklyMetric}
+              />
+              <div className="stats-two-col">
+                <MonthlyStatsCard months={stats.monthly_activity ?? []} unit={stats.unit} periodLabel={periodLabel} />
+                <MuscleBalanceCard groups={stats.muscle_groups ?? []} />
               </div>
+            </>
+          )}
+        </>
+      )}
 
+      {tab === "strength" && (
+        <>
+          {periodControls(
+            <div className="stats-controls-group" role="group" aria-label="Progression metric">
+              {(
+                [
+                  ["max_weight", "Max weight"],
+                  ["est_1rm", "Est. 1RM"],
+                  ["volume", "Volume"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={"pill" + (progMetric === key ? " active" : "")}
+                  aria-pressed={progMetric === key}
+                  onClick={() => setProgMetric(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>,
+          )}
+          {statsError !== null && <p className="error-text">{errorMessage(statsError)}</p>}
+          {stats && (
+            <>
               <div ref={chartRef}>
                 <ProgressionChart
                   exerciseName={stats.progression_exercise}
@@ -15066,25 +15285,6 @@ function HistoryScreen({
                   onExerciseChange={setSelectedExercise}
                 />
               </div>
-
-              <ActivityConsistencyChart
-                weeks={stats.weekly_activity ?? []}
-                months={stats.monthly_activity ?? []}
-                years={stats.yearly_activity ?? []}
-                unit={stats.unit}
-                level={activityLevel}
-                metric={weeklyMetric}
-              />
-
-              <div className="stats-two-col">
-                <MonthlyStatsCard
-                  months={stats.monthly_activity ?? []}
-                  unit={stats.unit}
-                  periodLabel={periodLabel}
-                />
-                <MuscleBalanceCard groups={stats.muscle_groups ?? []} />
-              </div>
-
               <div className="card">
                 <h3 className="section-title">Best weight per exercise ({stats.unit})</h3>
                 {(stats.best_weights ?? []).length === 0 ? (
@@ -15104,9 +15304,7 @@ function HistoryScreen({
                             <span className="muted small">{formatShortDate(b.session_date)}</span>
                           </span>
                           <span>
-                            <strong>
-                              {formatNumber(b.weight)} {b.unit}
-                            </strong>
+                            <strong>{formatNumber(b.weight)} {b.unit}</strong>
                             {b.reps !== null && <span className="muted small"> × {b.reps}</span>}
                           </span>
                         </button>
@@ -15139,7 +15337,6 @@ function HistoryScreen({
           </ul>
         </div>
       )}
-
     </section>
   );
 }
@@ -15162,6 +15359,10 @@ const GOAL_METRIC_OPTIONS: {
   { value: "exercise_volume", label: "Exercise — Best session volume", exercise: true },
   { value: "body_weight", label: "Body weight", exercise: false },
   { value: "body_fat", label: "Body fat %", exercise: false },
+  { value: "dexa_lean_mass", label: "DEXA — Lean mass", exercise: false },
+  { value: "dexa_fat_mass", label: "DEXA — Fat mass", exercise: false },
+  { value: "dexa_vat", label: "DEXA — Visceral fat (VAT)", exercise: false },
+  { value: "dexa_bone_density", label: "DEXA — Bone density (BMD)", exercise: false },
   { value: "custom", label: "Custom", exercise: false },
 ];
 
@@ -15174,16 +15375,46 @@ function addRelativeDateIso(amount: number, unit: "weeks" | "months" | "years"):
   return toIsoDate(base);
 }
 
-function GoalProgressView({ goal }: { goal: ClientGoal }) {
+function goalPaceLabel(status: string | null): { label: string; tone: string } | null {
+  switch (status) {
+    case "on_pace":
+      return { label: "On pace", tone: "reviewed-badge" };
+    case "off_pace":
+      return { label: "Off pace", tone: "at-risk-badge" };
+    case "missed":
+      return { label: "Missed", tone: "overdue-badge" };
+    case "met":
+      return { label: "Met", tone: "reviewed-badge" };
+    case "needs_baseline":
+      return { label: "Baseline missing", tone: "pending" };
+    case "no_deadline":
+      return { label: "No deadline", tone: "muted-badge" };
+    default:
+      return null;
+  }
+}
+
+function GoalProgressView({
+  goal,
+  coach = false,
+  showProjections = true,
+}: {
+  goal: ClientGoal;
+  coach?: boolean;
+  showProjections?: boolean;
+}) {
   const pct = Math.max(0, Math.min(100, goal.progress_percent ?? 0));
   const unit = goal.unit ?? "";
+  const hasRange = goal.range_low !== null && goal.range_high !== null;
+  const pace = coach ? goalPaceLabel(goal.pace_status) : null;
   return (
     <div className="goal-card">
       <div className="goal-head">
         <strong>{goal.title}</strong>
         <span className="coach-link-actions">
-          {goal.overdue && <span className="badge overdue-badge">Overdue</span>}
-          {goal.at_risk && <span className="badge at-risk-badge">At risk</span>}
+          {coach && goal.overdue && <span className="badge overdue-badge">Overdue</span>}
+          {coach && goal.at_risk && <span className="badge at-risk-badge">At risk</span>}
+          {pace && <span className={"badge " + pace.tone}>{pace.label}</span>}
           <span className={"badge" + (goal.status === "completed" ? " reviewed-badge" : goal.status === "active" ? "" : " muted-badge")}>
             {goal.status}
           </span>
@@ -15193,8 +15424,9 @@ function GoalProgressView({ goal }: { goal: ClientGoal }) {
         {GOAL_METRIC_OPTIONS.find((m) => m.value === goal.metric_type)?.label ?? goal.metric_type}
         {goal.exercise_name ? ` · ${goal.exercise_name}` : ""}
         {goal.metric_type === "exercise_nrm" && goal.rep_target ? ` (${goal.rep_target}RM)` : ""}
+        {goal.start_date ? ` · start ${formatShortDate(goal.start_date)}` : ""}
         {goal.target_date ? ` · target ${formatShortDate(goal.target_date)}` : ""}
-        {goal.status === "active" && goal.days_left !== null
+        {coach && goal.status === "active" && goal.days_left !== null
           ? ` · ${goal.days_left < 0 ? `${Math.abs(goal.days_left)}d overdue` : `${goal.days_left}d left`}`
           : ""}
       </div>
@@ -15210,10 +15442,22 @@ function GoalProgressView({ goal }: { goal: ClientGoal }) {
           <span>
             Current: <strong>{goal.current_value ?? "—"} {unit}</strong>
           </span>
-          <span className="muted">Target: {goal.target_value ?? "—"} {unit}</span>
+          <span className="muted">
+            Target: {hasRange ? `${goal.range_low}–${goal.range_high}` : goal.target_value ?? "—"} {unit}
+          </span>
         </div>
         {goal.progress_percent !== null && <span className="goal-pct">{goal.progress_percent}%</span>}
       </div>
+      {coach && goal.pace_status && goal.pace_status !== "met" && goal.pace_status !== "no_deadline" && (
+        <div className="goal-pace-details muted small">
+          {goal.expected_percent !== null && <span>Expected {goal.expected_percent}%</span>}
+          {goal.behind_percent !== null && goal.behind_percent > 0 && <span> · Behind {goal.behind_percent}%</span>}
+          {goal.tolerance_percent !== null && <span> · Tolerance {goal.tolerance_percent}%</span>}
+          {showProjections && goal.projected_date && goal.projection_possible && (
+            <span> · Projected {formatShortDate(goal.projected_date)}</span>
+          )}
+        </div>
+      )}
       {goal.status === "completed" && (
         <p className="small muted">Completed{goal.completed_at ? ` ${goal.completed_at.slice(0, 10)}` : ""} · achieved {goal.achieved_value ?? goal.current_value ?? "—"} {unit}</p>
       )}
@@ -15229,45 +15473,14 @@ function GoalProgressView({ goal }: { goal: ClientGoal }) {
   );
 }
 
-function MyGoalsPanel() {
-  const [goals, setGoals] = useState<ClientGoal[]>([]);
-  const [error, setError] = useState<unknown>(null);
-
-  useEffect(() => {
-    listMyGoals()
-      .then((rows) => setGoals(Array.isArray(rows) ? rows : []))
-      .catch(setError);
-  }, []);
-
-  const active = goals.filter((g) => g.status === "active");
-  const past = goals.filter((g) => g.status !== "active");
-  return (
-    <div className="card self-goals-card">
-      <h3 className="section-title">My goals</h3>
-      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
-      {goals.length === 0 && <p className="muted small">No goals set yet — your coach can add goals from your client profile.</p>}
-      {active.length > 0 && (
-        <>
-          <h4 className="section-title">Current goals</h4>
-          <div className="goals-list">{active.map((g) => <GoalProgressView key={g.id} goal={g} />)}</div>
-        </>
-      )}
-      {past.length > 0 && (
-        <>
-          <h4 className="section-title">Past goals</h4>
-          <div className="goals-list">{past.map((g) => <GoalProgressView key={g.id} goal={g} />)}</div>
-        </>
-      )}
-    </div>
-  );
-}
-
 function SelfBodyMetricsPanel({
   userId,
   unit,
+  onChanged,
 }: {
   userId: number;
   unit: WeightUnit;
+  onChanged?: () => void;
 }) {
   const [metrics, setMetrics] = useState<BodyMetric[]>([]);
   const [photos, setPhotos] = useState<ProgressPhoto[]>([]);
@@ -15310,6 +15523,7 @@ function SelfBodyMetricsPanel({
       });
       setMetricForm({ recorded_on: todayIso(), weight: "", body_fat: "", notes: "" });
       await load();
+      onChanged?.();
     } catch (err) {
       setError(err);
     }
@@ -15365,7 +15579,7 @@ function SelfBodyMetricsPanel({
                 </span>
               </span>
               <RowMenu label="Metric actions">
-                <button type="button" className="row-menu-item danger" onClick={() => void deleteMyMetric(m.id).then(load).catch(setError)}>
+                <button type="button" className="row-menu-item danger" onClick={() => void deleteMyMetric(m.id).then(() => { void load(); onChanged?.(); }).catch(setError)}>
                   Delete metric
                 </button>
               </RowMenu>
@@ -22255,18 +22469,605 @@ function ClientTrainingPlanScreen({
   );
 }
 
+function DexaImportPanel({ scans, onChanged }: { scans: DexaScan[]; onChanged: () => void }) {
+  const [drafts, setDrafts] = useState<DexaScanDraft[]>([]);
+  const [mappedFields, setMappedFields] = useState<string[]>([]);
+  const [filename, setFilename] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  async function handleFile(file: File | null) {
+    if (!file) return;
+    setError(null);
+    setMsg(null);
+    setBusy(true);
+    try {
+      const text = await file.text();
+      const res = await parseDexaCsv(text, file.name);
+      setFilename(file.name);
+      setMappedFields(res.mapped_fields ?? []);
+      setDrafts(
+        (res.scans ?? []).map((d) => ({
+          ...d,
+          scan_date: d.scan_date ?? todayIso(),
+          mass_unit: d.mass_unit ?? "lb",
+        })),
+      );
+      if ((res.scans ?? []).length === 0) setError("No scan rows found.");
+    } catch (err) {
+      setDrafts([]);
+      setMappedFields([]);
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function updateDraft(idx: number, patch: Partial<DexaScanDraft>) {
+    setDrafts((cur) => cur.map((d, i) => (i === idx ? { ...d, ...patch } : d)));
+  }
+
+  function numField(e: React.ChangeEvent<HTMLInputElement>): number | null {
+    const raw = e.target.value.trim();
+    if (raw === "") return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  async function saveDrafts() {
+    if (drafts.length === 0) return;
+    setBusy(true);
+    setError(null);
+    setMsg(null);
+    try {
+      await createMyDexaScans(
+        drafts.map((d) => ({
+          ...d,
+          scan_date: d.scan_date || todayIso(),
+          source: d.source ?? "CSV",
+          raw_filename: d.raw_filename ?? filename,
+          mass_unit: d.mass_unit ?? "lb",
+        })),
+      );
+      setMsg(`Saved ${drafts.length} DEXA scan${drafts.length === 1 ? "" : "s"}.`);
+      setDrafts([]);
+      setMappedFields([]);
+      setFilename(null);
+      onChanged();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeScan(id: number) {
+    setBusy(true);
+    setError(null);
+    try {
+      await deleteMyDexaScan(id);
+      onChanged();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const fmt = (v: number | null | undefined, suffix = "") =>
+    v === null || v === undefined ? "—" : `${formatNumber(v)}${suffix}`;
+
+  return (
+    <div className="card dexa-panel">
+      <h3 className="section-title">DEXA scans (CSV import)</h3>
+      <p className="muted small">
+        Upload any clinic CSV export. Columns are auto-mapped from headers (date, weight, body fat %,
+        lean/fat mass, VAT, bone density, T/Z-scores) and you can review/edit before saving.
+      </p>
+      {error && <p className="error-text">{error}</p>}
+      {msg && <p className="auth-ok">{msg}</p>}
+      <div className="dexa-upload-row">
+        <input
+          type="file"
+          accept=".csv,text/csv"
+          disabled={busy}
+          onChange={(e) => void handleFile(e.target.files?.[0] ?? null)}
+          aria-label="Upload DEXA CSV"
+        />
+        {busy && <span className="muted small">Working…</span>}
+      </div>
+      {mappedFields.length > 0 && (
+        <p className="muted small">Detected fields: {mappedFields.join(", ")}{filename ? ` · ${filename}` : ""}</p>
+      )}
+      {drafts.length > 0 && (
+        <>
+          <div className="dexa-table-wrap">
+            <table className="dexa-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Weight</th>
+                  <th>BF %</th>
+                  <th>Lean</th>
+                  <th>Fat</th>
+                  <th>VAT</th>
+                  <th>BMD</th>
+                  <th>T</th>
+                  <th>Z</th>
+                  <th>Unit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {drafts.map((d, idx) => (
+                  <tr key={idx}>
+                    <td><input className="input" type="date" value={d.scan_date ?? ""} onChange={(e) => updateDraft(idx, { scan_date: e.target.value })} aria-label="Scan date" /></td>
+                    <td><input className="input" type="number" step="0.1" value={d.weight ?? ""} onChange={(e) => updateDraft(idx, { weight: numField(e) })} aria-label="Weight" /></td>
+                    <td><input className="input" type="number" step="0.1" value={d.body_fat_pct ?? ""} onChange={(e) => updateDraft(idx, { body_fat_pct: numField(e) })} aria-label="Body fat percent" /></td>
+                    <td><input className="input" type="number" step="0.1" value={d.lean_mass ?? ""} onChange={(e) => updateDraft(idx, { lean_mass: numField(e) })} aria-label="Lean mass" /></td>
+                    <td><input className="input" type="number" step="0.1" value={d.fat_mass ?? ""} onChange={(e) => updateDraft(idx, { fat_mass: numField(e) })} aria-label="Fat mass" /></td>
+                    <td><input className="input" type="number" step="0.1" value={d.visceral_fat ?? ""} onChange={(e) => updateDraft(idx, { visceral_fat: numField(e) })} aria-label="Visceral fat" /></td>
+                    <td><input className="input" type="number" step="0.01" value={d.bone_density ?? ""} onChange={(e) => updateDraft(idx, { bone_density: numField(e) })} aria-label="Bone density" /></td>
+                    <td><input className="input" type="number" step="0.1" value={d.t_score ?? ""} onChange={(e) => updateDraft(idx, { t_score: numField(e) })} aria-label="T score" /></td>
+                    <td><input className="input" type="number" step="0.1" value={d.z_score ?? ""} onChange={(e) => updateDraft(idx, { z_score: numField(e) })} aria-label="Z score" /></td>
+                    <td>
+                      <select className="input" value={d.mass_unit ?? "lb"} onChange={(e) => updateDraft(idx, { mass_unit: e.target.value })} aria-label="Mass unit">
+                        <option value="lb">lb</option>
+                        <option value="kg">kg</option>
+                      </select>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="survey-actions">
+            <button type="button" className="btn primary" disabled={busy} onClick={() => void saveDrafts()}>
+              {busy ? "Saving…" : `Save ${drafts.length} scan${drafts.length === 1 ? "" : "s"}`}
+            </button>
+            <button type="button" className="btn" disabled={busy} onClick={() => { setDrafts([]); setMappedFields([]); setFilename(null); }}>
+              Discard
+            </button>
+          </div>
+        </>
+      )}
+      {scans.length > 0 && (
+        <>
+          <h4 className="section-title">Saved scans</h4>
+          <ul className="history-list">
+            {scans.map((sc) => (
+              <li key={sc.id} className="dashboard-session-row dexa-scan-row">
+                <span>
+                  <strong>{formatShortDate(sc.scan_date)}</strong>
+                  <span className="muted small">
+                    {sc.weight !== null ? ` · ${fmt(sc.weight)} ${sc.mass_unit}` : ""}
+                    {sc.body_fat_pct !== null ? ` · BF ${fmt(sc.body_fat_pct, "%")}` : ""}
+                    {sc.lean_mass !== null ? ` · Lean ${fmt(sc.lean_mass)} ${sc.mass_unit}` : ""}
+                    {sc.fat_mass !== null ? ` · Fat ${fmt(sc.fat_mass)} ${sc.mass_unit}` : ""}
+                    {sc.visceral_fat !== null ? ` · VAT ${fmt(sc.visceral_fat)}` : ""}
+                    {sc.bone_density !== null ? ` · BMD ${fmt(sc.bone_density)}` : ""}
+                    {sc.t_score !== null ? ` · T ${fmt(sc.t_score)}` : ""}
+                  </span>
+                </span>
+                <button type="button" className="btn small danger-outline" disabled={busy} onClick={() => void removeScan(sc.id)}>
+                  Delete
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
+
+type BodyMetricKey = "weight" | "body_fat" | "dexa_lean_mass" | "dexa_fat_mass" | "dexa_vat" | "dexa_bone_density";
+
+function ClientBodyTrendsChart({
+  metrics,
+  dexaScans,
+  metric,
+  unit,
+  startDate,
+  endDate,
+  goal,
+  showRaw,
+}: {
+  metrics: BodyMetric[];
+  dexaScans: DexaScan[];
+  metric: BodyMetricKey;
+  unit: WeightUnit;
+  startDate: string;
+  endDate: string;
+  goal: ClientGoal | null;
+  showRaw: boolean;
+}) {
+  const isMassMetric =
+    metric === "weight" || metric === "dexa_lean_mass" || metric === "dexa_fat_mass";
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const points = useMemo(() => {
+    const list: { date: string; value: number }[] = [];
+    if (metric === "weight" || metric === "body_fat") {
+      for (const m of metrics ?? []) {
+        const raw = metric === "body_fat" ? m.body_fat : m.weight;
+        if (raw === null) continue;
+        const value = metric === "body_fat" ? raw : convertWeightClient(raw, m.weight_unit ?? unit, unit);
+        if (!m.recorded_on || m.recorded_on < startDate || m.recorded_on > endDate) continue;
+        list.push({ date: m.recorded_on, value: Math.round(value * 10) / 10 });
+      }
+    } else {
+      for (const s of dexaScans ?? []) {
+        const raw =
+          metric === "dexa_lean_mass"
+            ? s.lean_mass
+            : metric === "dexa_fat_mass"
+              ? s.fat_mass
+              : metric === "dexa_vat"
+                ? s.visceral_fat
+                : s.bone_density;
+        if (raw === null || raw === undefined) continue;
+        const value =
+          (metric === "dexa_lean_mass" || metric === "dexa_fat_mass")
+            ? convertWeightClient(raw, (s.mass_unit as WeightUnit) ?? unit, unit)
+            : raw;
+        if (!s.scan_date || s.scan_date < startDate || s.scan_date > endDate) continue;
+        list.push({ date: s.scan_date, value: Math.round(value * 10) / 10 });
+      }
+    }
+    return list.sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? -1 : 1));
+  }, [metrics, dexaScans, metric, unit, startDate, endDate]);
+
+  const trend = useMemo(() => {
+    const windowSize = 7;
+    return points.map((_, i) => {
+      const start = Math.max(0, i - windowSize + 1);
+      const slice = points.slice(start, i + 1);
+      const avg = slice.reduce((sum, p) => sum + p.value, 0) / slice.length;
+      return Math.round(avg * 10) / 10;
+    });
+  }, [points]);
+
+  const hasRange = goal && goal.range_low !== null && goal.range_high !== null;
+  const goalTarget = goal ? (hasRange ? goal.range_low : goal.target_value) : null;
+  const goalUnit = goal?.unit ?? unit;
+  let goalLow = goal && hasRange ? goal.range_low : null;
+  let goalHigh = goal && hasRange ? goal.range_high : null;
+  if (goalLow !== null && isMassMetric && goalUnit !== unit) {
+    goalLow = convertWeightClient(goalLow, goalUnit as WeightUnit, unit);
+  }
+  if (goalHigh !== null && isMassMetric && goalUnit !== unit) {
+    goalHigh = convertWeightClient(goalHigh, goalUnit as WeightUnit, unit);
+  }
+  let goalLineVal: number | null = null;
+  if (goalTarget !== null) {
+    goalLineVal =
+      isMassMetric && goalUnit !== unit
+        ? convertWeightClient(goalTarget, goalUnit as WeightUnit, unit)
+        : goalTarget;
+  }
+
+  const W = 680;
+  const H = 220;
+  const M = { top: 18, right: 44, bottom: 30, left: 52 };
+  const plotW = W - M.left - M.right;
+  const plotH = H - M.top - M.bottom;
+  const allVals = [
+    ...points.map((p) => p.value),
+    ...(goalLow !== null ? [goalLow] : []),
+    ...(goalHigh !== null ? [goalHigh] : []),
+    ...(goalLineVal !== null ? [goalLineVal] : []),
+  ];
+  const rawMin = allVals.length > 0 ? Math.min(...allVals) : 0;
+  const rawMax = allVals.length > 0 ? Math.max(...allVals) : 1;
+  const pad = rawMax === rawMin ? Math.max(1, rawMax * 0.1) : (rawMax - rawMin) * 0.15;
+  const yMin = Math.max(0, rawMin - pad);
+  const yMax = rawMax + pad;
+  const xOf = (i: number) =>
+    points.length <= 1 ? M.left + plotW / 2 : M.left + (i / (points.length - 1)) * plotW;
+  const yOf = (v: number) => M.top + plotH - ((v - yMin) / Math.max(0.0001, yMax - yMin)) * plotH;
+  const trendPath = points
+    .map((_, i) => (i === 0 ? "M" : "L") + xOf(i).toFixed(1) + " " + yOf(trend[i]).toFixed(1))
+    .join(" ");
+  const labelEvery = Math.max(1, Math.ceil(points.length / 6));
+  const displayUnit =
+    metric === "body_fat" ? "%" : isMassMetric ? unit : metric === "dexa_bone_density" ? "g/cm²" : "";
+  const metricLabel =
+    metric === "weight"
+      ? `Weight (${unit})`
+      : metric === "body_fat"
+        ? "Body fat %"
+        : metric === "dexa_lean_mass"
+          ? `Lean mass (${unit})`
+          : metric === "dexa_fat_mass"
+            ? `Fat mass (${unit})`
+            : metric === "dexa_vat"
+              ? "Visceral fat (VAT)"
+              : "Bone density";
+  const activePoint = hoverIdx !== null && points[hoverIdx] ? points[hoverIdx] : null;
+  const activeTrend = hoverIdx !== null ? trend[hoverIdx] : null;
+
+  return (
+    <div className="card stats-chart-card">
+      <div className="stats-chart-head">
+        <div>
+          <h3 className="section-title">{metricLabel} trend</h3>
+          <p className="muted small">{formatShortDate(startDate)} – {formatShortDate(endDate)}</p>
+        </div>
+      </div>
+      {points.length === 0 ? (
+        <p className="muted small chart-empty">
+          No {metricLabel} entries in this period. Add one below (or import a DEXA CSV) to see the chart.
+        </p>
+      ) : (
+        <div className="chart-wrap" onMouseLeave={() => setHoverIdx(null)}>
+          <svg className="chart-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${metricLabel} trend`}>
+            {hasRange && goalLow !== null && goalHigh !== null && (
+              <rect
+                x={M.left}
+                y={Math.min(yOf(goalLow), yOf(goalHigh))}
+                width={plotW}
+                height={Math.abs(yOf(goalLow) - yOf(goalHigh))}
+                className="chart-goal-band"
+              >
+                <title>{`Goal range ${goalLow}–${goalHigh} ${unit}`}</title>
+              </rect>
+            )}
+            {goalLineVal !== null && goalLineVal >= yMin && goalLineVal <= yMax && (
+              <g>
+                <line x1={M.left} y1={yOf(goalLineVal)} x2={W - M.right} y2={yOf(goalLineVal)} className="chart-goal-line" />
+                <text x={W - M.right} y={Math.max(M.top + 10, yOf(goalLineVal) - 5)} textAnchor="end" className="chart-goal-label">
+                  Goal {goalLineVal} {unit}
+                </text>
+              </g>
+            )}
+            {[0, 0.5, 1].map((t, i) => {
+              const tv = yMin + (yMax - yMin) * t;
+              const yy = yOf(tv);
+              return (
+                <g key={i}>
+                  <line x1={M.left} y1={yy} x2={W - M.right} y2={yy} className="chart-grid" />
+                  <text x={M.left - 8} y={yy + 4} textAnchor="end" className="chart-axis">
+                    {formatCompact(tv)}
+                  </text>
+                </g>
+              );
+            })}
+            {showRaw && points.length > 1 && (
+              <path
+                d={points.map((p, i) => (i === 0 ? "M" : "L") + xOf(i).toFixed(1) + " " + yOf(p.value).toFixed(1)).join(" ")}
+                className="chart-line raw-line"
+              />
+            )}
+            {points.length > 1 && <path d={trendPath} className="chart-line" />}
+            {points.map((p, i) => {
+              const cx = xOf(i);
+              const showLabel = i % labelEvery === 0 || i === points.length - 1;
+              return (
+                <g key={p.date + "-" + i}>
+                  {showLabel && (
+                    <text x={cx} y={H - 8} textAnchor="middle" className="chart-axis">
+                      {formatAxisDate(p.date)}
+                    </text>
+                  )}
+                  {showRaw && (
+                    <circle
+                      cx={cx}
+                      cy={yOf(p.value)}
+                      r={hoverIdx === i ? 5 : 3}
+                      className={"chart-dot raw-dot" + (hoverIdx === i ? " hover" : "")}
+                    />
+                  )}
+                  <circle
+                    cx={cx}
+                    cy={yOf(trend[i])}
+                    r={hoverIdx === i ? 5 : 3.5}
+                    className={"chart-dot" + (hoverIdx === i ? " hover" : "")}
+                  />
+                  <circle
+                    cx={cx}
+                    cy={yOf(p.value)}
+                    r={14}
+                    fill="transparent"
+                    onMouseEnter={() => setHoverIdx(i)}
+                    onFocus={() => setHoverIdx(i)}
+                    tabIndex={0}
+                    aria-label={`${formatShortDate(p.date)}: ${p.value} ${displayUnit}`}
+                  />
+                </g>
+              );
+            })}
+          </svg>
+          {activePoint ? (
+            <div className="chart-readout">
+              <strong>{formatShortDateWithYear(activePoint.date)}</strong>
+              <span>
+                {metricLabel}: <strong>{formatNumber(activePoint.value)} {displayUnit}</strong>
+              </span>
+              {activeTrend !== null && (
+                <span className="muted small">Trend: {formatNumber(activeTrend)} {displayUnit}</span>
+              )}
+            </div>
+          ) : (
+            <div className="chart-readout muted small">
+              {showRaw ? "Dots: entries · " : ""}Line: smoothed trend{goal ? " · Goal line/band shown" : ""}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ClientProgressScreen({
   currentUserId,
   unit,
-  sessions,
-  onOpenSession,
 }: {
   currentUserId: number;
   unit: WeightUnit;
-  sessions: SessionSummary[];
-  onOpenSession: (s: SessionSummary) => void;
 }) {
-  const [tab, setTab] = useState<"stats" | "goals" | "body">("stats");
+  const [tab, setTab] = useState<"overview" | "strength" | "body">("overview");
+  const [period, setPeriod] = useState<StatsPeriod>("all");
+  const [customStart, setCustomStart] = useState<string>(() => shiftIsoDate(todayIso(), -89));
+  const [customEnd, setCustomEnd] = useState<string>(() => todayIso());
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [statsError, setStatsError] = useState<unknown>(null);
+  const [metrics, setMetrics] = useState<BodyMetric[]>([]);
+  const [dexaScans, setDexaScans] = useState<DexaScan[]>([]);
+  const [goals, setGoals] = useState<ClientGoal[]>([]);
+  const [assignments, setAssignments] = useState<Assignment[]>([]);
+  const [selectedExercise, setSelectedExercise] = useState<string>("");
+  const [progMetric, setProgMetric] = useState<ProgressionMetric>("max_weight");
+  const [bodyMetric, setBodyMetric] = useState<BodyMetricKey>("weight");
+  const [showRaw, setShowRaw] = useState(true);
+
+  const { startDate, endDate } = useMemo(() => {
+    const today = todayIso();
+    if (period === "week") return { startDate: shiftIsoDate(today, -6), endDate: today };
+    if (period === "month") return { startDate: shiftIsoDate(today, -29), endDate: today };
+    if (period === "year") return { startDate: shiftIsoDate(today, -364), endDate: today };
+    if (period === "custom") {
+      return { startDate: customStart || "1970-01-01", endDate: customEnd || today };
+    }
+    return { startDate: "1970-01-01", endDate: today };
+  }, [period, customStart, customEnd]);
+
+  const loadStats = useCallback(async () => {
+    try {
+      const next = await getStats({
+        unit,
+        date: todayIso(),
+        exercise: selectedExercise || undefined,
+        start_date: startDate,
+        end_date: endDate,
+      });
+      setStats(next);
+      setStatsError(null);
+    } catch (err) {
+      setStatsError(err);
+    }
+  }, [unit, selectedExercise, startDate, endDate]);
+
+  const loadExtras = useCallback(async () => {
+    try {
+      const [m, g, a, dx] = await Promise.all([
+        listMyMetrics(),
+        listMyGoals(),
+        listAssignments(),
+        listMyDexaScans().catch(() => []),
+      ]);
+      setMetrics(Array.isArray(m) ? m : []);
+      setGoals(Array.isArray(g) ? g : []);
+      setAssignments(Array.isArray(a) ? a : []);
+      setDexaScans(Array.isArray(dx) ? dx : []);
+    } catch {
+      // Non-blocking for chart extras.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStats();
+  }, [loadStats]);
+  useEffect(() => {
+    void loadExtras();
+  }, [loadExtras]);
+
+  const periodLabel =
+    period === "all"
+      ? "All time"
+      : period === "week"
+        ? "Last 7 days"
+        : period === "month"
+          ? "Last 30 days"
+          : period === "year"
+            ? "Last 12 months"
+            : `${customStart || "Start"} – ${customEnd || "Today"}`;
+
+  const periodControls = (extra?: ReactNode) => (
+    <div className="card stats-controls-bar">
+      <div className="stats-controls-group" role="group" aria-label="Period">
+        {(
+          [
+            ["all", "All"],
+            ["week", "Week"],
+            ["month", "Month"],
+            ["year", "Year"],
+            ["custom", "Custom"],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            className={"pill" + (period === key ? " active" : "")}
+            aria-pressed={period === key}
+            onClick={() => setPeriod(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {extra}
+      {period === "custom" && (
+        <div className="stats-date-range stats-controls-dates">
+          <label className="stats-date-field">
+            <span className="muted small">Start</span>
+            <input type="date" className="input" value={customStart} max={customEnd || undefined} onChange={(e) => setCustomStart(e.target.value)} />
+          </label>
+          <label className="stats-date-field">
+            <span className="muted small">End</span>
+            <input type="date" className="input" value={customEnd} min={customStart || undefined} onChange={(e) => setCustomEnd(e.target.value)} />
+          </label>
+        </div>
+      )}
+    </div>
+  );
+
+  const activeGoals = goals.filter((g) => g.status === "active");
+  const endedGoals = goals.filter((g) => g.status !== "active");
+
+  const periodAssignments = assignments.filter((a) => {
+    const d = a.scheduled_date ?? a.start_date;
+    if (!d) return false;
+    if (a.scheduled_date) return d >= startDate && d <= endDate;
+    const aStart = a.start_date ?? d;
+    const aEnd = a.end_date ?? aStart;
+    return aStart <= endDate && aEnd >= startDate;
+  });
+  const completedAssignments = periodAssignments.filter((a) => a.completed_at).length;
+  const assignPct = periodAssignments.length > 0 ? Math.round((completedAssignments / periodAssignments.length) * 100) : 0;
+
+  const progressionGoal = useMemo(() => {
+    const ex = stats?.progression_exercise?.toLowerCase();
+    if (!ex) return null;
+    const types =
+      progMetric === "max_weight"
+        ? ["exercise_max_weight", "exercise_1rm"]
+        : progMetric === "est_1rm"
+          ? ["exercise_e1rm"]
+          : ["exercise_volume"];
+    return (
+      goals.find(
+        (g) =>
+          g.status === "active" &&
+          types.includes(g.metric_type) &&
+          (g.exercise_name ?? "").toLowerCase() === ex,
+      ) ?? null
+    );
+  }, [goals, stats?.progression_exercise, progMetric]);
+  const progressionGoalLine = useMemo(() => {
+    if (!progressionGoal) return null;
+    const value = progressionGoal.target_value ?? progressionGoal.range_low;
+    if (value === null) return null;
+    return {
+      value,
+      label: `🎯 ${progressionGoal.title}: ${formatNumber(value)} ${progressionGoal.unit ?? stats?.unit ?? ""}`,
+    };
+  }, [progressionGoal, stats?.unit]);
+
+  const bodyGoal = useMemo(() => {
+    const type =
+      bodyMetric === "weight" ? "body_weight" : bodyMetric === "body_fat" ? "body_fat" : bodyMetric;
+    return goals.find((g) => g.status === "active" && g.metric_type === type) ?? null;
+  }, [goals, bodyMetric]);
 
   return (
     <section className="screen">
@@ -22276,9 +23077,9 @@ function ClientProgressScreen({
       <div className="filter-pills" role="tablist" aria-label="Progress sections">
         {(
           [
-            ["stats", "Stats"],
-            ["goals", "Goals"],
-            ["body", "Body & Photos"],
+            ["overview", "Overview"],
+            ["strength", "Strength"],
+            ["body", "Body"],
           ] as const
         ).map(([key, label]) => (
           <button
@@ -22293,18 +23094,195 @@ function ClientProgressScreen({
           </button>
         ))}
       </div>
-      {tab === "stats" && (
-        <HistoryScreen
-          userId={currentUserId}
-          unit={unit}
-          sessions={sessions}
-          hideHistoryTab
-          hideChrome
-          onOpenSession={onOpenSession}
-        />
+
+      {tab === "overview" && (
+        <>
+          <div className="card self-goals-card">
+            <h3 className="section-title">My goals</h3>
+            {activeGoals.length === 0 ? (
+              <p className="muted small">No active goals yet — your coach can add goals from your client profile.</p>
+            ) : (
+              <div className="goals-list">
+                {activeGoals.map((g) => (
+                  <GoalProgressView key={g.id} goal={g} />
+                ))}
+              </div>
+            )}
+            {endedGoals.length > 0 && (
+              <details className="goal-ended-details">
+                <summary className="small muted">Completed / ended goals ({endedGoals.length})</summary>
+                <div className="goals-list">
+                  {endedGoals.map((g) => (
+                    <GoalProgressView key={g.id} goal={g} />
+                  ))}
+                </div>
+              </details>
+            )}
+          </div>
+
+          {periodControls()}
+          {statsError !== null && <p className="error-text">{errorMessage(statsError)}</p>}
+          <div className="stats-grid">
+            <div className="card stat">
+              <span className="stat-value">{stats?.total_workouts ?? "—"}</span>
+              <span className="muted small">Workouts · {periodLabel}</span>
+            </div>
+            <div className="card stat">
+              <span className="stat-value">{stats?.completed_sets ?? "—"}</span>
+              <span className="muted small">Completed sets</span>
+            </div>
+            <div className="card stat">
+              <span className="stat-value">{stats?.weekly_streak ?? "—"}</span>
+              <span className="muted small">Weekly streak</span>
+            </div>
+            <div className="card stat">
+              <span className="stat-value">{periodAssignments.length > 0 ? `${completedAssignments}/${periodAssignments.length}` : "—"}</span>
+              <span className="muted small">Assigned completed{periodAssignments.length > 0 ? ` (${assignPct}%)` : ""}</span>
+            </div>
+          </div>
+          {periodAssignments.length > 0 && (
+            <div className="card plan-program-card">
+              <div className="program-card-head">
+                <strong>Assigned workouts</strong>
+                <span className="muted small">{completedAssignments} of {periodAssignments.length} completed</span>
+              </div>
+              <div className="plan-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={assignPct}>
+                <div className="plan-progress-fill" style={{ width: `${assignPct}%` }} />
+              </div>
+            </div>
+          )}
+          {stats && stats.best_weights.length > 0 && (
+            <div className="card">
+              <h3 className="section-title">Recent PRs / best lifts</h3>
+              <ul className="best-list">
+                {stats.best_weights.slice(0, 5).map((b) => (
+                  <li key={b.exercise_name}>
+                    <div className="best-row-left">
+                      <span>{b.exercise_name}</span>
+                      <span className="muted small">{formatShortDate(b.session_date)}</span>
+                    </div>
+                    <strong>{formatNumber(b.weight)} {b.unit}{b.reps !== null ? ` × ${b.reps}` : ""}</strong>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </>
       )}
-      {tab === "goals" && <MyGoalsPanel />}
-      {tab === "body" && <SelfBodyMetricsPanel userId={currentUserId} unit={unit} />}
+
+      {tab === "strength" && (
+        <>
+          {periodControls(
+            <div className="stats-controls-group" role="group" aria-label="Progression metric">
+              {(
+                [
+                  ["max_weight", "Max weight"],
+                  ["est_1rm", "Est. 1RM"],
+                  ["volume", "Volume"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={"pill" + (progMetric === key ? " active" : "")}
+                  aria-pressed={progMetric === key}
+                  onClick={() => setProgMetric(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>,
+          )}
+          {statsError !== null && <p className="error-text">{errorMessage(statsError)}</p>}
+          {stats && (
+            <>
+              <ProgressionChart
+                exerciseName={stats.progression_exercise}
+                exercises={stats.exercises ?? []}
+                points={stats.progression ?? []}
+                unit={stats.unit}
+                metric={progMetric}
+                periodLabel={periodLabel}
+                goalLine={progressionGoalLine}
+                onExerciseChange={setSelectedExercise}
+              />
+              <div className="card">
+                <h3 className="section-title">Personal records ({stats.unit})</h3>
+                {(stats.best_weights ?? []).length === 0 ? (
+                  <p className="muted small">No weighted sets logged yet.</p>
+                ) : (
+                  <ul className="best-list">
+                    {stats.best_weights.map((b) => (
+                      <li key={b.exercise_name}>
+                        <div className="best-row-left">
+                          <span>{b.exercise_name}</span>
+                          <span className="muted small">{formatShortDate(b.session_date)}</span>
+                        </div>
+                        <span>
+                          <strong>{formatNumber(b.weight)} {b.unit}</strong>
+                          {b.reps !== null && <span className="muted small"> × {b.reps}</span>}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </>
+          )}
+        </>
+      )}
+
+      {tab === "body" && (
+        <>
+          {periodControls(
+            <>
+              <div className="stats-controls-group" role="group" aria-label="Body metric">
+                {(
+                  [
+                    ["weight", "Weight"],
+                    ["body_fat", "Body fat %"],
+                    ["dexa_lean_mass", "Lean mass"],
+                    ["dexa_fat_mass", "Fat mass"],
+                    ["dexa_vat", "VAT"],
+                    ["dexa_bone_density", "Bone density"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className={"pill" + (bodyMetric === key ? " active" : "")}
+                    aria-pressed={bodyMetric === key}
+                    onClick={() => setBodyMetric(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <label className="stats-controls-group small">
+                <input
+                  type="checkbox"
+                  className="checkbox"
+                  checked={showRaw}
+                  onChange={(e) => setShowRaw(e.target.checked)}
+                />
+                Raw entries
+              </label>
+            </>,
+          )}
+          <ClientBodyTrendsChart
+            metrics={metrics}
+            dexaScans={dexaScans}
+            metric={bodyMetric}
+            unit={unit}
+            startDate={startDate}
+            endDate={endDate}
+            goal={bodyGoal}
+            showRaw={showRaw}
+          />
+          <DexaImportPanel scans={dexaScans} onChanged={() => void loadExtras()} />
+          <SelfBodyMetricsPanel userId={currentUserId} unit={unit} onChanged={() => void loadExtras()} />
+        </>
+      )}
     </section>
   );
 }

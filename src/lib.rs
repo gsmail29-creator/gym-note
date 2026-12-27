@@ -3227,7 +3227,7 @@ async fn workspace_dashboard(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         for (gid, cid, status, cname) in metas {
             if let Some(row) = load_goal(&conn, Some(workspace_id), cid, gid)? {
-                let goal = goal_to_response(&conn, row)?;
+                let goal = goal_to_response(&conn, row, true)?;
                 let entry = DashboardGoalRow { client_id: cid, client_name: cname, goal };
                 if status == "active" {
                     active_goals_rows.push(entry);
@@ -7430,6 +7430,9 @@ struct ClientGoalResponse {
     rep_target: Option<i64>,
     start_value: Option<f64>,
     target_value: Option<f64>,
+    range_low: Option<f64>,
+    range_high: Option<f64>,
+    tolerance_percent: f64,
     unit: Option<String>,
     start_date: Option<String>,
     target_date: Option<String>,
@@ -7446,6 +7449,12 @@ struct ClientGoalResponse {
     days_left: Option<i64>,
     overdue: bool,
     at_risk: bool,
+    direction: String,
+    expected_percent: Option<f64>,
+    pace_status: Option<String>,
+    behind_percent: Option<f64>,
+    projected_date: Option<String>,
+    projection_possible: bool,
 }
 
 struct GoalRow {
@@ -7461,6 +7470,9 @@ struct GoalRow {
     rep_target: Option<i64>,
     start_value: Option<f64>,
     target_value: Option<f64>,
+    range_low: Option<f64>,
+    range_high: Option<f64>,
+    tolerance_percent: f64,
     unit: Option<String>,
     start_date: Option<String>,
     target_date: Option<String>,
@@ -7472,7 +7484,7 @@ struct GoalRow {
     updated_at: String,
 }
 
-const GOAL_COLUMNS: &str = "id, workspace_id, client_id, created_by, title, category, metric_type, exercise_id, exercise_name, rep_target, start_value, target_value, unit, start_date, target_date, status, completed_at, achieved_value, notes, created_at, updated_at";
+const GOAL_COLUMNS: &str = "id, workspace_id, client_id, created_by, title, category, metric_type, exercise_id, exercise_name, rep_target, start_value, target_value, range_low, range_high, tolerance_percent, unit, start_date, target_date, status, completed_at, achieved_value, notes, created_at, updated_at";
 
 fn goal_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRow> {
     Ok(GoalRow {
@@ -7488,15 +7500,18 @@ fn goal_row_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GoalRow> {
         rep_target: row.get(9)?,
         start_value: row.get(10)?,
         target_value: row.get(11)?,
-        unit: row.get(12)?,
-        start_date: row.get(13)?,
-        target_date: row.get(14)?,
-        status: row.get(15)?,
-        completed_at: row.get(16)?,
-        achieved_value: row.get(17)?,
-        notes: row.get(18)?,
-        created_at: row.get(19)?,
-        updated_at: row.get(20)?,
+        range_low: row.get(12)?,
+        range_high: row.get(13)?,
+        tolerance_percent: row.get::<_, Option<f64>>(14)?.unwrap_or(10.0),
+        unit: row.get(15)?,
+        start_date: row.get(16)?,
+        target_date: row.get(17)?,
+        status: row.get(18)?,
+        completed_at: row.get(19)?,
+        achieved_value: row.get(20)?,
+        notes: row.get(21)?,
+        created_at: row.get(22)?,
+        updated_at: row.get(23)?,
     })
 }
 
@@ -7523,6 +7538,10 @@ fn valid_goal_metric(metric_type: &str) -> bool {
             | "exercise_reps"
             | "body_weight"
             | "body_fat"
+            | "dexa_lean_mass"
+            | "dexa_fat_mass"
+            | "dexa_vat"
+            | "dexa_bone_density"
             | "custom"
     )
 }
@@ -7606,6 +7625,40 @@ fn compute_goal_current_value(
             }
             Ok(best.map(round_1))
         }
+        "dexa_lean_mass" | "dexa_fat_mass" | "dexa_vat" | "dexa_bone_density" => {
+            let col = match goal.metric_type.as_str() {
+                "dexa_lean_mass" => "lean_mass",
+                "dexa_fat_mass" => "fat_mass",
+                "dexa_vat" => "visceral_fat",
+                _ => "bone_density",
+            };
+            let row: Option<(Option<f64>, String)> = conn
+                .query_row(
+                    &format!(
+                        "SELECT {col}, mass_unit FROM dexa_scans WHERE user_id = ?1 ORDER BY scan_date DESC, id DESC LIMIT 1"
+                    ),
+                    [goal.client_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            match row {
+                Some((Some(v), scan_unit)) => {
+                    if matches!(goal.metric_type.as_str(), "dexa_lean_mass" | "dexa_fat_mass")
+                        && matches!(goal.unit.as_deref(), Some("lb") | Some("kg"))
+                    {
+                        Ok(Some(round_1(convert_weight(
+                            v,
+                            &scan_unit,
+                            goal.unit.as_deref().unwrap_or(&scan_unit),
+                        ))))
+                    } else {
+                        Ok(Some(round_1(v)))
+                    }
+                }
+                _ => Ok(None),
+            }
+        }
         "body_weight" | "body_fat" => {
             let value: Option<f64> = conn
                 .query_row(
@@ -7637,29 +7690,187 @@ fn compute_goal_current_value(
     }
 }
 
+fn goal_has_range(row: &GoalRow) -> Option<(f64, f64)> {
+    match (row.range_low, row.range_high) {
+        (Some(lo), Some(hi)) if hi > lo => Some((lo, hi)),
+        _ => None,
+    }
+}
+
+fn goal_direction(row: &GoalRow) -> &'static str {
+    if let Some((lo, hi)) = goal_has_range(row) {
+        if let Some(start) = row.start_value {
+            if start < lo {
+                return "increase";
+            }
+            if start > hi {
+                return "decrease";
+            }
+        }
+        return "range";
+    }
+    if let (Some(start), Some(target)) = (row.start_value, row.target_value) {
+        if target < start {
+            return "decrease";
+        }
+    }
+    "increase"
+}
+
+/// Returns (progress_percent, remaining, met) for a goal given its current value.
+fn goal_progress(row: &GoalRow, current: Option<f64>) -> (Option<f64>, Option<f64>, bool) {
+    let Some(current) = current else {
+        return (None, None, false);
+    };
+    if let Some((lo, hi)) = goal_has_range(row) {
+        let inside = current >= lo && current <= hi;
+        let Some(start) = row.start_value else {
+            return (None, None, inside || row.status == "completed");
+        };
+        if start < lo {
+            let span = lo - start;
+            let pct = if span.abs() < 0.0001 { 100.0 } else { (((current - start) / span) * 100.0).clamp(0.0, 100.0) };
+            let rem = if inside { 0.0 } else { round_1(lo - current) };
+            return (Some(round_1(pct)), Some(rem), inside || row.status == "completed");
+        }
+        if start > hi {
+            let span = start - hi;
+            let pct = if span.abs() < 0.0001 { 100.0 } else { (((start - current) / span) * 100.0).clamp(0.0, 100.0) };
+            let rem = if inside { 0.0 } else { round_1(current - hi) };
+            return (Some(round_1(pct)), Some(rem), inside || row.status == "completed");
+        }
+        // Started inside the range: met while still inside.
+        let dist = if current < lo { lo - current } else if current > hi { current - hi } else { 0.0 };
+        return (Some(if inside { 100.0 } else { 0.0 }), Some(round_1(dist)), inside || row.status == "completed");
+    }
+    let Some(target) = row.target_value else {
+        return (None, None, false);
+    };
+    let remaining = Some(round_1(target - current));
+    let start = row.start_value.unwrap_or(0.0);
+    let span = target - start;
+    let met = if span >= 0.0 { current >= target } else { current <= target };
+    let pct = if span.abs() < 0.0001 {
+        if (current - target).abs() < 0.0001 || row.status == "completed" { 100.0 } else { 0.0 }
+    } else {
+        (((current - start) / span) * 100.0).clamp(0.0, 100.0)
+    };
+    (Some(round_1(pct)), remaining, met || row.status == "completed")
+}
+
+#[derive(Default)]
+struct GoalPace {
+    expected_percent: Option<f64>,
+    pace_status: Option<String>,
+    behind_percent: Option<f64>,
+    projected_date: Option<String>,
+    projection_possible: bool,
+}
+
+fn compute_goal_pace(
+    conn: &rusqlite::Connection,
+    row: &GoalRow,
+    current: Option<f64>,
+    progress: Option<f64>,
+    met: bool,
+) -> Result<GoalPace, StatusCode> {
+    let mut out = GoalPace::default();
+    if row.status == "completed" || met {
+        out.pace_status = Some("met".to_string());
+        return Ok(out);
+    }
+    let Some(start) = row.start_value else {
+        out.pace_status = Some("needs_baseline".to_string());
+        return Ok(out);
+    };
+    let Some(target_date) = row.target_date.as_deref() else {
+        out.pace_status = Some("no_deadline".to_string());
+        return Ok(out);
+    };
+    let baseline_date = row
+        .start_date
+        .clone()
+        .filter(|d| is_valid_date(d))
+        .unwrap_or_else(|| {
+            row.created_at
+                .get(0..10)
+                .unwrap_or("")
+                .to_string()
+        });
+    if !is_valid_date(&baseline_date) {
+        out.pace_status = Some("needs_baseline".to_string());
+        return Ok(out);
+    }
+    let (elapsed_days, total_days, overdue): (f64, f64, bool) = conn
+        .query_row(
+            "SELECT CAST(julianday(date('now')) - julianday(?1) AS REAL),
+                    CAST(julianday(?2) - julianday(?1) AS REAL),
+                    date('now') > ?2",
+            (&baseline_date, target_date),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if total_days <= 0.0 {
+        out.expected_percent = Some(100.0);
+        out.pace_status = Some(if overdue { "missed" } else { "off_pace" }.to_string());
+        return Ok(out);
+    }
+    let expected = ((elapsed_days / total_days) * 100.0).clamp(0.0, 100.0);
+    out.expected_percent = Some(round_1(expected));
+    let actual = progress.unwrap_or(0.0);
+    let tolerance = row.tolerance_percent.clamp(0.0, 100.0);
+    out.behind_percent = Some(round_1((expected - actual).max(0.0)));
+    if overdue {
+        out.pace_status = Some("missed".to_string());
+        return Ok(out);
+    }
+    out.pace_status = Some(if actual + tolerance >= expected { "on_pace" } else { "off_pace" }.to_string());
+
+    // Projected date from linear baseline->current rate to target (or range boundary).
+    if let Some(cur) = current {
+        if elapsed_days > 0.0 {
+            let goal_boundary = if let Some((lo, hi)) = goal_has_range(row) {
+                if start < lo { Some(lo) } else if start > hi { Some(hi) } else { None }
+            } else {
+                row.target_value
+            };
+            if let Some(boundary) = goal_boundary {
+                let needed = boundary - start;
+                let done = cur - start;
+                if needed.abs() > 0.0001 && done.abs() > 0.0001 && needed * done > 0.0 && done.abs() < needed.abs() {
+                    let rate = done / elapsed_days;
+                    let rem = needed - done;
+                    let days_more = rem / rate;
+                    if days_more.is_finite() && days_more > 0.0 && days_more <= 3650.0 {
+                        let projected: Option<String> = conn
+                            .query_row(
+                                "SELECT date('now', ?1)",
+                                [format!("+{} days", days_more.round() as i64)],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                        if projected.is_some() {
+                            out.projected_date = projected;
+                            out.projection_possible = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn goal_to_response(
     conn: &rusqlite::Connection,
     row: GoalRow,
+    include_pace: bool,
 ) -> Result<ClientGoalResponse, StatusCode> {
     let current_value = compute_goal_current_value(conn, &row)?;
-    let mut progress_percent = None;
-    let mut remaining = None;
+    let (progress_percent, remaining, met) = goal_progress(&row, current_value);
     let mut milestones_reached = Vec::new();
-    if let (Some(current), Some(target)) = (current_value, row.target_value) {
-        remaining = Some(round_1(target - current));
-        let start = row.start_value.unwrap_or(0.0);
-        let span = target - start;
-        let pct = if span.abs() < 0.0001 {
-            if (current - target).abs() < 0.0001 || row.status == "completed" {
-                100.0
-            } else {
-                0.0
-            }
-        } else {
-            (((current - start) / span) * 100.0).clamp(0.0, 100.0)
-        };
-        let pct = round_1(pct);
-        progress_percent = Some(pct);
+    if let Some(pct) = progress_percent {
         for threshold in [50, 75, 90, 100] {
             if pct >= threshold as f64 {
                 milestones_reached.push(threshold);
@@ -7682,6 +7893,12 @@ fn goal_to_response(
         && !overdue
         && days_left.is_some_and(|d| d <= 7)
         && progress_percent.unwrap_or(0.0) < 75.0;
+    let pace = if include_pace {
+        compute_goal_pace(conn, &row, current_value, progress_percent, met)?
+    } else {
+        GoalPace::default()
+    };
+    let direction = goal_direction(&row).to_string();
     Ok(ClientGoalResponse {
         id: row.id,
         workspace_id: row.workspace_id,
@@ -7695,6 +7912,9 @@ fn goal_to_response(
         rep_target: row.rep_target,
         start_value: row.start_value,
         target_value: row.target_value,
+        range_low: row.range_low,
+        range_high: row.range_high,
+        tolerance_percent: row.tolerance_percent,
         unit: row.unit,
         start_date: row.start_date,
         target_date: row.target_date,
@@ -7711,6 +7931,12 @@ fn goal_to_response(
         days_left,
         overdue,
         at_risk,
+        direction,
+        expected_percent: pace.expected_percent,
+        pace_status: pace.pace_status,
+        behind_percent: pace.behind_percent,
+        projected_date: pace.projected_date,
+        projection_possible: pace.projection_possible,
     })
 }
 
@@ -7772,7 +7998,15 @@ fn check_goal_events(
     for goal in goals {
         let metric_type = goal.metric_type.clone();
         if body_only {
-            if !matches!(metric_type.as_str(), "body_weight" | "body_fat") {
+            if !matches!(
+                metric_type.as_str(),
+                "body_weight"
+                    | "body_fat"
+                    | "dexa_lean_mass"
+                    | "dexa_fat_mass"
+                    | "dexa_vat"
+                    | "dexa_bone_density"
+            ) {
                 continue;
             }
         } else if is_exercise_metric(&metric_type) {
@@ -7790,17 +8024,13 @@ fn check_goal_events(
         let Some(current) = compute_goal_current_value(conn, &goal)? else {
             continue;
         };
-        let Some(target) = goal.target_value else {
+        if goal.target_value.is_none() && goal_has_range(&goal).is_none() {
+            continue;
+        }
+        let (pct_opt, _, met) = goal_progress(&goal, Some(current));
+        let Some(pct) = pct_opt else {
             continue;
         };
-        let start = goal.start_value.unwrap_or(0.0);
-        let span = target - start;
-        let pct = if span.abs() < 0.0001 {
-            if (current - target).abs() < 0.0001 { 100.0 } else { 0.0 }
-        } else {
-            (((current - start) / span) * 100.0).clamp(0.0, 100.0)
-        };
-        let pct = round_1(pct);
         let mut reached: Vec<i64> = Vec::new();
         {
             let mut mstmt = conn
@@ -7821,8 +8051,12 @@ fn check_goal_events(
             continue;
         }
         let unit = goal.unit.as_deref().unwrap_or("");
+        let target = goal
+            .target_value
+            .or(goal.range_low)
+            .unwrap_or(current);
         let mut completed_now = false;
-        if pct >= 100.0 {
+        if met || pct >= 100.0 {
             completed_now = true;
             conn.execute(
                 "UPDATE client_goals SET status = 'completed', completed_at = datetime('now'), achieved_value = ?1, updated_at = datetime('now') WHERE id = ?2",
@@ -7917,7 +8151,7 @@ async fn list_client_goals(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        out.push(goal_to_response(&conn, row)?);
+        out.push(goal_to_response(&conn, row, true)?);
     }
     Ok(Json(out))
 }
@@ -7943,7 +8177,8 @@ async fn workspace_goals(
     let mut stmt = conn
         .prepare(
             "SELECT g.id, g.workspace_id, g.client_id, g.created_by, g.title, g.category, g.metric_type,
-                    g.exercise_id, g.exercise_name, g.rep_target, g.start_value, g.target_value, g.unit, g.start_date,
+                    g.exercise_id, g.exercise_name, g.rep_target, g.start_value, g.target_value, g.range_low,
+                    g.range_high, g.tolerance_percent, g.unit, g.start_date,
                     g.target_date, g.status, g.completed_at, g.achieved_value, g.notes, g.created_at,
                     g.updated_at, u.name, u.email
              FROM client_goals g
@@ -7970,18 +8205,21 @@ async fn workspace_goals(
                     rep_target: row.get(9)?,
                     start_value: row.get(10)?,
                     target_value: row.get(11)?,
-                    unit: row.get(12)?,
-                    start_date: row.get(13)?,
-                    target_date: row.get(14)?,
-                    status: row.get(15)?,
-                    completed_at: row.get(16)?,
-                    achieved_value: row.get(17)?,
-                    notes: row.get(18)?,
-                    created_at: row.get(19)?,
-                    updated_at: row.get(20)?,
+                    range_low: row.get(12)?,
+                    range_high: row.get(13)?,
+                    tolerance_percent: row.get::<_, Option<f64>>(14)?.unwrap_or(10.0),
+                    unit: row.get(15)?,
+                    start_date: row.get(16)?,
+                    target_date: row.get(17)?,
+                    status: row.get(18)?,
+                    completed_at: row.get(19)?,
+                    achieved_value: row.get(20)?,
+                    notes: row.get(21)?,
+                    created_at: row.get(22)?,
+                    updated_at: row.get(23)?,
                 },
-                row.get::<_, String>(21)?,
-                row.get::<_, String>(22)?,
+                row.get::<_, String>(24)?,
+                row.get::<_, String>(25)?,
             ))
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -7989,7 +8227,7 @@ async fn workspace_goals(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut out = Vec::with_capacity(rows.len());
     for (goal_row, client_name, client_email) in rows {
-        let goal = goal_to_response(&conn, goal_row)?;
+        let goal = goal_to_response(&conn, goal_row, true)?;
         out.push(WorkspaceGoalResponse {
             client_id: goal.client_id,
             client_name,
@@ -8020,7 +8258,7 @@ async fn list_my_goals(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        out.push(goal_to_response(&conn, row)?);
+        out.push(goal_to_response(&conn, row, false)?);
     }
     Ok(Json(out))
 }
@@ -8066,6 +8304,9 @@ async fn client_goal_current(
         rep_target: query.rep_target,
         start_value: None,
         target_value: None,
+        range_low: None,
+        range_high: None,
+        tolerance_percent: 10.0,
         unit: Some(unit.to_string()),
         start_date: None,
         target_date: None,
@@ -8090,6 +8331,9 @@ struct CreateClientGoalRequest {
     rep_target: Option<i64>,
     start_value: Option<f64>,
     target_value: Option<f64>,
+    range_low: Option<f64>,
+    range_high: Option<f64>,
+    tolerance_percent: Option<f64>,
     unit: Option<String>,
     start_date: Option<String>,
     target_date: Option<String>,
@@ -8155,7 +8399,20 @@ async fn create_client_goal(
             return Err(StatusCode::BAD_REQUEST);
         }
     }
-    if payload.target_value.is_none() && metric_type != "custom" {
+    if payload.range_low.is_some() != payload.range_high.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let (Some(lo), Some(hi)) = (payload.range_low, payload.range_high) {
+        if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let has_range = payload.range_low.is_some() && payload.range_high.is_some();
+    if payload.target_value.is_none() && !has_range && metric_type != "custom" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let tolerance_percent = payload.tolerance_percent.unwrap_or(10.0);
+    if !tolerance_percent.is_finite() || !(0.0..=100.0).contains(&tolerance_percent) {
         return Err(StatusCode::BAD_REQUEST);
     }
     if metric_type == "exercise_nrm" {
@@ -8200,6 +8457,9 @@ async fn create_client_goal(
             rep_target: payload.rep_target,
             start_value: None,
             target_value: payload.target_value,
+            range_low: payload.range_low,
+            range_high: payload.range_high,
+            tolerance_percent,
             unit: unit.clone(),
             start_date: start_date.map(str::to_string),
             target_date: target_date.map(str::to_string),
@@ -8216,10 +8476,16 @@ async fn create_client_goal(
             None => return Err(StatusCode::BAD_REQUEST),
         }
     }
+    let start_date_value: String = match start_date {
+        Some(d) => d.to_string(),
+        None => conn
+            .query_row("SELECT date('now')", [], |r| r.get(0))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    };
     conn.execute(
-        "INSERT INTO client_goals (workspace_id, client_id, created_by, title, category, metric_type, exercise_id, exercise_name, rep_target, start_value, target_value, unit, start_date, target_date, notes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-        (
+        "INSERT INTO client_goals (workspace_id, client_id, created_by, title, category, metric_type, exercise_id, exercise_name, rep_target, start_value, target_value, range_low, range_high, tolerance_percent, unit, start_date, target_date, notes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        rusqlite::params![
             workspace_id,
             client_id,
             authed.id,
@@ -8231,17 +8497,20 @@ async fn create_client_goal(
             payload.rep_target,
             start_value,
             payload.target_value,
+            payload.range_low,
+            payload.range_high,
+            tolerance_percent,
             &unit,
-            start_date,
+            &start_date_value,
             target_date,
             &notes,
-        ),
+        ],
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let id = conn.last_insert_rowid();
     let row = load_goal(&conn, Some(workspace_id), client_id, id)?
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok((StatusCode::CREATED, Json(goal_to_response(&conn, row)?)))
+    Ok((StatusCode::CREATED, Json(goal_to_response(&conn, row, true)?)))
 }
 
 async fn conn_exercise_name(state: &AppState, exercise_id: i64) -> Option<String> {
@@ -8257,7 +8526,11 @@ struct UpdateClientGoalRequest {
     title: Option<String>,
     start_value: Option<f64>,
     target_value: Option<f64>,
+    range_low: Option<f64>,
+    range_high: Option<f64>,
+    tolerance_percent: Option<f64>,
     unit: Option<String>,
+    start_date: Option<String>,
     target_date: Option<String>,
     status: Option<String>,
     notes: Option<String>,
@@ -8294,6 +8567,38 @@ async fn update_client_goal(
         }
         row.target_value = Some(v);
     }
+    if let Some(v) = payload.range_low {
+        if !v.is_finite() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.range_low = Some(v);
+    }
+    if let Some(v) = payload.range_high {
+        if !v.is_finite() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.range_high = Some(v);
+    }
+    if (row.range_low.is_some() != row.range_high.is_some())
+        || matches!((row.range_low, row.range_high), (Some(lo), Some(hi)) if lo >= hi)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(tol) = payload.tolerance_percent {
+        if !tol.is_finite() || !(0.0..=100.0).contains(&tol) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.tolerance_percent = tol;
+    }
+    if let Some(date) = payload.start_date {
+        let trimmed = date.trim();
+        if !trimmed.is_empty() && !is_valid_date(trimmed) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if !trimmed.is_empty() {
+            row.start_date = Some(trimmed.to_string());
+        }
+    }
     if let Some(unit) = payload.unit {
         row.unit = clean_opt(Some(unit));
     }
@@ -8325,12 +8630,16 @@ async fn update_client_goal(
         }
     }
     conn.execute(
-        "UPDATE client_goals SET title=?1, start_value=?2, target_value=?3, unit=?4, target_date=?5, status=?6, completed_at=?7, achieved_value=?8, notes=?9, updated_at=datetime('now') WHERE id=?10",
+        "UPDATE client_goals SET title=?1, start_value=?2, target_value=?3, range_low=?4, range_high=?5, tolerance_percent=?6, unit=?7, start_date=?8, target_date=?9, status=?10, completed_at=?11, achieved_value=?12, notes=?13, updated_at=datetime('now') WHERE id=?14",
         (
             &row.title,
             row.start_value,
             row.target_value,
+            row.range_low,
+            row.range_high,
+            row.tolerance_percent,
             &row.unit,
+            &row.start_date,
             &row.target_date,
             &row.status,
             &row.completed_at,
@@ -8342,7 +8651,7 @@ async fn update_client_goal(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let updated = load_goal(&conn, Some(workspace_id), client_id, goal_id)?
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(goal_to_response(&conn, updated)?))
+    Ok(Json(goal_to_response(&conn, updated, true)?))
 }
 
 async fn delete_client_goal(
@@ -8363,6 +8672,502 @@ async fn delete_client_goal(
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// DEXA scan import (generic CSV parse + private scan records)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct DexaScanDraft {
+    scan_date: Option<String>,
+    weight: Option<f64>,
+    body_fat_pct: Option<f64>,
+    lean_mass: Option<f64>,
+    fat_mass: Option<f64>,
+    bmc: Option<f64>,
+    visceral_fat: Option<f64>,
+    visceral_fat_unit: Option<String>,
+    bone_density: Option<f64>,
+    t_score: Option<f64>,
+    z_score: Option<f64>,
+    mass_unit: Option<String>,
+    source: Option<String>,
+    raw_filename: Option<String>,
+    notes: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DexaParseResponse {
+    scans: Vec<DexaScanDraft>,
+    headers: Vec<String>,
+    mapped_fields: Vec<String>,
+}
+
+fn dexa_normalize_header(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn dexa_field_for_header(norm: &str) -> Option<&'static str> {
+    let aliases: &[(&str, &[&str])] = &[
+        ("scan_date", &["scan date", "date", "test date", "scan date time", "measurement date", "exam date", "scan date yyyy mm dd", "date of scan"]),
+        ("weight", &["weight", "total mass", "total body mass", "total weight", "body mass", "weight lb", "weight kg", "total mass lb", "total mass kg"]),
+        ("body_fat_pct", &["body fat", "body fat pct", "body fat percent", "percent body fat", "fat percent", "fat pct", "pbf", "body fat percentage", "total body fat", "body fat total"]),
+        ("lean_mass", &["lean mass", "total lean mass", "lean tissue", "lean body mass", "lean mass lb", "lean mass kg", "total lean tissue"]),
+        ("fat_mass", &["fat mass", "total fat mass", "fat tissue", "fat mass lb", "fat mass kg", "total fat tissue"]),
+        ("bmc", &["bmc", "bone mineral content", "bone mass", "total bmc"]),
+        ("visceral_fat", &["visceral fat", "visceral adipose tissue", "vat", "vat mass", "visceral fat mass", "visceral fat area", "visceral adipose tissue mass", "visceral fat volume", "vat volume", "vat area"]),
+        ("bone_density", &["bone density", "bmd", "bone mineral density", "total bmd", "total body bmd"]),
+        ("t_score", &["t score", "t score total", "total t score"]),
+        ("z_score", &["z score", "z score total", "total z score"]),
+    ];
+    for (field, names) in aliases {
+        if names.iter().any(|n| *n == norm) {
+            return Some(field);
+        }
+    }
+    if norm.starts_with("weight") && (norm.contains("lb") || norm.contains("kg") || norm == "weight") {
+        return Some("weight");
+    }
+    if norm.contains("body fat") && (norm.contains("%") || norm.contains("percent") || norm.contains("pct")) {
+        return Some("body_fat_pct");
+    }
+    if norm == "vat" || norm.starts_with("vat ") || (norm.contains("visceral") && (norm.contains("fat") || norm.contains("adipose"))) {
+        return Some("visceral_fat");
+    }
+    if norm.contains("lean") && norm.contains("mass") {
+        return Some("lean_mass");
+    }
+    if norm.contains("fat") && norm.contains("mass") {
+        return Some("fat_mass");
+    }
+    if norm.contains("bone") && norm.contains("density") {
+        return Some("bone_density");
+    }
+    if norm == "bmd" {
+        return Some("bone_density");
+    }
+    None
+}
+
+fn parse_loose_number(raw: &str) -> Option<f64> {
+    let cleaned = raw.trim().replace(',', "");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut start: Option<usize> = None;
+    let mut end = 0usize;
+    for (i, c) in chars.iter().enumerate() {
+        let ok = c.is_ascii_digit() || *c == '.' || (*c == '-' && start.is_none());
+        if ok {
+            if start.is_none() {
+                start = Some(i);
+            }
+            end = i + 1;
+        } else if start.is_some() {
+            break;
+        }
+    }
+    start.and_then(|s| chars[s..end].iter().collect::<String>().parse::<f64>().ok())
+}
+
+fn normalize_dexa_date(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    for fmt in ["%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y", "%m-%d-%Y", "%b %d, %Y", "%B %d, %Y"] {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(t, fmt) {
+            return Some(d.format("%Y-%m-%d").to_string());
+        }
+    }
+    if let Some(first) = t.split_whitespace().next() {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(first, "%Y-%m-%d") {
+            return Some(d.format("%Y-%m-%d").to_string());
+        }
+    }
+    None
+}
+
+fn dexa_set_field(draft: &mut DexaScanDraft, field: &str, value: &str) {
+    let v = value.trim();
+    if v.is_empty() {
+        return;
+    }
+    match field {
+        "scan_date" => {
+            if let Some(d) = normalize_dexa_date(v) {
+                draft.scan_date = Some(d);
+            }
+        }
+        "weight" => draft.weight = parse_loose_number(v),
+        "body_fat_pct" => draft.body_fat_pct = parse_loose_number(v),
+        "lean_mass" => draft.lean_mass = parse_loose_number(v),
+        "fat_mass" => draft.fat_mass = parse_loose_number(v),
+        "bmc" => draft.bmc = parse_loose_number(v),
+        "visceral_fat" => {
+            draft.visceral_fat = parse_loose_number(v);
+            let lower = v.to_lowercase();
+            if lower.contains("cm") {
+                draft.visceral_fat_unit = Some("cm²".to_string());
+            } else if lower.contains("g") && !lower.contains("kg") {
+                draft.visceral_fat_unit = Some("g".to_string());
+            } else if lower.contains("kg") {
+                draft.visceral_fat_unit = Some("kg".to_string());
+            } else if lower.contains("lb") {
+                draft.visceral_fat_unit = Some("lb".to_string());
+            }
+        }
+        "bone_density" => draft.bone_density = parse_loose_number(v),
+        "t_score" => draft.t_score = parse_loose_number(v),
+        "z_score" => draft.z_score = parse_loose_number(v),
+        _ => {}
+    }
+}
+
+fn parse_dexa_csv(text: &str, raw_filename: Option<&str>) -> Result<DexaParseResponse, ApiError> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "CSV file is empty"));
+    }
+    let first_line = trimmed.lines().next().unwrap_or("");
+    let delimiter = if first_line.matches('\t').count() > first_line.matches(',').count() {
+        b'\t'
+    } else if first_line.matches(';').count() > first_line.matches(',').count() {
+        b';'
+    } else {
+        b','
+    };
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .flexible(true)
+        .delimiter(delimiter)
+        .from_reader(trimmed.as_bytes());
+    let headers_raw: Vec<String> = reader
+        .headers()
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("Invalid CSV header: {e}")))?
+        .iter()
+        .map(|h| h.trim().to_string())
+        .collect();
+    let headers_norm: Vec<String> = headers_raw.iter().map(|h| dexa_normalize_header(h)).collect();
+    let mapped: Vec<Option<&'static str>> = headers_norm.iter().map(|h| dexa_field_for_header(h)).collect();
+    let mut mapped_fields: Vec<String> = mapped.iter().flatten().map(|s| s.to_string()).collect();
+    mapped_fields.sort();
+    mapped_fields.dedup();
+
+    let records: Vec<csv::StringRecord> = reader
+        .records()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("Invalid CSV row: {e}")))?;
+    if records.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "CSV has no data rows"));
+    }
+    let mut unit_kg = false;
+    let mut unit_lb = false;
+    for (i, h) in headers_norm.iter().enumerate() {
+        if mapped.get(i).copied().flatten().is_some_and(|f| matches!(f, "weight" | "lean_mass" | "fat_mass" | "bmc")) {
+            if h.contains("kg") {
+                unit_kg = true;
+            }
+            if h.contains("lb") || h.contains("pound") {
+                unit_lb = true;
+            }
+        }
+    }
+    let mass_unit = if unit_kg && !unit_lb { "kg" } else { "lb" }.to_string();
+
+    let mut scans: Vec<DexaScanDraft> = Vec::new();
+    for rec in &records {
+        let mut draft = DexaScanDraft {
+            mass_unit: Some(mass_unit.clone()),
+            source: Some("CSV".to_string()),
+            raw_filename: raw_filename.map(|s| s.to_string()),
+            ..Default::default()
+        };
+        for (i, field) in mapped.iter().enumerate() {
+            if let Some(field) = field {
+                if let Some(cell) = rec.get(i) {
+                    dexa_set_field(&mut draft, field, cell);
+                }
+            }
+        }
+        let has_metric = draft.scan_date.is_some()
+            || draft.weight.is_some()
+            || draft.body_fat_pct.is_some()
+            || draft.lean_mass.is_some()
+            || draft.fat_mass.is_some()
+            || draft.bmc.is_some()
+            || draft.visceral_fat.is_some()
+            || draft.bone_density.is_some()
+            || draft.t_score.is_some()
+            || draft.z_score.is_some();
+        if has_metric {
+            scans.push(draft);
+        }
+    }
+
+    // Fallback: metric/value vertical export (rows like "Body Fat %, 20.5").
+    if scans.is_empty() && headers_raw.len() >= 2 {
+        let mut draft = DexaScanDraft {
+            mass_unit: Some(mass_unit.clone()),
+            source: Some("CSV".to_string()),
+            raw_filename: raw_filename.map(|s| s.to_string()),
+            ..Default::default()
+        };
+        let mut any = false;
+        for rec in &records {
+            let key = rec.get(0).unwrap_or("").trim().to_string();
+            let val = rec.get(1).unwrap_or("").trim().to_string();
+            if key.is_empty() || val.is_empty() {
+                continue;
+            }
+            let norm = dexa_normalize_header(&key);
+            if let Some(field) = dexa_field_for_header(&norm) {
+                dexa_set_field(&mut draft, field, &val);
+                any = true;
+                if !mapped_fields.iter().any(|f| f == field) {
+                    mapped_fields.push(field.to_string());
+                }
+            }
+        }
+        if any {
+            mapped_fields.sort();
+            mapped_fields.dedup();
+            scans.push(draft);
+        }
+    }
+
+    if mapped_fields.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "No recognized DEXA fields in this CSV. Expected headers like date, weight, body fat %, lean mass, fat mass, VAT, bone density.",
+        ));
+    }
+    if scans.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "No DEXA scan rows found in CSV"));
+    }
+    Ok(DexaParseResponse {
+        scans,
+        headers: headers_raw,
+        mapped_fields,
+    })
+}
+
+async fn parse_my_dexa_csv(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<StdQuery>,
+    body: String,
+) -> Result<Json<DexaParseResponse>, ApiError> {
+    enforce_rate_limit(&state, &headers, "dexa_parse", 20)?;
+    {
+        let conn = state.db.lock().await;
+        extract_auth_user(&headers, &conn)
+            .map_err(|_| db_error())?
+            .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    }
+    let filename = query.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    Ok(Json(parse_dexa_csv(&body, filename)?))
+}
+
+#[derive(Deserialize)]
+struct StdQuery {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateDexaScansRequest {
+    scans: Vec<DexaScanDraft>,
+}
+
+#[derive(Serialize)]
+struct DexaScanResponse {
+    id: i64,
+    scan_date: String,
+    weight: Option<f64>,
+    body_fat_pct: Option<f64>,
+    lean_mass: Option<f64>,
+    fat_mass: Option<f64>,
+    bmc: Option<f64>,
+    visceral_fat: Option<f64>,
+    visceral_fat_unit: Option<String>,
+    bone_density: Option<f64>,
+    t_score: Option<f64>,
+    z_score: Option<f64>,
+    mass_unit: String,
+    source: Option<String>,
+    raw_filename: Option<String>,
+    notes: Option<String>,
+    created_at: String,
+}
+
+const DEXA_SCAN_COLUMNS: &str = "id, scan_date, weight, body_fat_pct, lean_mass, fat_mass, bmc, visceral_fat, visceral_fat_unit, bone_density, t_score, z_score, mass_unit, source, raw_filename, notes, created_at";
+
+fn dexa_scan_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DexaScanResponse> {
+    Ok(DexaScanResponse {
+        id: row.get(0)?,
+        scan_date: row.get(1)?,
+        weight: row.get(2)?,
+        body_fat_pct: row.get(3)?,
+        lean_mass: row.get(4)?,
+        fat_mass: row.get(5)?,
+        bmc: row.get(6)?,
+        visceral_fat: row.get(7)?,
+        visceral_fat_unit: row.get(8)?,
+        bone_density: row.get(9)?,
+        t_score: row.get(10)?,
+        z_score: row.get(11)?,
+        mass_unit: row.get(12)?,
+        source: row.get(13)?,
+        raw_filename: row.get(14)?,
+        notes: row.get(15)?,
+        created_at: row.get(16)?,
+    })
+}
+
+fn list_dexa_scans_for(conn: &rusqlite::Connection, user_id: i64) -> Result<Vec<DexaScanResponse>, StatusCode> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {DEXA_SCAN_COLUMNS} FROM dexa_scans WHERE user_id = ?1 ORDER BY scan_date DESC, id DESC"
+        ))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([user_id], dexa_scan_from_row)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(rows)
+}
+
+async fn list_my_dexa_scans(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<DexaScanResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    Ok(Json(list_dexa_scans_for(&conn, authed.id)?))
+}
+
+async fn create_my_dexa_scans(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateDexaScansRequest>,
+) -> Result<(StatusCode, Json<Vec<DexaScanResponse>>), ApiError> {
+    if payload.scans.is_empty() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "No scans to save"));
+    }
+    let authed = {
+        let conn = state.db.lock().await;
+        extract_auth_user(&headers, &conn)
+            .map_err(|_| db_error())?
+            .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?
+    };
+    let today: String = {
+        let conn = state.db.lock().await;
+        conn.query_row("SELECT date('now')", [], |r| r.get(0))
+            .map_err(|_| db_error())?
+    };
+    let mut saved_ids: Vec<i64> = Vec::new();
+    {
+        let conn = state.db.lock().await;
+        for scan in payload.scans {
+            let scan_date = scan
+                .scan_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&today)
+                .to_string();
+            if !is_valid_date(&scan_date) {
+                return Err(api_error(StatusCode::BAD_REQUEST, "scan_date must be YYYY-MM-DD"));
+            }
+            let unit = scan.mass_unit.as_deref().unwrap_or("lb").trim().to_lowercase();
+            if unit != "lb" && unit != "kg" {
+                return Err(api_error(StatusCode::BAD_REQUEST, "mass_unit must be lb or kg"));
+            }
+            let nums = [
+                scan.weight,
+                scan.body_fat_pct,
+                scan.lean_mass,
+                scan.fat_mass,
+                scan.bmc,
+                scan.visceral_fat,
+                scan.bone_density,
+                scan.t_score,
+                scan.z_score,
+            ];
+            if nums.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(api_error(StatusCode::BAD_REQUEST, "All metric values must be finite numbers"));
+            }
+            if nums.iter().all(|v| v.is_none()) {
+                return Err(api_error(StatusCode::BAD_REQUEST, "A scan needs at least one metric value"));
+            }
+            conn.execute(
+                "INSERT INTO dexa_scans (user_id, scan_date, weight, body_fat_pct, lean_mass, fat_mass, bmc, visceral_fat, visceral_fat_unit, bone_density, t_score, z_score, mass_unit, source, raw_filename, notes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                rusqlite::params![
+                    authed.id,
+                    &scan_date,
+                    scan.weight,
+                    scan.body_fat_pct,
+                    scan.lean_mass,
+                    scan.fat_mass,
+                    scan.bmc,
+                    scan.visceral_fat,
+                    scan.visceral_fat_unit.as_deref(),
+                    scan.bone_density,
+                    scan.t_score,
+                    scan.z_score,
+                    unit,
+                    scan.source.as_deref().unwrap_or("CSV"),
+                    scan.raw_filename.as_deref(),
+                    scan.notes.as_deref(),
+                ],
+            )
+            .map_err(|_| db_error())?;
+            saved_ids.push(conn.last_insert_rowid());
+        }
+        let _ = check_goal_events(&state, &conn, authed.id, Some(authed.id), None, None, true);
+    }
+    let conn = state.db.lock().await;
+    let all = list_dexa_scans_for(&conn, authed.id).map_err(|_| db_error())?;
+    let saved: Vec<DexaScanResponse> = all.into_iter().filter(|s| saved_ids.contains(&s.id)).collect();
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+async fn delete_my_dexa_scan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let changed = conn
+        .execute("DELETE FROM dexa_scans WHERE id = ?1 AND user_id = ?2", (id, authed.id))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if changed == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_client_dexa_scans(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+) -> Result<Json<Vec<DexaScanResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    Ok(Json(list_dexa_scans_for(&conn, client_id)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -20754,6 +21559,13 @@ pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Re
             patch(update_client_goal).delete(delete_client_goal),
         )
         .route("/api/me/goals", get(list_my_goals))
+        .route("/api/me/dexa/parse", post(parse_my_dexa_csv))
+        .route("/api/me/dexa/scans", get(list_my_dexa_scans).post(create_my_dexa_scans))
+        .route("/api/me/dexa/scans/{id}", delete(delete_my_dexa_scan))
+        .route(
+            "/api/workspaces/{id}/clients/{client_id}/dexa-scans",
+            get(list_client_dexa_scans),
+        )
         .route("/api/me/profile", get(get_my_profile).put(update_my_profile))
         .route("/api/workspaces/{id}/dashboard", get(workspace_dashboard))
         .route("/api/workspaces/{id}/reviews", get(workspace_reviews))

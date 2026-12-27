@@ -8873,3 +8873,195 @@ async fn health_endpoint_reports_ok_without_auth() {
     assert_eq!(body["status"], "ok");
     assert_eq!(body["db"], true);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn goals_support_ranges_pace_status_and_coach_tolerance() {
+    let s = TestServer::start().await;
+    let coach = create_user(&s, "Coach", "coach@example.com", "client").await;
+    let client = create_user(&s, "Client", "client@example.com", "client").await;
+    let ws = s
+        .post_as(coach, "/api/workspaces", json!({ "name": "Pace Studio", "kind": "coaching" }))
+        .await;
+    let ws_id = ws.json()["id"].as_i64().unwrap();
+    let inv = s
+        .post_as(coach, &format!("/api/workspaces/{ws_id}/clients"), json!({ "email": "client@example.com" }))
+        .await;
+    let member_id = inv.json()["id"].as_i64().unwrap();
+    s.post_as(client, &format!("/api/trainer-clients/{member_id}/accept"), json!({}))
+        .await
+        .assert_status(200);
+
+    let today = chrono::Local::now().date_naive();
+    let start = (today - chrono::Duration::days(10)).format("%Y-%m-%d").to_string();
+    let end = (today + chrono::Duration::days(10)).format("%Y-%m-%d").to_string();
+
+    s.post_as(
+        client,
+        "/api/me/metrics",
+        json!({ "recorded_on": today.format("%Y-%m-%d").to_string(), "weight": 180.0, "weight_unit": "lb" }),
+    )
+    .await
+    .assert_status(201);
+
+    // Range goal: start 190, target range 170-175, current 180 => decreasing progress 66.7%.
+    let created = s
+        .post_as(
+            coach,
+            &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+            json!({
+                "title": "Cut to 170-175 lb",
+                "metric_type": "body_weight",
+                "start_value": 190.0,
+                "range_low": 170.0,
+                "range_high": 175.0,
+                "unit": "lb",
+                "start_date": start,
+                "target_date": end,
+                "tolerance_percent": 10
+            }),
+        )
+        .await;
+    created.assert_status(201);
+    let goal = created.json();
+    let goal_id = goal["id"].as_i64().unwrap();
+    assert_eq!(goal["direction"], "decrease");
+    assert_eq!(goal["range_low"], 170.0);
+    assert_eq!(goal["range_high"], 175.0);
+    assert_eq!(goal["tolerance_percent"], 10.0);
+    assert_eq!(goal["current_value"], 180.0);
+    assert_eq!(goal["progress_percent"], 66.7);
+    assert_eq!(goal["remaining"], 5.0);
+    assert!(goal["expected_percent"].as_f64().unwrap() > 40.0);
+    assert_eq!(goal["pace_status"], "on_pace");
+
+    // Coach can override tolerance per goal.
+    let updated = s
+        .patch_as(
+            coach,
+            &format!("/api/workspaces/{ws_id}/clients/{client}/goals/{goal_id}"),
+            json!({ "tolerance_percent": 5 }),
+        )
+        .await;
+    updated.assert_status(200);
+    assert_eq!(updated.json()["tolerance_percent"], 5.0);
+    assert_eq!(updated.json()["pace_status"], "on_pace");
+
+    // Client's own goal list hides coach diagnostics (pace fields null).
+    let mine = s.get_as(client, "/api/me/goals").await.json();
+    let my_goal = mine.as_array().unwrap().iter().find(|g| g["id"] == goal_id).unwrap();
+    assert!(my_goal["pace_status"].is_null());
+    assert!(my_goal["expected_percent"].is_null());
+    assert!(my_goal["projected_date"].is_null());
+    assert_eq!(my_goal["progress_percent"], 66.7);
+    assert_eq!(my_goal["range_low"], 170.0);
+
+    // Past deadline + unmet => missed.
+    let missed_goal = s
+        .post_as(
+            coach,
+            &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+            json!({
+                "title": "Missed target",
+                "metric_type": "body_weight",
+                "start_value": 190.0,
+                "target_value": 160.0,
+                "unit": "lb",
+                "start_date": (today - chrono::Duration::days(20)).format("%Y-%m-%d").to_string(),
+                "target_date": (today - chrono::Duration::days(1)).format("%Y-%m-%d").to_string()
+            }),
+        )
+        .await;
+    missed_goal.assert_status(201);
+    assert_eq!(missed_goal.json()["pace_status"], "missed");
+
+    // Invalid range rejected.
+    s.post_as(
+        coach,
+        &format!("/api/workspaces/{ws_id}/clients/{client}/goals"),
+        json!({
+            "title": "Bad range",
+            "metric_type": "body_weight",
+            "start_value": 190.0,
+            "range_low": 175.0,
+            "range_high": 170.0,
+            "unit": "lb"
+        }),
+    )
+    .await
+    .assert_status(400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dexa_csv_parse_save_list_delete() {
+    let s = TestServer::start().await;
+    let cookie = s.cookie_for(1);
+
+    // Raw CSV parse (plain text body, not JSON).
+    let csv_body = "Date,Weight (lb),Body Fat %,Lean Mass (lb),Fat Mass (lb),VAT (cm2),Bone Density,T-Score\n2026-12-01,180,20.5,143.1,36.9,80,1.2,-0.5\n";
+    let mut stream = TcpStream::connect(s.addr).await.expect("connect");
+    let req = format!(
+        "POST /api/me/dexa/parse?name=hologic.csv HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: text/csv\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n{csv_body}",
+        s.addr,
+        csv_body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&raw[..split]);
+    assert!(head.starts_with("HTTP/1.1 200"), "head: {head}");
+    let mut payload = raw[split + 4..].to_vec();
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        payload = decode_chunked(&payload);
+    }
+    let parsed: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(parsed["scans"][0]["scan_date"], "2026-12-01");
+    assert_eq!(parsed["scans"][0]["weight"], 180.0);
+    assert_eq!(parsed["scans"][0]["body_fat_pct"], 20.5);
+    assert_eq!(parsed["scans"][0]["lean_mass"], 143.1);
+    assert_eq!(parsed["scans"][0]["visceral_fat"], 80.0);
+    assert_eq!(parsed["scans"][0]["t_score"], -0.5);
+    assert!(parsed["mapped_fields"].as_array().unwrap().iter().any(|f| f == "body_fat_pct"));
+
+    // Save the parsed draft (edited by user) and list it.
+    let created = s
+        .post(
+            "/api/me/dexa/scans",
+            json!({ "scans": [{
+                "scan_date": "2026-12-01",
+                "weight": 180.0,
+                "body_fat_pct": 20.5,
+                "lean_mass": 143.1,
+                "fat_mass": 36.9,
+                "visceral_fat": 80.0,
+                "visceral_fat_unit": "cm²",
+                "bone_density": 1.2,
+                "t_score": -0.5,
+                "mass_unit": "lb",
+                "source": "CSV",
+                "raw_filename": "hologic.csv"
+            }] }),
+        )
+        .await;
+    created.assert_status(201);
+    let scan = created.json();
+    let scan_id = scan[0]["id"].as_i64().unwrap();
+    assert_eq!(scan[0]["body_fat_pct"], 20.5);
+
+    let listed = s.get("/api/me/dexa/scans").await.json();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], scan_id);
+
+    // Invalid CSV rejected.
+    let bad = s
+        .post("/api/me/dexa/scans", json!({ "scans": [{ "scan_date": "2026-12-01" }] }))
+        .await;
+    bad.assert_status(400);
+
+    // Delete own scan.
+    request_with_cookie(s.addr, "DELETE", &format!("/api/me/dexa/scans/{scan_id}"), None, Some(&cookie))
+        .await
+        .assert_status(204);
+    let after = s.get("/api/me/dexa/scans").await.json();
+    assert_eq!(after.as_array().unwrap().len(), 0);
+}

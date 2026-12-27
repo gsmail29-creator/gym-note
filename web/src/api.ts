@@ -1413,6 +1413,10 @@ export type GoalMetricType =
   | "exercise_reps"
   | "body_weight"
   | "body_fat"
+  | "dexa_lean_mass"
+  | "dexa_fat_mass"
+  | "dexa_vat"
+  | "dexa_bone_density"
   | "custom";
 
 export interface ClientGoal {
@@ -1428,6 +1432,9 @@ export interface ClientGoal {
   rep_target: number | null;
   start_value: number | null;
   target_value: number | null;
+  range_low: number | null;
+  range_high: number | null;
+  tolerance_percent: number;
   unit: string | null;
   start_date: string | null;
   target_date: string | null;
@@ -1444,6 +1451,12 @@ export interface ClientGoal {
   days_left: number | null;
   overdue: boolean;
   at_risk: boolean;
+  direction: string;
+  expected_percent: number | null;
+  pace_status: string | null;
+  behind_percent: number | null;
+  projected_date: string | null;
+  projection_possible: boolean;
 }
 
 export function getGoalCurrent(
@@ -1479,6 +1492,9 @@ export function createClientGoal(
     rep_target?: number;
     start_value?: number;
     target_value?: number;
+    range_low?: number;
+    range_high?: number;
+    tolerance_percent?: number;
     unit?: string;
     start_date?: string;
     target_date?: string;
@@ -1496,7 +1512,11 @@ export function updateClientGoal(
     title: string;
     start_value: number;
     target_value: number;
+    range_low: number;
+    range_high: number;
+    tolerance_percent: number;
     unit: string;
+    start_date: string;
     target_date: string;
     status: "active" | "completed" | "abandoned" | "archived";
     notes: string;
@@ -2887,4 +2907,80 @@ export function reviewIntakeAssignment(
   return request<IntakeAssignmentDetail>("PATCH", `/api/intake/assignments/${assignmentId}/review`, {
     coach_note: coachNote,
   });
+}
+
+
+// ---------- DEXA scans ----------
+
+export interface DexaScanDraft {
+  scan_date: string | null;
+  weight: number | null;
+  body_fat_pct: number | null;
+  lean_mass: number | null;
+  fat_mass: number | null;
+  bmc: number | null;
+  visceral_fat: number | null;
+  visceral_fat_unit: string | null;
+  bone_density: number | null;
+  t_score: number | null;
+  z_score: number | null;
+  mass_unit: string | null;
+  source?: string | null;
+  raw_filename?: string | null;
+  notes?: string | null;
+}
+
+export interface DexaScan extends DexaScanDraft {
+  id: number;
+  scan_date: string;
+  mass_unit: string;
+  created_at: string;
+}
+
+export interface DexaParseResponse {
+  scans: DexaScanDraft[];
+  headers: string[];
+  mapped_fields: string[];
+}
+
+export async function parseDexaCsv(csvText: string, filename?: string): Promise<DexaParseResponse> {
+  const qs = filename ? "?name=" + encodeURIComponent(filename) : "";
+  let response: Response;
+  try {
+    response = await fetch("/api/me/dexa/parse" + qs, {
+      method: "POST",
+      headers: { "Content-Type": "text/csv" },
+      body: csvText,
+      credentials: "include",
+    });
+  } catch {
+    throw new ApiError("Could not reach the gym-note backend.", 0);
+  }
+  if (!response.ok) {
+    let message = `Request failed (${response.status})`;
+    try {
+      const data = await response.json();
+      if (data && typeof data.error === "string") message = data.error;
+    } catch {
+      // ignore
+    }
+    throw new ApiError(message, response.status);
+  }
+  return (await response.json()) as DexaParseResponse;
+}
+
+export function listMyDexaScans(): Promise<DexaScan[]> {
+  return request<DexaScan[]>("GET", "/api/me/dexa/scans");
+}
+
+export function createMyDexaScans(scans: DexaScanDraft[]): Promise<DexaScan[]> {
+  return request<DexaScan[]>("POST", "/api/me/dexa/scans", { scans });
+}
+
+export function deleteMyDexaScan(id: number): Promise<void> {
+  return request<void>("DELETE", "/api/me/dexa/scans/" + id);
+}
+
+export function listClientDexaScans(workspaceId: number, clientId: number): Promise<DexaScan[]> {
+  return request<DexaScan[]>("GET", `/api/workspaces/${workspaceId}/clients/${clientId}/dexa-scans`);
 }
