@@ -106,6 +106,16 @@ import {
   updateClientGoal,
   deleteClientGoal,
   listMyGoals,
+  getMyConsistency,
+  getClientConsistency,
+  type ConsistencyData,
+  listMyWeeklyCheckins,
+  saveMyWeeklyCheckin,
+  listClientWeeklyCheckins,
+  type WeeklyCheckin,
+  createMyGoal,
+  updateMyGoal,
+  deleteMyGoal,
   listMyMetrics,
   createMyMetric,
   parseDexaCsv,
@@ -251,7 +261,7 @@ import type {
 } from "./api";
 import { GOAL_LABELS, GOALS, MUSCLE_GROUPS } from "./api";
 
-const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const SESSION_IDLE_TIMEOUT_MS = 90 * 24 * 60 * 60 * 1000;
 const THEME_IDS: ThemeName[] = [
   "slate",
   "warm",
@@ -2418,7 +2428,7 @@ type Screen =
   | "invoice";
 
 type ReviewBack = "reviews" | "clients" | "client";
-type ClientTab = "overview" | "training" | "growth" | "notes" | "reports" | "billing";
+type ClientTab = "overview" | "training" | "goals" | "growth" | "notes" | "reports" | "billing";
 
 interface RouteState {
   screen: Screen;
@@ -2657,6 +2667,27 @@ function readClientTab(clientId: number): ClientTab {
     // ignore storage errors
   }
   return "overview";
+}
+
+function usePersistedTab<T extends string>(key: string, initial: T, valid: readonly T[]) {
+  const [tab, setTabState] = useState<T>(() => {
+    try {
+      const saved = localStorage.getItem(key);
+      if (saved !== null && (valid as readonly string[]).includes(saved)) return saved as T;
+    } catch {
+      // ignore storage errors
+    }
+    return initial;
+  });
+  const setTab = (next: T) => {
+    setTabState(next);
+    try {
+      localStorage.setItem(key, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+  return [tab, setTab] as const;
 }
 
 function NavIcon({ name }: { name: Screen }) {
@@ -2999,6 +3030,15 @@ function WorkoutApp({
   const [wizardOpen, setWizardOpen] = useState(false);
   const [presetTemplate, setPresetTemplate] = useState<WorkoutTemplate | null>(null);
   const [presetAssignmentId, setPresetAssignmentId] = useState<number | null>(null);
+  const [wizardClientId, setWizardClientId] = useState<number | null>(null);
+  const [wizardDate, setWizardDate] = useState<string>(() => todayIso());
+  const [wizardClientSessions, setWizardClientSessions] = useState<SessionSummary[]>([]);
+  const [clientTrainingRequest, setClientTrainingRequest] = useState<{
+    clientId: number;
+    date?: string;
+    sessionId?: number;
+    nonce: number;
+  } | null>(null);
   const [timerKick, setTimerKick] = useState(0);
 
   const [adminOpen, setAdminOpen] = useState(false);
@@ -3213,11 +3253,6 @@ function WorkoutApp({
     for (const entry of schedule) map.set(entry.day_of_week, entry);
     return map;
   }, [schedule]);
-
-  const plannedEntry = scheduleByDay.get(weekdayIndex(selectedDate)) ?? null;
-  const plannedTemplate = plannedEntry
-    ? templates.find((t) => t.id === plannedEntry.template_id) ?? null
-    : null;
 
   const sessionsByDate = useMemo(() => {
     const map = new Map<string, SessionSummary[]>();
@@ -3475,31 +3510,10 @@ function WorkoutApp({
     });
   }, [currentUser.id]);
 
-  const carouselTrackRef = useRef<HTMLDivElement | null>(null);
-  const swipeRef = useRef<{ x: number; y: number; axis: "h" | "v" | null } | null>(null);
-  const swipeBusyRef = useRef(false);
-
   function goToDay(date: string) {
     setSelectedDate(date);
     setSelectedId(null);
     setScreen("today");
-  }
-
-  function stepDay(delta: -1 | 1, animate = true) {
-    const track = carouselTrackRef.current;
-    if (!animate || !track || swipeBusyRef.current) {
-      goToDay(shiftIsoDate(selectedDate, delta));
-      return;
-    }
-    swipeBusyRef.current = true;
-    track.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)";
-    track.style.transform = delta < 0 ? "translate3d(100%, 0, 0)" : "translate3d(-100%, 0, 0)";
-    window.setTimeout(() => {
-      track.style.transition = "none";
-      track.style.transform = "translate3d(0%, 0, 0)";
-      goToDay(shiftIsoDate(selectedDate, delta));
-      swipeBusyRef.current = false;
-    }, 220);
   }
 
   function openSessionOnDay(s: SessionSummary) {
@@ -3509,9 +3523,39 @@ function WorkoutApp({
   }
 
   function openWizard(template: WorkoutTemplate | null, assignmentId: number | null = null) {
+    setWizardClientId(null);
     setPresetTemplate(template);
     setPresetAssignmentId(assignmentId);
     setWizardOpen(true);
+  }
+
+  function openWizardForClient(
+    clientId: number,
+    date: string = todayIso(),
+    template: WorkoutTemplate | null = null,
+    assignmentId: number | null = null,
+  ) {
+    setWizardClientId(clientId);
+    setWizardDate(date);
+    setPresetTemplate(template);
+    setPresetAssignmentId(assignmentId);
+    setWizardClientSessions([]);
+    setWizardOpen(true);
+    listSessions({ user_id: clientId })
+      .then((list) =>
+        setWizardClientSessions(
+          Array.isArray(list)
+            ? list.map((s) => ({ ...s, session_date: safeDate(s.session_date, s.created_at) }))
+            : [],
+        ),
+      )
+      .catch(() => {});
+  }
+
+  function openClientTraining(clientId: number, date?: string, sessionId?: number) {
+    setClientTrainingRequest({ clientId, date, sessionId, nonce: Date.now() });
+    setSelectedClientId(clientId);
+    setScreen("client");
   }
 
   async function handleDeleteSession(session: SessionSummary) {
@@ -3544,6 +3588,27 @@ function WorkoutApp({
     setScreen("today");
     void loadSessions(true);
     await loadDetail(safe.id);
+  }
+
+  async function handleClientSessionStarted(created: SessionSummary) {
+    const clientId = wizardClientId;
+    const safe = { ...created, session_date: safeDate(created.session_date, created.created_at) };
+    setWizardOpen(false);
+    setWizardClientId(null);
+    setWizardClientSessions([]);
+    setPresetTemplate(null);
+    setPresetAssignmentId(null);
+    if (clientId != null) {
+      setClientTrainingRequest({
+        clientId,
+        date: safe.session_date,
+        sessionId: created.id,
+        nonce: Date.now(),
+      });
+      setSelectedClientId(clientId);
+      setScreen("client");
+    }
+    void loadTrainerCalendar();
   }
 
   async function handleSessionStarted(created: SessionSummary) {
@@ -3581,8 +3646,8 @@ function WorkoutApp({
     onLoggedOut();
   }
 
-  // Idle session timeout: after 30 minutes without user interaction, sign out
-  // and invalidate the server session. Background sync does not count as activity.
+  // Long-lived session for phones/PWAs: only sign out after 90 days without
+  // user interaction. Background sync does not count as activity.
   useEffect(() => {
     let loggedOut = false;
     let last = Date.now();
@@ -3890,7 +3955,6 @@ function WorkoutApp({
   }, []);
 
   const today = todayIso();
-  const isToday = selectedDate === today;
   const showTimers =
     screen === "today" &&
     detail !== null &&
@@ -3966,7 +4030,6 @@ function WorkoutApp({
         { id: "intake", label: "Forms" },
         { id: "billing", label: "Billing" },
       ];
-  const selectedDateAssignments = myAssignments.filter((a) => assignmentMatchesDate(a, selectedDate));
   const activeProgramName =
     myAssignments.find(
       (a) => a.program_id != null && !a.completed_at && (a.scheduled_date ?? a.start_date ?? "") >= today,
@@ -4363,275 +4426,49 @@ function WorkoutApp({
 
 
           {screen === "today" && (
-            <div className="today-page-head">
-              <div className="today-page-title-wrap">
-                <h2 className="screen-title">{isToday ? "Today" : formatDayLong(selectedDate)}</h2>
-                {activeProgramName && (
-                  <span className="muted small">Following {activeProgramName}</span>
-                )}
-              </div>
-            </div>
+            <ClientTodayView
+              date={selectedDate}
+              onDateChange={goToDay}
+              currentUser={currentUser}
+              defaultUnit={defaultUnit}
+              warnMinutes={warnMinutes}
+              sessions={sessions}
+              sessionsLoading={sessionsLoading}
+              sessionsError={sessionsError}
+              onRetrySessions={() => void loadSessions()}
+              assignments={myAssignments}
+              activeProgramName={activeProgramName}
+              scheduleByDay={scheduleByDay}
+              templates={templates}
+              detailCache={detailCacheRef.current}
+              detail={detail}
+              activeId={activeId}
+              detailLoading={detailLoading}
+              detailError={detailError}
+              onRetryDetail={() => activeId !== null && void loadDetail(activeId)}
+              onSelectSession={setSelectedId}
+              onOpenWizard={(template, assignmentId) => openWizard(template, assignmentId ?? null)}
+              onDeleteSession={handleDeleteSession}
+              onFinishWorkout={(d) => {
+                setStopTimerKick((k) => k + 1);
+                setOvertimeAsk(false);
+                setPostSurveySession(d);
+              }}
+              overtimeAsk={overtimeAsk}
+              onDismissOvertime={() => {
+                if (detail) overtimeDismissedForRef.current = detail.id;
+                setOvertimeAsk(false);
+              }}
+              onBlockUpdated={replaceBlock}
+              onBlocksReordered={replaceBlocksOrder}
+              onSetUpdated={replaceSet}
+              onRefreshDetail={refreshDetail}
+              onSessionNotesSaved={handleSessionNotesSaved}
+              onMoved={handleSessionMoved}
+              activeBlockId={activeBlockId}
+              onActiveBlockChange={setActiveBlockId}
+            />
           )}
-
-          {screen === "today" && selectedDateAssignments.length > 0 && (
-            <div className="card assigned-today-card">
-              <h3 className="section-title">Assigned for {formatDayCompact(selectedDate)}</h3>
-              {selectedDateAssignments.map((a) => (
-                <div key={a.id} className="assigned-today-row">
-                  <div>
-                    <strong>{a.template_name}</strong>
-                    {a.completed_at && <span className="badge"> ✓ Completed</span>}
-                    {a.notes && <p className="muted small">{a.notes}</p>}
-                  </div>
-                  {a.template && !a.completed_at && (
-                    <button
-                      type="button"
-                      className="btn small primary"
-                      onClick={() => openWizard(a.template, a.id)}
-                    >
-                      Start assigned workout
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {screen === "today" && (() => {
-            const prevDate = shiftIsoDate(selectedDate, -1);
-            const nextDate = shiftIsoDate(selectedDate, 1);
-            return (
-              <div
-                className="day-carousel-viewport"
-                onTouchStart={(e) => {
-                  if (swipeBusyRef.current || e.touches.length !== 1) return;
-                  const tag = (e.target as HTMLElement).tagName;
-                  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-                  swipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, axis: null };
-                }}
-                onTouchMove={(e) => {
-                  const s = swipeRef.current;
-                  const track = carouselTrackRef.current;
-                  if (!s || !track || e.touches.length !== 1) return;
-                  const dx = e.touches[0].clientX - s.x;
-                  const dy = e.touches[0].clientY - s.y;
-                  if (s.axis === null) {
-                    if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
-                    s.axis = Math.abs(dx) > Math.abs(dy) * 1.2 ? "h" : "v";
-                  }
-                  if (s.axis === "h") {
-                    track.style.transition = "none";
-                    track.style.transform = `translate3d(${dx}px, 0, 0)`;
-                  }
-                }}
-                onTouchEnd={(e) => {
-                  const s = swipeRef.current;
-                  swipeRef.current = null;
-                  const track = carouselTrackRef.current;
-                  if (!s || s.axis !== "h" || e.changedTouches.length !== 1) return;
-                  const dx = e.changedTouches[0].clientX - s.x;
-                  if (dx < -55) {
-                    stepDay(1, true);
-                  } else if (dx > 55) {
-                    stepDay(-1, true);
-                  } else if (track) {
-                    track.style.transition = "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
-                    track.style.transform = "translate3d(0%, 0, 0)";
-                  }
-                }}
-                onTouchCancel={() => {
-                  swipeRef.current = null;
-                  const track = carouselTrackRef.current;
-                  if (track) {
-                    track.style.transition = "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
-                    track.style.transform = "translate3d(0%, 0, 0)";
-                  }
-                }}
-              >
-                <div ref={carouselTrackRef} className="day-carousel-track">
-                  <div className="day-carousel-panel" aria-hidden="true">
-                    <DayPeekPanel
-                      date={prevDate}
-                      sessions={sessionsByDate.get(prevDate) ?? []}
-                      detailCache={detailCacheRef.current}
-                      planned={scheduleByDay.get(weekdayIndex(prevDate)) ?? null}
-                      defaultUnit={defaultUnit}
-                      warnMinutes={warnMinutes}
-                    />
-                  </div>
-                  <section className="day-carousel-panel today-view">
-                    <div className="today-header">
-                      <div className="today-actions-left">
-                        {!isToday && selectedDate > today && (
-                          <button
-                            type="button"
-                            className="pill today-jump-pill"
-                            onClick={() => goToDay(today)}
-                            title="Jump back to today"
-                          >
-                            ← Today
-                          </button>
-                        )}
-                      </div>
-                      <div className="day-nav">
-                        <button
-                          type="button"
-                          className="btn icon day-step-btn"
-                          onClick={() => stepDay(-1)}
-                          aria-label="Previous day"
-                          title="Previous day"
-                        >
-                          ‹
-                        </button>
-                        <h2 className="day-title">{formatDayCompact(selectedDate)}</h2>
-                        <button
-                          type="button"
-                          className="btn icon day-step-btn"
-                          onClick={() => stepDay(1)}
-                          aria-label="Next day"
-                          title="Next day"
-                        >
-                          ›
-                        </button>
-                      </div>
-                      <div className="today-actions">
-                        {!isToday && selectedDate < today && (
-                          <button
-                            type="button"
-                            className="pill today-jump-pill"
-                            onClick={() => goToDay(today)}
-                            title="Jump back to today"
-                          >
-                            Today →
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-              {sessionsLoading && <p className="muted">Loading sessions…</p>}
-              {sessionsError !== null && <ErrorBox error={sessionsError} onRetry={() => void loadSessions()} />}
-
-              {daySessions.length > 1 && (
-                <div className="session-day-picker">
-                  <label className="small">
-                    <span className="muted small">Workout on this day</span>
-                    <select
-                      className="input"
-                      value={activeId ?? daySessions[0].id}
-                      onChange={(e) => setSelectedId(Number(e.target.value))}
-                      aria-label="Choose a workout on this day"
-                    >
-                      {daySessions.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.title}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  {(() => {
-                    const active = daySessions.find((s) => s.id === activeId) ?? daySessions[0];
-                    return <DeleteSessionButton session={active} onDelete={handleDeleteSession} compact />;
-                  })()}
-                </div>
-              )}
-
-              {!sessionsLoading && sessionsError === null && daySessions.length === 0 && (
-                <div className="card empty-day">
-                  {plannedEntry ? (
-                    <>
-                      <p className="empty-day-title">
-                        {isToday ? "Today's plan: " : "Planned: "}
-                        <strong>{plannedEntry.template_name}</strong>
-                      </p>
-                      <p className="muted small">
-                        {GOAL_LABELS[plannedEntry.goal] ?? plannedEntry.goal} · Scheduled for{" "}
-                        {WEEKDAY_NAMES[plannedEntry.day_of_week]}
-                      </p>
-                      <button
-                        type="button"
-                        className="btn primary"
-                        onClick={() => openWizard(plannedTemplate)}
-                      >
-                        {selectedDate > today ? "Plan" : "Start"} {plannedEntry.template_name}
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <p className="empty-day-title">
-                        {isToday ? "No workout logged today yet." : "No workout on this day."}
-                      </p>
-                      <button
-                        type="button"
-                        className="btn primary"
-                        onClick={() => openWizard(null)}
-                      >
-                        {selectedDate > today ? "+ Plan Session" : "+ Start Session"}
-                      </button>
-                    </>
-                  )}
-                </div>
-              )}
-
-              {detailLoading && activeId !== null && <p className="muted">Loading workout…</p>}
-              {detailError !== null && (
-                <ErrorBox error={detailError} onRetry={() => activeId !== null && void loadDetail(activeId)} />
-              )}
-              {detail && detail.id === activeId && !detailLoading && detailError === null && (
-                <SessionView
-                  detail={detail}
-                  defaultUnit={defaultUnit}
-                  warnMinutes={warnMinutes}
-                  overtimeAsk={overtimeAsk}
-                  onDismissOvertime={() => {
-                    overtimeDismissedForRef.current = detail.id;
-                    setOvertimeAsk(false);
-                  }}
-                  onFinishWorkout={() => {
-                    setStopTimerKick((k) => k + 1);
-                    setOvertimeAsk(false);
-                    setPostSurveySession(detail);
-                  }}
-                  onBlockUpdated={replaceBlock}
-                  onBlocksReordered={replaceBlocksOrder}
-                  onSetUpdated={replaceSet}
-                  onChanged={refreshDetail}
-                  onSessionNotesSaved={handleSessionNotesSaved}
-                  onMoved={handleSessionMoved}
-                  onDelete={handleDeleteSession}
-                  activeBlockId={activeBlockId}
-                  onActiveBlockChange={setActiveBlockId}
-                />
-              )}
-              {detail && detail.id === activeId && !detailLoading && detailError === null && (
-                <SessionFeedbackPanel sessionId={detail.id} currentUser={currentUser} />
-              )}
-
-              {!sessionsLoading && sessionsError === null && daySessions.length > 0 && (
-                <div className="add-another-session">
-                  <button
-                    type="button"
-                    className="btn small"
-                    onClick={() => openWizard(plannedTemplate)}
-                  >
-                    {selectedDate > today ? "+ Plan another session" : "+ Add another session"}
-                  </button>
-                </div>
-              )}
-                  </section>
-                  <div className="day-carousel-panel" aria-hidden="true">
-                    <DayPeekPanel
-                      date={nextDate}
-                      sessions={sessionsByDate.get(nextDate) ?? []}
-                      detailCache={detailCacheRef.current}
-                      planned={scheduleByDay.get(weekdayIndex(nextDate)) ?? null}
-                      defaultUnit={defaultUnit}
-                      warnMinutes={warnMinutes}
-                    />
-                  </div>
-                </div>
-              </div>
-            );
-          })()}
 
           {screen === "today" && detail && detail.id === activeId && !detailLoading && detailError === null && (
             <VoiceLogFab
@@ -4654,6 +4491,7 @@ function WorkoutApp({
               slots={trainerSlots}
               refreshTick={syncTick}
               onChanged={loadTrainerCalendar}
+              onStartClientSession={(clientId, date) => openClientTraining(clientId, date ?? todayIso())}
             />
           )}
 
@@ -4720,9 +4558,11 @@ function WorkoutApp({
                 setScreen("schedule");
               }}
               onOpenClient={(clientId) => {
+                setClientTrainingRequest(null);
                 setSelectedClientId(clientId);
                 setScreen("client");
               }}
+              onStartClientSession={(clientId, date) => openClientTraining(clientId, date ?? todayIso())}
             />
           )}
 
@@ -4758,6 +4598,7 @@ function WorkoutApp({
               trainerId={currentUser.id}
               workspaceId={activeWorkspace.id}
               onOpenClient={(c) => {
+                setClientTrainingRequest(null);
                 setSelectedClientId(c.id);
                 setScreen("client");
               }}
@@ -4769,13 +4610,19 @@ function WorkoutApp({
               trainerId={currentUser.id}
               workspaceId={activeWorkspace.id}
               clientId={selectedClientId}
+              currentUser={currentUser}
               defaultUnit={defaultUnit}
+              warnMinutes={warnMinutes}
+              trainingRequest={clientTrainingRequest}
               onBack={() => setScreen("clients")}
               onOpenReview={(sessionId) => {
                 setReviewSessionId(sessionId);
                 setReviewBackScreen("client");
                 setScreen("review");
               }}
+              onStartSession={(clientId, date, template, assignmentId) =>
+                openWizardForClient(clientId, date ?? todayIso(), template ?? null, assignmentId ?? null)
+              }
             />
           )}
 
@@ -4830,18 +4677,22 @@ function WorkoutApp({
 
       {wizardOpen && (
         <PreSessionWizard
-          date={selectedDate}
+          date={wizardClientId != null ? wizardDate : selectedDate}
           defaultUnit={defaultUnit}
-          userId={currentUser.id}
-          sessions={sessions}
+          userId={wizardClientId ?? currentUser.id}
+          sessions={wizardClientId != null ? wizardClientSessions : sessions}
+          createdBy={wizardClientId != null ? currentUser.id : undefined}
+          workspaceId={wizardClientId != null ? activeWorkspace?.id : undefined}
           presetTemplate={presetTemplate}
           assignmentId={presetAssignmentId}
           onCancel={() => {
             setWizardOpen(false);
+            setWizardClientId(null);
+            setWizardClientSessions([]);
             setPresetTemplate(null);
             setPresetAssignmentId(null);
           }}
-          onStarted={handleSessionStarted}
+          onStarted={wizardClientId != null ? handleClientSessionStarted : handleSessionStarted}
         />
       )}
 
@@ -5177,12 +5028,14 @@ function TrainerSlotCard({
   clients,
   timezone = "",
   onChanged,
+  onStartSession,
 }: {
   slot: TrainerSlot;
   trainerId: number;
   clients: RosterClient[];
   timezone?: string;
   onChanged: () => Promise<void>;
+  onStartSession?: (clientId: number, date: string) => void;
 }) {
   const [clientId, setClientId] = useState<number | "">("");
   const [error, setError] = useState<unknown>(null);
@@ -5385,6 +5238,16 @@ function TrainerSlotCard({
                       </button>
                     </>
                   )}
+                  {b.status === "confirmed" && onStartSession && (
+                    <button
+                      type="button"
+                      className="btn small primary"
+                      disabled={busy}
+                      onClick={() => onStartSession(b.client_id, slot.starts_at.slice(0, 10))}
+                    >
+                      Open session
+                    </button>
+                  )}
                   {(b.status === "confirmed" || b.status === "cancel_requested") && (
                     <button
                       type="button"
@@ -5466,6 +5329,7 @@ function TrainerCalendarScreen({
   slots,
   refreshTick,
   onChanged,
+  onStartClientSession,
 }: {
   trainerId: number;
   timezone: string;
@@ -5475,6 +5339,7 @@ function TrainerCalendarScreen({
   slots: TrainerSlot[];
   refreshTick?: number;
   onChanged: () => Promise<void>;
+  onStartClientSession: (clientId: number, date?: string) => void;
 }) {
   const [clients, setClients] = useState<RosterClient[]>([]);
   const [error, setError] = useState<unknown>(null);
@@ -6158,6 +6023,10 @@ function TrainerCalendarScreen({
               clients={clients}
               timezone={timezone}
               onChanged={onChanged}
+              onStartSession={(clientId, date) => {
+                setSlotModalId(null);
+                onStartClientSession(clientId, date);
+              }}
             />
           </div>
         </div>
@@ -7178,6 +7047,7 @@ function TrainerDashboardScreen({
   onOpenClients,
   onOpenCalendar,
   onOpenClient,
+  onStartClientSession,
 }: {
   workspaceId: number;
   currentUser: User;
@@ -7185,6 +7055,7 @@ function TrainerDashboardScreen({
   onOpenClients: () => void;
   onOpenCalendar: (date?: string) => void;
   onOpenClient: (clientId: number) => void;
+  onStartClientSession: (clientId: number, date?: string) => void;
 }) {
   const [data, setData] = useState<WorkspaceDashboard | null>(null);
   const [loading, setLoading] = useState(true);
@@ -7349,13 +7220,19 @@ function TrainerDashboardScreen({
                           {isPending ? "Awaiting approval" : "Confirmed"}
                         </span>
                       </span>
-                      {isPending && (
+                      {isPending ? (
                         <span className="coach-link-actions">
                           <button type="button" className="btn small primary" disabled={busyBooking === b.booking_id} onClick={() => void actOnBooking(b.booking_id, "approve")}>
                             Approve
                           </button>
                           <button type="button" className="btn small" disabled={busyBooking === b.booking_id} onClick={() => void actOnBooking(b.booking_id, "decline")}>
                             Decline
+                          </button>
+                        </span>
+                      ) : (
+                        <span className="coach-link-actions">
+                          <button type="button" className="btn small primary" onClick={() => onStartClientSession(b.client_id, b.starts_at.slice(0, 10))}>
+                            Open session
                           </button>
                         </span>
                       )}
@@ -7576,6 +7453,7 @@ function TrainerReviewScreen({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [editsEnabled, setEditsEnabled] = useState(false);
+  const [postSurveySession, setPostSurveySession] = useState<SessionDetail | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -7601,6 +7479,7 @@ function TrainerReviewScreen({
         if (cancelled) return;
         const safe = normalizeDetail(session);
         setDetail(safe);
+        setEditsEnabled(safe.finished_at === null);
         const client = roster.find((r) => r.id === safe.user_id);
         setClientName(client?.name ?? "Client");
         const goalRows = await listClientGoals(workspaceId, safe.user_id).catch(() => []);
@@ -7618,6 +7497,7 @@ function TrainerReviewScreen({
 
   const reviewable =
     !!detail && detail.finished_at !== null && detail.session_date <= todayIso();
+  const live = !!detail && detail.finished_at === null;
 
   return (
     <section className="screen trainer-review-screen">
@@ -7626,7 +7506,7 @@ function TrainerReviewScreen({
           {backLabel}
         </button>
         <div className="trainer-client-head-info">
-          <h2 className="screen-title">Session review</h2>
+          <h2 className="screen-title">{live ? "Client session" : "Session review"}</h2>
           {detail && (
             <p className="muted small">
               {clientName} · {formatDayLong(detail.session_date)} · {detail.title}
@@ -7670,7 +7550,7 @@ function TrainerReviewScreen({
             warnMinutes={warnMinutes}
             overtimeAsk={false}
             onDismissOvertime={() => {}}
-            onFinishWorkout={() => {}}
+            onFinishWorkout={() => setPostSurveySession(detail)}
             onBlockUpdated={(block) =>
               setDetail((d) =>
                 d ? { ...d, blocks: (d.blocks ?? []).map((b) => (b.id === block.id ? { ...b, ...block } : b)) } : d,
@@ -7695,11 +7575,26 @@ function TrainerReviewScreen({
             onMoved={async () => {
               await refresh();
             }}
-            onDelete={async () => {}}
+            onDelete={async (s) => {
+              if (!window.confirm(`Delete session "${s.title}"?`)) return;
+              await deleteSession(s.id);
+              onBack();
+            }}
             readOnly={!editsEnabled}
-            reviewMode
+            reviewMode={!live}
           />
         </>
+      )}
+      {postSurveySession && (
+        <PostWorkoutModal
+          session={postSurveySession}
+          initialElapsedSec={0}
+          onClose={() => setPostSurveySession(null)}
+          onSaved={async () => {
+            await refresh();
+            setEditsEnabled(false);
+          }}
+        />
       )}
     </section>
   );
@@ -7712,8 +7607,35 @@ function RowMenu({
   children: React.ReactNode;
   label?: string;
 }) {
+  const ref = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (el.open && !el.contains(e.target as Node)) el.open = false;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && el.open) {
+        el.open = false;
+        const summary = el.querySelector("summary") as HTMLElement | null;
+        summary?.focus();
+      }
+    };
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (el.open && target?.closest(".row-menu-item")) el.open = false;
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    el.addEventListener("click", onClick);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+      el.removeEventListener("click", onClick);
+    };
+  }, []);
   return (
-    <details className="row-menu">
+    <details className="row-menu" ref={ref}>
       <summary className="btn small row-menu-btn" aria-label={label} title={label}>
         ⋯
       </summary>
@@ -8134,23 +8056,245 @@ function ClientSchedulePanel({
   );
 }
 
+function TrainerClientSessionPanel({
+  clientId,
+  currentUser,
+  defaultUnit,
+  warnMinutes,
+  sessions,
+  assignments,
+  templates,
+  focus,
+  onStartSession,
+  onChanged,
+}: {
+  clientId: number;
+  currentUser: User;
+  defaultUnit: WeightUnit;
+  warnMinutes: number;
+  sessions: SessionSummary[];
+  assignments: Assignment[];
+  templates: WorkoutTemplate[];
+  focus: { date?: string; sessionId?: number; nonce: number } | null;
+  onStartSession: (
+    clientId: number,
+    date?: string,
+    template?: WorkoutTemplate | null,
+    assignmentId?: number | null,
+  ) => void;
+  onChanged: () => Promise<void>;
+}) {
+  const [selectedDate, setSelectedDate] = useState(focus?.date ?? todayIso());
+  const [selectedSessionId, setSelectedSessionId] = useState<number | null>(
+    focus?.sessionId ?? null,
+  );
+  const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<unknown>(null);
+  const [postSurveySession, setPostSurveySession] = useState<SessionDetail | null>(null);
+  const detailCacheRef = useRef<Map<number, SessionDetail>>(new Map());
+  const emptyScheduleByDay = useMemo(() => new Map<number, TemplateScheduleEntry>(), []);
+
+  useEffect(() => {
+    if (!focus) return;
+    if (focus.sessionId != null) {
+      setSelectedSessionId(focus.sessionId);
+      if (focus.date) setSelectedDate(focus.date);
+    } else if (focus.date) {
+      setSelectedDate(focus.date);
+      setSelectedSessionId(null);
+    }
+  }, [focus]);
+
+  useEffect(() => {
+    if (focus?.sessionId == null) return;
+    const s = sessions.find((x) => x.id === focus.sessionId);
+    if (s) setSelectedDate(s.session_date);
+  }, [sessions, focus?.sessionId]);
+
+  const daySessions = sessions
+    .filter((s) => s.session_date === selectedDate)
+    .sort((a, b) => a.id - b.id);
+  const activeId = selectedSessionId ?? daySessions[0]?.id ?? null;
+
+  const loadDetail = useCallback(async (id: number) => {
+    setDetailLoading(true);
+    setDetailError(null);
+    try {
+      const safe = normalizeDetail(await getSession(id));
+      detailCacheRef.current.set(safe.id, safe);
+      setDetail(safe);
+    } catch (err) {
+      setDetailError(err);
+    } finally {
+      setDetailLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeId == null) {
+      setDetail(null);
+      setDetailError(null);
+      setDetailLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setDetailLoading(true);
+    setDetailError(null);
+    getSession(activeId)
+      .then((s) => {
+        if (cancelled) return;
+        const safe = normalizeDetail(s);
+        detailCacheRef.current.set(safe.id, safe);
+        setDetail(safe);
+      })
+      .catch((err) => {
+        if (!cancelled) setDetailError(err);
+      })
+      .finally(() => {
+        if (!cancelled) setDetailLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeId]);
+
+  const refresh = useCallback(async () => {
+    if (activeId == null) return;
+    try {
+      const safe = normalizeDetail(await getSession(activeId));
+      detailCacheRef.current.set(safe.id, safe);
+      setDetail(safe);
+      setDetailError(null);
+    } catch (err) {
+      setDetailError(err);
+    }
+  }, [activeId]);
+
+  return (
+    <>
+      <ClientTodayView
+        date={selectedDate}
+        onDateChange={(next) => {
+          setSelectedSessionId(null);
+          setSelectedDate(next);
+        }}
+        currentUser={currentUser}
+        defaultUnit={defaultUnit}
+        warnMinutes={warnMinutes}
+        sessions={sessions}
+        sessionsLoading={false}
+        sessionsError={null}
+        onRetrySessions={() => {}}
+        assignments={assignments}
+        scheduleByDay={emptyScheduleByDay}
+        templates={templates}
+        detailCache={detailCacheRef.current}
+        detail={detail}
+        activeId={activeId}
+        detailLoading={detailLoading}
+        detailError={detailError}
+        onRetryDetail={() => {
+          if (activeId != null) void loadDetail(activeId);
+        }}
+        onSelectSession={setSelectedSessionId}
+        onOpenWizard={(template, assignmentId) =>
+          onStartSession(clientId, selectedDate, template ?? null, assignmentId ?? null)
+        }
+        onDeleteSession={async (s) => {
+          await deleteSession(s.id);
+          setSelectedSessionId(null);
+          setDetail(null);
+          await onChanged();
+        }}
+        onFinishWorkout={(d) => setPostSurveySession(d)}
+        overtimeAsk={false}
+        onDismissOvertime={() => {}}
+        onBlockUpdated={(block) => {
+          setDetail((d) =>
+            d
+              ? {
+                  ...d,
+                  blocks: (d.blocks ?? []).map((b) => (b.id === block.id ? { ...b, ...block } : b)),
+                }
+              : d,
+          );
+        }}
+        onBlocksReordered={(blocks) => setDetail((d) => (d ? { ...d, blocks } : d))}
+        onSetUpdated={(set) =>
+          setDetail((d) =>
+            d
+              ? {
+                  ...d,
+                  blocks: (d.blocks ?? []).map((b) => ({
+                    ...b,
+                    sets: (b.sets ?? []).map((s) => (s.id === set.id ? { ...s, ...set } : s)),
+                  })),
+                }
+              : d,
+          )
+        }
+        onRefreshDetail={refresh}
+        onSessionNotesSaved={(id, notes) =>
+          setDetail((d) => (d && d.id === id ? { ...d, notes } : d))
+        }
+        onMoved={async (moved) => {
+          setSelectedDate(moved.session_date);
+          await refresh();
+          await onChanged();
+        }}
+        canReviewFeedback
+      />
+      {postSurveySession && (
+        <PostWorkoutModal
+          session={postSurveySession}
+          initialElapsedSec={0}
+          onClose={() => setPostSurveySession(null)}
+          onSaved={async () => {
+            await refresh();
+            await onChanged();
+          }}
+        />
+      )}
+    </>
+  );
+}
+
 function TrainerClientScreen({
   trainerId,
   workspaceId,
   clientId,
+  currentUser,
   defaultUnit,
+  warnMinutes,
+  trainingRequest,
   onBack,
   onOpenReview,
+  onStartSession,
 }: {
   trainerId: number;
   workspaceId: number;
   clientId: number;
+  currentUser: User;
   defaultUnit: WeightUnit;
+  warnMinutes: number;
+  trainingRequest: { clientId: number; date?: string; sessionId?: number; nonce: number } | null;
   onBack: () => void;
   onOpenReview: (sessionId: number) => void;
+  onStartSession: (
+    clientId: number,
+    date?: string,
+    template?: WorkoutTemplate | null,
+    assignmentId?: number | null,
+  ) => void;
 }) {
   const [client, setClient] = useState<RosterClient | null>(null);
   const [tab, setTab] = useState<ClientTab>(() => readClientTab(clientId));
+  const [trainingFocus, setTrainingFocus] = useState<{
+    date?: string;
+    sessionId?: number;
+    nonce: number;
+  } | null>(null);
   useEffect(() => {
     setTab(readClientTab(clientId));
   }, [clientId]);
@@ -8203,6 +8347,17 @@ function TrainerClientScreen({
     void loadClient();
   }, [loadClient]);
 
+  useEffect(() => {
+    if (!trainingRequest || trainingRequest.clientId !== clientId) return;
+    setTab("training");
+    setTrainingFocus({
+      date: trainingRequest.date,
+      sessionId: trainingRequest.sessionId,
+      nonce: trainingRequest.nonce,
+    });
+    void loadClient();
+  }, [trainingRequest, clientId, loadClient]);
+
   const ordered = [...sessions].sort((a, b) =>
     a.session_date === b.session_date ? b.id - a.id : a.session_date < b.session_date ? 1 : -1,
   );
@@ -8217,27 +8372,6 @@ function TrainerClientScreen({
           <h2 className="screen-title">{client?.name ?? "Client"}</h2>
           {client && <p className="muted small">{client.email}</p>}
         </div>
-        {client && (
-          <span className="coach-link-actions">
-            <span className={"badge" + (client.status === "ended" ? " muted-badge" : "")}>
-              {client.status === "active" ? "Current client" : client.status === "ended" ? "Past client" : client.status}
-            </span>
-            {client.status === "active" && (
-              <RowMenu label="Client actions">
-                <button
-                  type="button"
-                  className="row-menu-item danger"
-                  onClick={() => {
-                    if (!window.confirm("End coaching access for " + client.name + "?")) return;
-                    void respondCoachLink(client.relationship_id, "end").then(() => onBack());
-                  }}
-                >
-                  End coaching
-                </button>
-              </RowMenu>
-            )}
-          </span>
-        )}
       </div>
       {error !== null && <p className="error-text">{errorMessage(error)}</p>}
       {loading && <p className="muted">Loading client…</p>}
@@ -8245,6 +8379,7 @@ function TrainerClientScreen({
         {([
           ["overview", "Overview"],
           ["training", "Training"],
+          ["goals", "Goals"],
           ["growth", "Growth"],
           ["notes", "Notes"],
           ["reports", "Reports"],
@@ -8269,9 +8404,7 @@ function TrainerClientScreen({
           workspaceId={workspaceId}
           clientId={clientId}
           client={client}
-          defaultUnit={defaultUnit}
           sessions={ordered}
-          assignments={assignments}
           onOpenReview={onOpenReview}
           onChanged={loadClient}
         />
@@ -8279,26 +8412,46 @@ function TrainerClientScreen({
 
       {tab === "training" && (
         <>
-          <div className="card">
-            <h3 className="section-title">Session history</h3>
-            <ul className="history-list trainer-session-list">
-              {ordered.length === 0 && <li className="muted">No sessions logged yet.</li>}
-              {ordered.map((s) => (
-                <li key={s.id}>
-                  <button type="button" className="history-item" onClick={() => onOpenReview(s.id)}>
-                    <span>
-                      <strong>{s.title}</strong>
-                      <span className="muted small"> · {formatDayLong(s.session_date)}</span>
-                    </span>
-                    <span className="coach-link-actions">
-                      {sessionStatusBadge(s)}
-                      <span className="muted small">→</span>
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </div>
+          <TrainerClientSessionPanel
+            clientId={clientId}
+            currentUser={currentUser}
+            defaultUnit={defaultUnit}
+            warnMinutes={warnMinutes}
+            sessions={sessions}
+            assignments={assignments}
+            templates={templates}
+            focus={trainingFocus}
+            onStartSession={onStartSession}
+            onChanged={loadClient}
+          />
+          {client?.status === "active" && (
+            <div className="card dashboard-card">
+              <div className="dashboard-card-head">
+                <h3 className="section-title">Coaching access</h3>
+              </div>
+              <button
+                type="button"
+                className="btn small danger-outline"
+                onClick={() => {
+                  if (!window.confirm("End coaching access for " + client.name + "?")) return;
+                  void respondCoachLink(client.relationship_id, "end").then(() => onBack());
+                }}
+              >
+                End coaching
+              </button>
+            </div>
+          )}
+        </>
+      )}
+
+      {tab === "goals" && (
+        <>
+          <ClientGoalsPanel
+            workspaceId={workspaceId}
+            clientId={clientId}
+            defaultUnit={defaultUnit}
+            onChanged={loadClient}
+          />
           <ClientProgramPanel
             workspaceId={workspaceId}
             clientId={clientId}
@@ -8326,74 +8479,21 @@ function TrainerClientScreen({
   );
 }
 
-function ClientOverviewPanel({
-  trainerId,
+function ClientGoalsPanel({
   workspaceId,
   clientId,
-  client,
   defaultUnit,
-  sessions,
-  assignments,
-  onOpenReview,
   onChanged,
 }: {
-  trainerId: number;
   workspaceId: number;
   clientId: number;
-  client: RosterClient | null;
   defaultUnit: WeightUnit;
-  sessions: SessionSummary[];
-  assignments: Assignment[];
-  onOpenReview: (sessionId: number) => void;
   onChanged: () => Promise<void>;
 }) {
-  const [profile, setProfile] = useState<ClientProfile | null>(null);
-  const [editing, setEditing] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<unknown>(null);
-  const profileDraftKey = `gymnote:draft:client-profile:v1:${workspaceId}:${clientId}`;
-  const [form, setForm] = useDraftState(profileDraftKey, {
-    phone: "",
-    date_of_birth: "",
-    address: "",
-    emergency_contact_name: "",
-    emergency_contact_phone: "",
-    tags: "",
-  });
-
-  const loadProfile = useCallback(async () => {
-    try {
-      const p = await getClientProfile(workspaceId, clientId);
-      setProfile(p);
-      let hasDraft = false;
-      try {
-        hasDraft = localStorage.getItem(profileDraftKey) !== null;
-      } catch {
-        hasDraft = false;
-      }
-      if (!hasDraft) {
-        setForm({
-          phone: p.phone ?? "",
-          date_of_birth: p.date_of_birth ?? "",
-          address: p.address ?? "",
-          emergency_contact_name: p.emergency_contact_name ?? "",
-          emergency_contact_phone: p.emergency_contact_phone ?? "",
-          tags: p.tags ?? "",
-        });
-      }
-      setError(null);
-    } catch (err) {
-      setError(err);
-    }
-  }, [workspaceId, clientId]);
-
-  useEffect(() => {
-    void loadProfile();
-  }, [loadProfile]);
-
   const [goals, setGoals] = useState<ClientGoal[]>([]);
   const [goalsError, setGoalsError] = useState<unknown>(null);
   const [showGoalForm, setShowGoalForm] = useState(false);
+  const [editingGoalId, setEditingGoalId] = useState<number | null>(null);
   const [goalBusy, setGoalBusy] = useState(false);
   const [exercises, setExercises] = useState<Exercise[]>([]);
   const [goalForm, setGoalForm] = useDraftState(
@@ -8404,6 +8504,7 @@ function ClientOverviewPanel({
       exercise_id: "",
       rep_target: "",
       start_value: "",
+      start_date: "",
       target_value: "",
       range_low: "",
       range_high: "",
@@ -8536,6 +8637,56 @@ function ClientOverviewPanel({
     }
   }
 
+  function startEditGoal(g: ClientGoal) {
+    setEditingGoalId(g.id);
+    setShowGoalForm(true);
+    setGoalForm({
+      title: g.title,
+      metric_type: g.metric_type,
+      exercise_id: g.exercise_id !== null ? String(g.exercise_id) : "",
+      rep_target: g.rep_target !== null ? String(g.rep_target) : "",
+      start_value: g.start_value !== null ? String(g.start_value) : "",
+      start_date: g.start_date ?? "",
+      target_value: g.target_value !== null ? String(g.target_value) : "",
+      range_low: g.range_low !== null ? String(g.range_low) : "",
+      range_high: g.range_high !== null ? String(g.range_high) : "",
+      tolerance_percent: String(g.tolerance_percent ?? 10),
+      unit: g.unit ?? (defaultUnit as string),
+      target_mode: "custom",
+      target_n: "1",
+      target_unit: "months",
+      target_date: g.target_date ?? "",
+      notes: g.notes ?? "",
+    });
+    setGoalCurrent(undefined);
+    setBaselineMsg(null);
+    setGoalsError(null);
+  }
+
+  function resetGoalForm() {
+    setShowGoalForm(false);
+    setEditingGoalId(null);
+    setGoalForm({
+      title: "",
+      metric_type: "exercise_e1rm",
+      exercise_id: "",
+      rep_target: "",
+      start_value: "",
+      start_date: "",
+      target_value: "",
+      range_low: "",
+      range_high: "",
+      tolerance_percent: "10",
+      unit: defaultUnit,
+      target_mode: "relative",
+      target_n: "1",
+      target_unit: "months",
+      target_date: "",
+      notes: "",
+    });
+    setBaselineMsg(null);
+  }
+
   async function addGoal(e: FormEvent) {
     e.preventDefault();
     if (!goalForm.title.trim()) return;
@@ -8554,49 +8705,49 @@ function ClientOverviewPanel({
     setGoalsError(null);
     try {
       const ex = exercises.find((x) => x.id === Number(goalForm.exercise_id));
-      await createClientGoal(workspaceId, clientId, {
-        title: goalForm.title.trim(),
-        category: metricMeta?.exercise
-          ? "strength"
-          : goalForm.metric_type.startsWith("body") || goalForm.metric_type.startsWith("dexa")
-            ? "body"
-            : "custom",
-        metric_type: goalForm.metric_type as ClientGoal["metric_type"],
-        exercise_id: metricMeta?.exercise && ex ? ex.id : undefined,
-        exercise_name: metricMeta?.exercise && ex ? ex.name : undefined,
-        rep_target:
-          metricMeta?.needsReps && goalForm.rep_target ? Number(goalForm.rep_target) : undefined,
-        start_value:
-          goalCurrent === null && goalForm.start_value !== ""
-            ? Number(goalForm.start_value)
-            : undefined,
-        target_value: goalForm.target_value !== "" ? Number(goalForm.target_value) : undefined,
-        range_low: hasRange ? Number(goalForm.range_low) : undefined,
-        range_high: hasRange ? Number(goalForm.range_high) : undefined,
-        tolerance_percent: goalForm.tolerance_percent !== "" ? Number(goalForm.tolerance_percent) : undefined,
-        unit: goalForm.unit || undefined,
-        target_date: targetDate,
-        notes: goalForm.notes.trim() || undefined,
-      });
-      setShowGoalForm(false);
-      setGoalForm({
-        title: "",
-        metric_type: "exercise_e1rm",
-        exercise_id: "",
-        rep_target: "",
-        start_value: "",
-        target_value: "",
-        range_low: "",
-        range_high: "",
-        tolerance_percent: "10",
-        unit: defaultUnit,
-        target_mode: "relative",
-        target_n: "1",
-        target_unit: "months",
-        target_date: "",
-        notes: "",
-      });
-      setBaselineMsg(null);
+      if (editingGoalId !== null) {
+        await updateClientGoal(workspaceId, clientId, editingGoalId, {
+          title: goalForm.title.trim(),
+          start_value: goalForm.start_value !== "" ? Number(goalForm.start_value) : undefined,
+          start_date: goalForm.start_date || undefined,
+          target_value: goalForm.target_value !== "" ? Number(goalForm.target_value) : undefined,
+          range_low: hasRange ? Number(goalForm.range_low) : undefined,
+          range_high: hasRange ? Number(goalForm.range_high) : undefined,
+          tolerance_percent:
+            goalForm.tolerance_percent !== "" ? Number(goalForm.tolerance_percent) : undefined,
+          unit: goalForm.unit || undefined,
+          target_date: targetDate,
+          notes: goalForm.notes.trim() || undefined,
+        });
+        resetGoalForm();
+      } else {
+        await createClientGoal(workspaceId, clientId, {
+          title: goalForm.title.trim(),
+          category: metricMeta?.exercise
+            ? "strength"
+            : goalForm.metric_type.startsWith("body") || goalForm.metric_type.startsWith("dexa")
+              ? "body"
+              : "custom",
+          metric_type: goalForm.metric_type as ClientGoal["metric_type"],
+          exercise_id: metricMeta?.exercise && ex ? ex.id : undefined,
+          exercise_name: metricMeta?.exercise && ex ? ex.name : undefined,
+          rep_target:
+            metricMeta?.needsReps && goalForm.rep_target ? Number(goalForm.rep_target) : undefined,
+          start_value:
+            (goalCurrent === null || editingGoalId !== null) && goalForm.start_value !== ""
+              ? Number(goalForm.start_value)
+              : undefined,
+          start_date: goalForm.start_date || undefined,
+          target_value: goalForm.target_value !== "" ? Number(goalForm.target_value) : undefined,
+          range_low: hasRange ? Number(goalForm.range_low) : undefined,
+          range_high: hasRange ? Number(goalForm.range_high) : undefined,
+          tolerance_percent: goalForm.tolerance_percent !== "" ? Number(goalForm.tolerance_percent) : undefined,
+          unit: goalForm.unit || undefined,
+          target_date: targetDate,
+          notes: goalForm.notes.trim() || undefined,
+        });
+        resetGoalForm();
+      }
       await loadGoals();
       await onChanged();
     } catch (err) {
@@ -8634,98 +8785,22 @@ function ClientOverviewPanel({
     }
   }
 
-  async function save(e: FormEvent) {
-    e.preventDefault();
-    setSaving(true);
-    setError(null);
-    try {
-      const p = await updateClientProfile(workspaceId, clientId, form);
-      setProfile(p);
-      setEditing(false);
-      await onChanged();
-    } catch (err) {
-      setError(err);
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  const today = todayIso();
-  const upcoming = assignments
-    .filter((a) => (a.scheduled_date ? a.scheduled_date >= today : Boolean(a.end_date && a.end_date >= today)))
-    .sort((a, b) => (a.scheduled_date ?? "").localeCompare(b.scheduled_date ?? ""));
-  const tags = (profile?.tags ?? "").split(",").map((t) => t.trim()).filter(Boolean);
 
   return (
-    <div className="client-overview-panel">
-      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
-      <div className="stats-grid">
-        <div className="card stat">
-          <span className="stat-value">{client?.sessions_this_week ?? 0}</span>
-          <span className="muted small">Sessions this week</span>
-        </div>
-        <div className="card stat">
-          <span className="stat-value">{client?.total_sessions ?? sessions.length}</span>
-          <span className="muted small">Total sessions</span>
-        </div>
-        <div className="card stat">
-          <span className="stat-value">{client?.unreviewed_sessions ?? 0}</span>
-          <span className="muted small">Needs review</span>
-        </div>
-        <div className="card stat">
-          <span className="stat-value">
-            {client?.last_session_date ? formatShortDate(client.last_session_date) : "—"}
-          </span>
-          <span className="muted small">Last workout</span>
-        </div>
-      </div>
-
-      <div className="card dashboard-card">
-        <div className="dashboard-card-head">
-          <h3 className="section-title">Personal details</h3>
-          <button type="button" className="btn small primary" onClick={() => setEditing((v) => !v)}>
-            {editing ? "Cancel" : "Edit details"}
-          </button>
-        </div>
-        {profile && !editing && (
-          <div className="profile-details-grid">
-            <span><span className="muted small">Email</span><br />{profile.email}</span>
-            <span><span className="muted small">Phone</span><br />{profile.phone || "—"}</span>
-            <span><span className="muted small">Joined</span><br />{formatShortDate(profile.joined_at.slice(0, 10))}</span>
-            <span><span className="muted small">Date of birth</span><br />{profile.date_of_birth || "—"}</span>
-            <span><span className="muted small">Address</span><br />{profile.address || "—"}</span>
-            <span>
-              <span className="muted small">Emergency contact</span><br />
-              {profile.emergency_contact_name || "—"}
-              {profile.emergency_contact_phone ? ` · ${profile.emergency_contact_phone}` : ""}
-            </span>
-            <span className="profile-wide">
-              <span className="muted small">Tags</span>
-              <span className="profile-tag-list">
-                {tags.length > 0 ? tags.map((t) => <span className="badge tag-badge" key={t} style={tagStyle(t)}>{t}</span>) : "—"}
-              </span>
-            </span>
-          </div>
-        )}
-        {editing && (
-          <form className="client-profile-form" onSubmit={(e) => void save(e)}>
-            <label className="small">Phone<input className="input" type="tel" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></label>
-            <label className="small">Date of birth<input className="input" type="date" value={form.date_of_birth} onChange={(e) => setForm({ ...form, date_of_birth: e.target.value })} /></label>
-            <label className="small">Address<input className="input" value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} /></label>
-            <label className="small">Emergency contact name<input className="input" value={form.emergency_contact_name} onChange={(e) => setForm({ ...form, emergency_contact_name: e.target.value })} /></label>
-            <label className="small">Emergency contact phone<input className="input" value={form.emergency_contact_phone} onChange={(e) => setForm({ ...form, emergency_contact_phone: e.target.value })} /></label>
-            <label className="small profile-wide">Tags (comma-separated)<input className="input" placeholder="e.g. strength, morning, beginner" value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} /></label>
-            <button type="submit" className="btn primary" disabled={saving}>{saving ? "Saving…" : "Save details"}</button>
-          </form>
-        )}
-      </div>
-
-      <ClientSchedulePanel trainerId={trainerId} clientId={clientId} />
-
       <div className="card dashboard-card">
         <div className="dashboard-card-head">
           <h3 className="section-title">Goals</h3>
-          <button type="button" className="btn small primary" onClick={() => setShowGoalForm((v) => !v)}>
+          <button
+            type="button"
+            className="btn small primary"
+            onClick={() => {
+              if (showGoalForm) resetGoalForm();
+              else {
+                setEditingGoalId(null);
+                setShowGoalForm(true);
+              }
+            }}
+          >
             {showGoalForm ? "Cancel" : "Add goal"}
           </button>
         </div>
@@ -8735,8 +8810,11 @@ function ClientOverviewPanel({
             <label className="small profile-wide">Title
               <input className="input" placeholder="e.g. Bench 5RM 185 lb" value={goalForm.title} onChange={(e) => setGoalForm({ ...goalForm, title: e.target.value })} />
             </label>
+            {editingGoalId !== null && (
+              <p className="muted small profile-wide">Editing goal “{goalForm.title}” — metric/exercise stay fixed.</p>
+            )}
             <label className="small">Metric
-              <select className="input" value={goalForm.metric_type} onChange={(e) => setGoalForm({ ...goalForm, metric_type: e.target.value })}>
+              <select className="input" disabled={editingGoalId !== null} value={goalForm.metric_type} onChange={(e) => setGoalForm({ ...goalForm, metric_type: e.target.value })}>
                 {GOAL_METRIC_OPTIONS.map((m) => (
                   <option key={m.value} value={m.value}>{m.label}</option>
                 ))}
@@ -8744,7 +8822,7 @@ function ClientOverviewPanel({
             </label>
             {goalMetricMeta?.exercise && (
               <label className="small">Exercise
-                <select className="input" value={goalForm.exercise_id} onChange={(e) => setGoalForm({ ...goalForm, exercise_id: e.target.value })}>
+                <select className="input" disabled={editingGoalId !== null} value={goalForm.exercise_id} onChange={(e) => setGoalForm({ ...goalForm, exercise_id: e.target.value })}>
                   <option value="">Choose exercise…</option>
                   {exercises.map((ex) => (
                     <option key={ex.id} value={ex.id}>{ex.name}</option>
@@ -8827,15 +8905,20 @@ function ClientOverviewPanel({
                 )}
               </div>
             )}
-            {goalForm.metric_type !== "custom" && goalCurrent === null && (
+            {goalForm.metric_type !== "custom" && (goalCurrent === null || editingGoalId !== null) && (
               <label className="small">Baseline value (required)
                 <input className="input" type="number" step="0.1" value={goalForm.start_value} onChange={(e) => setGoalForm({ ...goalForm, start_value: e.target.value })} />
               </label>
             )}
+            <label className="small">Baseline date
+              <input className="input" type="date" value={goalForm.start_date} onChange={(e) => setGoalForm({ ...goalForm, start_date: e.target.value })} />
+            </label>
             <label className="small profile-wide">Notes
               <input className="input" value={goalForm.notes} onChange={(e) => setGoalForm({ ...goalForm, notes: e.target.value })} />
             </label>
-            <button type="submit" className="btn primary" disabled={goalBusy}>{goalBusy ? "Saving…" : "Save goal"}</button>
+            <button type="submit" className="btn primary" disabled={goalBusy}>
+              {goalBusy ? "Saving…" : editingGoalId !== null ? "Save changes" : "Save goal"}
+            </button>
           </form>
         )}
         {goals.length === 0 ? (
@@ -8861,6 +8944,9 @@ function ClientOverviewPanel({
                       Mark completed
                     </button>
                   )}
+                  <button type="button" className="row-menu-item" disabled={goalBusy} onClick={() => startEditGoal(g)}>
+                    Edit goal
+                  </button>
                   <button type="button" className="row-menu-item danger" disabled={goalBusy} onClick={() => void removeGoal(g)}>
                     Delete goal
                   </button>
@@ -8870,22 +8956,154 @@ function ClientOverviewPanel({
           </div>
         )}
       </div>
+  );
+}
+
+function ClientOverviewPanel({
+  trainerId,
+  workspaceId,
+  clientId,
+  client,
+  sessions,
+  onOpenReview,
+  onChanged,
+}: {
+  trainerId: number;
+  workspaceId: number;
+  clientId: number;
+  client: RosterClient | null;
+  sessions: SessionSummary[];
+  onOpenReview: (sessionId: number) => void;
+  onChanged: () => Promise<void>;
+}) {
+  const [profile, setProfile] = useState<ClientProfile | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const profileDraftKey = `gymnote:draft:client-profile:v1:${workspaceId}:${clientId}`;
+  const [form, setForm] = useDraftState(profileDraftKey, {
+    phone: "",
+    date_of_birth: "",
+    address: "",
+    emergency_contact_name: "",
+    emergency_contact_phone: "",
+    tags: "",
+  });
+
+  const loadProfile = useCallback(async () => {
+    try {
+      const p = await getClientProfile(workspaceId, clientId);
+      setProfile(p);
+      let hasDraft = false;
+      try {
+        hasDraft = localStorage.getItem(profileDraftKey) !== null;
+      } catch {
+        hasDraft = false;
+      }
+      if (!hasDraft) {
+        setForm({
+          phone: p.phone ?? "",
+          date_of_birth: p.date_of_birth ?? "",
+          address: p.address ?? "",
+          emergency_contact_name: p.emergency_contact_name ?? "",
+          emergency_contact_phone: p.emergency_contact_phone ?? "",
+          tags: p.tags ?? "",
+        });
+      }
+      setError(null);
+    } catch (err) {
+      setError(err);
+    }
+  }, [workspaceId, clientId]);
+
+  useEffect(() => {
+    void loadProfile();
+  }, [loadProfile]);
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      const p = await updateClientProfile(workspaceId, clientId, form);
+      setProfile(p);
+      setEditing(false);
+      await onChanged();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const tags = (profile?.tags ?? "").split(",").map((t) => t.trim()).filter(Boolean);
+
+  return (
+    <div className="client-overview-panel">
+      {error !== null && <p className="error-text">{errorMessage(error)}</p>}
+      <div className="stats-grid">
+        <div className="card stat">
+          <span className="stat-value">{client?.sessions_this_week ?? 0}</span>
+          <span className="muted small">Sessions this week</span>
+        </div>
+        <div className="card stat">
+          <span className="stat-value">{client?.total_sessions ?? sessions.length}</span>
+          <span className="muted small">Total sessions</span>
+        </div>
+        <div className="card stat">
+          <span className="stat-value">{client?.unreviewed_sessions ?? 0}</span>
+          <span className="muted small">Needs review</span>
+        </div>
+        <div className="card stat">
+          <span className="stat-value">
+            {client?.last_session_date ? formatShortDate(client.last_session_date) : "—"}
+          </span>
+          <span className="muted small">Last workout</span>
+        </div>
+      </div>
 
       <div className="card dashboard-card">
-        <h3 className="section-title">Upcoming sessions &amp; assignments</h3>
-        {upcoming.length === 0 ? (
-          <p className="muted small">No upcoming assignments.</p>
-        ) : (
-          <ul className="history-list">
-            {upcoming.slice(0, 5).map((a) => (
-              <li key={a.id} className="dashboard-session-row">
-                <span><strong>{a.template_name}</strong><span className="muted small"> · {a.scheduled_date ?? `Weekday ${WEEKDAY_NAMES[a.day_of_week ?? 0]}`}</span></span>
-                {a.completed_at && <span className="badge">✓ Done</span>}
-              </li>
-            ))}
-          </ul>
+        <div className="dashboard-card-head">
+          <h3 className="section-title">Personal details</h3>
+          <button type="button" className="btn small primary" onClick={() => setEditing((v) => !v)}>
+            {editing ? "Cancel" : "Edit details"}
+          </button>
+        </div>
+        {profile && !editing && (
+          <div className="profile-details-grid">
+            <span><span className="muted small">Email</span><br />{profile.email}</span>
+            <span><span className="muted small">Phone</span><br />{profile.phone || "—"}</span>
+            <span><span className="muted small">Joined</span><br />{formatShortDate(profile.joined_at.slice(0, 10))}</span>
+            <span><span className="muted small">Date of birth</span><br />{profile.date_of_birth || "—"}</span>
+            <span><span className="muted small">Address</span><br />{profile.address || "—"}</span>
+            <span>
+              <span className="muted small">Emergency contact</span><br />
+              {profile.emergency_contact_name || "—"}
+              {profile.emergency_contact_phone ? ` · ${profile.emergency_contact_phone}` : ""}
+            </span>
+            <span className="profile-wide">
+              <span className="muted small">Tags</span>
+              <span className="profile-tag-list">
+                {tags.length > 0 ? tags.map((t) => <span className="badge tag-badge" key={t} style={tagStyle(t)}>{t}</span>) : "—"}
+              </span>
+            </span>
+          </div>
+        )}
+        {editing && (
+          <form className="client-profile-form" onSubmit={(e) => void save(e)}>
+            <label className="small">Phone<input className="input" type="tel" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></label>
+            <label className="small">Date of birth<input className="input" type="date" value={form.date_of_birth} onChange={(e) => setForm({ ...form, date_of_birth: e.target.value })} /></label>
+            <label className="small">Address<input className="input" value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} /></label>
+            <label className="small">Emergency contact name<input className="input" value={form.emergency_contact_name} onChange={(e) => setForm({ ...form, emergency_contact_name: e.target.value })} /></label>
+            <label className="small">Emergency contact phone<input className="input" value={form.emergency_contact_phone} onChange={(e) => setForm({ ...form, emergency_contact_phone: e.target.value })} /></label>
+            <label className="small profile-wide">Tags (comma-separated)<input className="input" placeholder="e.g. strength, morning, beginner" value={form.tags} onChange={(e) => setForm({ ...form, tags: e.target.value })} /></label>
+            <button type="submit" className="btn primary" disabled={saving}>{saving ? "Saving…" : "Save details"}</button>
+          </form>
         )}
       </div>
+
+      <ClientSchedulePanel trainerId={trainerId} clientId={clientId} />
+
 
       <div className="card dashboard-card">
         <h3 className="section-title">Recent sessions</h3>
@@ -9718,7 +9936,11 @@ function InvoiceListPanel({
   mode: "client" | "trainer";
   clientId?: number;
 }) {
-  const [tab, setTab] = useState<"open" | "history">("open");
+  const [tab, setTab] = usePersistedTab(
+    `gymnote:billing-tab:v1:${mode}:${clientId ?? 0}`,
+    "open",
+    ["open", "history"] as const,
+  );
   const [page, setPage] = useState(1);
   const [items, setItems] = useState<(BillingInvoice | TrainerBillingInvoice)[]>([]);
   const [total, setTotal] = useState(0);
@@ -11392,27 +11614,6 @@ function ClientProgramPanel({
 
   return (
     <div className="client-program-panel">
-      {activeGoals.length > 0 && (
-        <div className="card goal-focus-card">
-          <h3 className="section-title">Client goals to program for</h3>
-          <div className="goals-list">
-            {activeGoals.map((g) => (
-              <GoalProgressView key={g.id} goal={g} />
-            ))}
-          </div>
-          {focusNames.length > 0 && (
-            <p className="muted small">
-              Focus exercises:{" "}
-              {activeGoals
-                .filter((g) => g.exercise_name)
-                .map((g) => g.exercise_name)
-                .filter((v, i, arr) => arr.indexOf(v) === i)
-                .join(", ")}
-              {" "}— templates marked ★ include a goal exercise.
-            </p>
-          )}
-        </div>
-      )}
       <form className="card assignment-form" onSubmit={(e) => void addAssignment(e)}>
         <h3 className="section-title">{editingId !== null ? "Edit assignment" : "Assign a workout"}</h3>
         <div className="assignment-form-grid">
@@ -11532,7 +11733,11 @@ function TrainerProgramsScreen({ workspaceId }: { workspaceId: number }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [message, setMessage] = useState<string | null>(null);
-  const [tab, setTab] = useState<"programs" | "templates">("programs");
+  const [tab, setTab] = usePersistedTab(
+    `gymnote:programs-tab:v1:${workspaceId}`,
+    "programs",
+    ["programs", "templates"] as const,
+  );
   const [designClient, setDesignClient] = useState<RosterClient | null>(null);
   const [clientSelectMode, setClientSelectMode] = useState<
     { mode: "new" } | { mode: "customize"; template: WorkoutTemplate } | null
@@ -14154,7 +14359,11 @@ function TemplatesScreen({
   onTemplatesLoaded: (list: WorkoutTemplate[]) => void;
   onUse: (t: WorkoutTemplate) => void;
 }) {
-  const [tab, setTab] = useState<"mine" | "starters">("mine");
+  const [tab, setTab] = usePersistedTab(
+    "gymnote:exercises-tab:v1",
+    "mine",
+    ["mine", "starters"] as const,
+  );
   const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
@@ -14422,6 +14631,9 @@ function ProgressionChart({
   metric,
   periodLabel,
   goalLine = null,
+  goal = null,
+  coach = false,
+  showProjections = true,
   onExerciseChange,
 }: {
   exerciseName: string | null;
@@ -14431,17 +14643,44 @@ function ProgressionChart({
   metric: ProgressionMetric;
   periodLabel: string;
   goalLine?: { value: number; label: string } | null;
+  goal?: ClientGoal | null;
+  coach?: boolean;
+  showProjections?: boolean;
   onExerciseChange: (name: string) => void;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const safePoints = points ?? [];
 
   const values = safePoints.map((p) => p[metric]);
+  const isMassMetric = metric === "max_weight" || metric === "est_1rm";
+  const goalConvert = (v: number | null | undefined): number | null => {
+    if (v === null || v === undefined) return null;
+    if (isMassMetric && goal?.unit && (goal.unit === "lb" || goal.unit === "kg") && goal.unit !== unit) {
+      return convertWeightClient(v, goal.unit, unit);
+    }
+    return v;
+  };
+  const coachGoal = coach && goal ? goal : null;
+  const paceStartVal = coachGoal ? goalConvert(coachGoal.start_value) : null;
+  const rawGoalTarget = coachGoal
+    ? coachGoal.target_value ??
+      (coachGoal.range_low !== null && coachGoal.range_high !== null
+        ? coachGoal.direction === "decrease"
+          ? coachGoal.range_high
+          : coachGoal.range_low
+        : null)
+    : null;
+  const paceTargetVal = coachGoal ? goalConvert(rawGoalTarget) : null;
+  const yCandidates = [
+    goalLine?.value ?? null,
+    paceStartVal,
+    paceTargetVal,
+  ].filter((v): v is number => v !== null && Number.isFinite(v));
   const maxVal = values.length > 0 ? Math.max(...values) : 0;
   const minVal = values.length > 0 ? Math.min(...values) : 0;
-  const pad = maxVal === minVal ? Math.max(5, maxVal * 0.15) : (maxVal - minVal) * 0.15;
-  const maxWithGoal = goalLine ? Math.max(maxVal, goalLine.value) : maxVal;
-  const minWithGoal = goalLine ? Math.min(minVal, goalLine.value) : minVal;
+  const maxWithGoal = yCandidates.length > 0 ? Math.max(maxVal, ...yCandidates) : maxVal;
+  const minWithGoal = yCandidates.length > 0 ? Math.min(minVal, ...yCandidates) : minVal;
+  const pad = maxWithGoal === minWithGoal ? Math.max(5, maxWithGoal * 0.15) : (maxWithGoal - minWithGoal) * 0.15;
   const yMin = Math.max(0, minWithGoal - pad);
   const yMax = Math.max(yMin + 1, maxWithGoal + pad);
 
@@ -14451,8 +14690,26 @@ function ProgressionChart({
   const plotW = W - M.left - M.right;
   const plotH = H - M.top - M.bottom;
 
-  const xOf = (i: number) =>
-    safePoints.length <= 1 ? M.left + plotW / 2 : M.left + (i / (safePoints.length - 1)) * plotW;
+  const msOfDate = (d: string | null | undefined): number | null => {
+    if (!d) return null;
+    const ms = Date.parse(d.slice(0, 10) + "T00:00:00");
+    return Number.isFinite(ms) ? ms : null;
+  };
+  const pointMs = safePoints.map((p) => msOfDate(p.session_date));
+  const startMs = msOfDate(coachGoal?.start_date);
+  const targetMs = msOfDate(coachGoal?.target_date);
+  const domainMs = [...pointMs, ...(startMs !== null ? [startMs] : []), ...(targetMs !== null ? [targetMs] : [])].filter(
+    (v): v is number => v !== null,
+  );
+  const minMs = domainMs.length > 0 ? Math.min(...domainMs) : 0;
+  const maxMs = domainMs.length > 0 ? Math.max(...domainMs) : 0;
+  const xOfMs = (ms: number) =>
+    maxMs <= minMs ? M.left + plotW / 2 : M.left + ((ms - minMs) / (maxMs - minMs)) * plotW;
+  const xOf = (i: number) => {
+    const ms = pointMs[i];
+    if (ms !== null && ms !== undefined) return xOfMs(ms);
+    return safePoints.length <= 1 ? M.left + plotW / 2 : M.left + (i / (safePoints.length - 1)) * plotW;
+  };
   const yOf = (v: number) => M.top + plotH - ((v - yMin) / (yMax - yMin)) * plotH;
 
   let prIdx = 0;
@@ -14484,6 +14741,60 @@ function ProgressionChart({
   const activePoint = hoverIdx !== null && safePoints[hoverIdx] ? safePoints[hoverIdx] : null;
   const delta =
     safePoints.length >= 2 ? values[values.length - 1] - values[0] : null;
+
+  // Coach diagnostic overlays: pace line, projection, deadline, milestone markers.
+  const hasPace =
+    coachGoal !== null &&
+    startMs !== null &&
+    targetMs !== null &&
+    targetMs > startMs &&
+    paceStartVal !== null &&
+    paceTargetVal !== null;
+  const paceStartX = hasPace ? xOfMs(startMs as number) : 0;
+  const paceStartY = hasPace ? yOf(paceStartVal as number) : 0;
+  const paceEndX = hasPace ? xOfMs(targetMs as number) : 0;
+  const paceEndY = hasPace ? yOf(paceTargetVal as number) : 0;
+  const projected = (() => {
+    if (!hasPace || !showProjections || safePoints.length < 2) return null;
+    const xs = pointMs
+      .map((ms, i) => ({ ms, v: values[i] }))
+      .filter((p): p is { ms: number; v: number } => p.ms !== null);
+    if (xs.length < 2) return null;
+    const last = xs[xs.length - 1];
+    const t0 = xs[0].ms;
+    const sx = xs.reduce((sum, p) => sum + (p.ms - t0) / 86400000, 0);
+    const sy = xs.reduce((sum, p) => sum + p.v, 0);
+    const sxx = xs.reduce((sum, p) => sum + ((p.ms - t0) / 86400000) ** 2, 0);
+    const sxy = xs.reduce((sum, p) => sum + ((p.ms - t0) / 86400000) * p.v, 0);
+    const denom = xs.length * sxx - sx * sx;
+    if (Math.abs(denom) < 0.0001) return null;
+    const slope = (xs.length * sxy - sx * sy) / denom;
+    const intercept = (sy - slope * sx) / xs.length;
+    const targetX = targetMs as number;
+    if (targetX <= last.ms) return null;
+    const projectedVal = intercept + slope * ((targetX - t0) / 86400000);
+    if (!Number.isFinite(projectedVal) || projectedVal < 0) return null;
+    return {
+      x1: xOfMs(last.ms),
+      y1: yOf(last.v),
+      x2: xOfMs(targetX),
+      y2: yOf(projectedVal),
+    };
+  })();
+  const milestoneMarkers = (() => {
+    if (!hasPace || !coachGoal || !showProjections) return [] as { pct: number; x: number; y: number; reached: boolean }[];
+    return [50, 75, 90, 100].map((pct) => {
+      const frac = pct / 100;
+      const ms = (startMs as number) + ((targetMs as number) - (startMs as number)) * frac;
+      const val = (paceStartVal as number) + ((paceTargetVal as number) - (paceStartVal as number)) * frac;
+      return {
+        pct,
+        x: xOfMs(ms),
+        y: yOf(val),
+        reached: (coachGoal.milestones_reached ?? []).includes(pct),
+      };
+    });
+  })();
 
   return (
     <div className="card stats-chart-card">
@@ -14547,6 +14858,57 @@ function ProgressionChart({
               );
             })}
             {areaPath && <path d={areaPath} fill="url(#progFill)" />}
+            {hasPace && showProjections && (
+              <g>
+                <line
+                  x1={paceStartX}
+                  y1={paceStartY}
+                  x2={paceEndX}
+                  y2={paceEndY}
+                  className="chart-pace-line"
+                />
+                {projected && (
+                  <line
+                    x1={projected.x1}
+                    y1={projected.y1}
+                    x2={projected.x2}
+                    y2={projected.y2}
+                    className="chart-projection-line"
+                  />
+                )}
+                {milestoneMarkers.map((m) => (
+                  <g key={m.pct}>
+                    <circle
+                      cx={m.x}
+                      cy={m.y}
+                      r={m.reached ? 4 : 3}
+                      className={"chart-milestone" + (m.reached ? " reached" : "")}
+                    >
+                      <title>{`${m.pct}% milestone${m.reached ? " (reached)" : ""}`}</title>
+                    </circle>
+                  </g>
+                ))}
+              </g>
+            )}
+            {hasPace && targetMs !== null && (
+              <g>
+                <line
+                  x1={xOfMs(targetMs)}
+                  y1={M.top}
+                  x2={xOfMs(targetMs)}
+                  y2={M.top + plotH}
+                  className="chart-deadline-line"
+                />
+                <text
+                  x={Math.min(W - M.right - 4, xOfMs(targetMs))}
+                  y={M.top + 10}
+                  textAnchor="end"
+                  className="chart-deadline-label"
+                >
+                  Deadline
+                </text>
+              </g>
+            )}
             {goalLine && (
               <g>
                 <line
@@ -14614,6 +14976,7 @@ function ProgressionChart({
           ) : (
             <div className="chart-readout muted small">
               Peak {metricLabel.toLowerCase()}: <strong>{formatNumber(values[prIdx])} {unit}</strong> ({formatShortDateWithYear(safePoints[prIdx].session_date)}) · Hover points for details
+              {hasPace && showProjections ? " · Dashed pace line = required pace; thin line = current-trend projection; markers = milestones" : ""}
             </div>
           )}
         </div>
@@ -14917,7 +15280,11 @@ function HistoryScreen({
   hideChrome?: boolean;
   onOpenSession: (s: SessionSummary) => void;
 }) {
-  const [tab, setTab] = useState<"overview" | "consistency" | "strength" | "history">("overview");
+  const [tab, setTab] = usePersistedTab(
+    `gymnote:coach-progress-tab:v1:${workspaceId ?? 0}:${clientId ?? 0}`,
+    "overview",
+    ["overview", "consistency", "strength", "history"] as const,
+  );
   const [stats, setStats] = useState<Stats | null>(null);
   const [statsError, setStatsError] = useState<unknown>(null);
   const [assignments, setAssignments] = useState<Assignment[]>([]);
@@ -14984,6 +15351,23 @@ function HistoryScreen({
       value: target,
       label: `🎯 ${match.title}: ${formatNumber(target)} ${stats.unit}`,
     };
+  }, [goals, stats, progMetric]);
+
+  const progressionGoal = useMemo(() => {
+    if (!goals || !stats?.progression_exercise) return null;
+    const metricMap: Record<ProgressionMetric, string[]> = {
+      max_weight: ["exercise_max_weight", "exercise_1rm"],
+      est_1rm: ["exercise_e1rm"],
+      volume: ["exercise_volume"],
+    };
+    return (
+      goals.find(
+        (g) =>
+          g.status === "active" &&
+          g.exercise_name?.toLowerCase() === stats.progression_exercise?.toLowerCase() &&
+          metricMap[progMetric].includes(g.metric_type),
+      ) ?? null
+    );
   }, [goals, stats, progMetric]);
 
   const loadStats = useCallback(async () => {
@@ -15095,6 +15479,8 @@ function HistoryScreen({
 
   const activeGoals = (goals ?? []).filter((g) => g.status === "active");
   const endedGoals = (goals ?? []).filter((g) => g.status !== "active");
+  const recentEndedGoals = endedGoals.filter(goalEndedWithin30Days);
+  const olderEndedGoals = endedGoals.filter((g) => !goalEndedWithin30Days(g));
 
   return (
     <section className="screen">
@@ -15138,20 +15524,20 @@ function HistoryScreen({
                 Show projections
               </label>
             </div>
-            {activeGoals.length === 0 ? (
+            {activeGoals.length === 0 && recentEndedGoals.length === 0 ? (
               <p className="muted small">No active goals.</p>
             ) : (
               <div className="goals-list">
-                {activeGoals.map((g) => (
+                {[...activeGoals, ...recentEndedGoals].map((g) => (
                   <GoalProgressView key={g.id} goal={g} coach showProjections={showProjections} />
                 ))}
               </div>
             )}
-            {endedGoals.length > 0 && (
+            {olderEndedGoals.length > 0 && (
               <details className="goal-ended-details">
-                <summary className="small muted">Completed / ended goals ({endedGoals.length})</summary>
+                <summary className="small muted">Completed / ended goals ({olderEndedGoals.length})</summary>
                 <div className="goals-list">
-                  {endedGoals.map((g) => (
+                  {olderEndedGoals.map((g) => (
                     <GoalProgressView key={g.id} goal={g} coach showProjections={showProjections} />
                   ))}
                 </div>
@@ -15159,13 +15545,16 @@ function HistoryScreen({
             )}
           </div>
 
+          {clientId != null && workspaceId != null && (
+            <WeeklySummaryCard workspaceId={workspaceId} clientId={clientId} sessions={sessions} />
+          )}
           {periodControls()}
           {statsError !== null && <p className="error-text">{errorMessage(statsError)}</p>}
           {stats && (
             <>
               <div className="stats-grid">
-                <div className="card stat"><span className="stat-value">{stats.total_workouts}</span><span className="muted small">Workouts · {periodLabel}</span></div>
-                <div className="card stat"><span className="stat-value">{stats.completed_sets}</span><span className="muted small">Completed sets</span></div>
+                <div className="card stat"><span className="stat-value">{stats.total_workouts}</span><span className="muted small">Workouts · {periodLabel} <InfoTip text="Sessions the client logged during the selected period." /></span></div>
+                <div className="card stat"><span className="stat-value">{stats.completed_sets}</span><span className="muted small">Completed sets <InfoTip text="Set rows marked completed in the client's logged sessions during the period." /></span></div>
                 <div className={"card stat" + (stats.weekly_streak > 0 ? " streak" : "")}><span className="stat-value">{stats.weekly_streak}</span><span className="muted small">Weekly streak</span></div>
                 <div className="card stat">
                   <span className="stat-value">{periodAssignments.length > 0 ? `${completedAssignments}/${periodAssignments.length}` : "—"}</span>
@@ -15187,10 +15576,10 @@ function HistoryScreen({
                 <h3 className="section-title">Check-ins (pre-session readiness)</h3>
                 <p className="muted small">{readinessAvgs.count} session{readinessAvgs.count === 1 ? "" : "s"} in {periodLabel.toLowerCase()}</p>
                 <div className="stats-grid">
-                  <div className="card stat"><span className="stat-value">{readinessAvgs.sleep ?? "—"}</span><span className="muted small">Sleep avg /5</span></div>
-                  <div className="card stat"><span className="stat-value">{readinessAvgs.energy ?? "—"}</span><span className="muted small">Energy avg /5</span></div>
-                  <div className="card stat"><span className="stat-value">{readinessAvgs.stress ?? "—"}</span><span className="muted small">Stress avg /5</span></div>
-                  <div className="card stat"><span className="stat-value">{readinessAvgs.mood ?? "—"}</span><span className="muted small">Mood avg /5</span></div>
+                  <div className="card stat"><span className="stat-value">{readinessAvgs.sleep ?? "—"}</span><span className="muted small">Sleep avg /5 <InfoTip text="Average pre-session sleep rating (1–5) across sessions in the period." /></span></div>
+                  <div className="card stat"><span className="stat-value">{readinessAvgs.energy ?? "—"}</span><span className="muted small">Energy avg /5 <InfoTip text="Average pre-session energy rating (1–5) across sessions in the period." /></span></div>
+                  <div className="card stat"><span className="stat-value">{readinessAvgs.stress ?? "—"}</span><span className="muted small">Stress avg /5 <InfoTip text="Average pre-session stress rating (1–5) across sessions in the period." /></span></div>
+                  <div className="card stat"><span className="stat-value">{readinessAvgs.mood ?? "—"}</span><span className="muted small">Mood avg /5 <InfoTip text="Average pre-session mood rating (1–5) across sessions in the period." /></span></div>
                 </div>
               </div>
             </>
@@ -15220,6 +15609,9 @@ function HistoryScreen({
                 </button>
               ))}
             </div>,
+          )}
+          {clientId != null && workspaceId != null && (
+            <ConsistencyPanel workspaceId={workspaceId} clientId={clientId} startDate={startDate} endDate={endDate} />
           )}
           {statsError !== null && <p className="error-text">{errorMessage(statsError)}</p>}
           {stats && (
@@ -15282,6 +15674,9 @@ function HistoryScreen({
                   metric={progMetric}
                   periodLabel={periodLabel}
                   goalLine={goalLine}
+                  goal={progressionGoal}
+                  coach
+                  showProjections={showProjections}
                   onExerciseChange={setSelectedExercise}
                 />
               </div>
@@ -15392,6 +15787,23 @@ function goalPaceLabel(status: string | null): { label: string; tone: string } |
     default:
       return null;
   }
+}
+
+function goalEndedDate(goal: ClientGoal): string | null {
+  if (goal.status === "active") return null;
+  return (
+    (goal.completed_at ? goal.completed_at.slice(0, 10) : null) ??
+    goal.target_date ??
+    (goal.updated_at ? goal.updated_at.slice(0, 10) : null)
+  );
+}
+
+function goalEndedWithin30Days(goal: ClientGoal): boolean {
+  const ended = goalEndedDate(goal);
+  if (!ended) return false;
+  const ts = Date.parse(ended + "T00:00:00");
+  if (Number.isNaN(ts)) return false;
+  return Date.now() - ts <= 30 * 24 * 60 * 60 * 1000;
 }
 
 function GoalProgressView({
@@ -16375,6 +16787,412 @@ function beep(muted = false) {
 }
 const noop = () => {};
 const asyncNoop = async () => {};
+
+function ClientTodayView({
+  date,
+  onDateChange,
+  currentUser,
+  defaultUnit,
+  warnMinutes,
+  sessions,
+  sessionsLoading,
+  sessionsError,
+  onRetrySessions,
+  assignments,
+  activeProgramName = null,
+  scheduleByDay,
+  templates,
+  detailCache,
+  detail,
+  activeId,
+  detailLoading,
+  detailError,
+  onRetryDetail,
+  onSelectSession,
+  onOpenWizard,
+  onDeleteSession,
+  onFinishWorkout,
+  overtimeAsk = false,
+  onDismissOvertime,
+  onBlockUpdated,
+  onBlocksReordered,
+  onSetUpdated,
+  onRefreshDetail,
+  onSessionNotesSaved,
+  onMoved,
+  activeBlockId,
+  onActiveBlockChange,
+  canReviewFeedback = false,
+}: {
+  date: string;
+  onDateChange: (date: string) => void;
+  currentUser: User;
+  defaultUnit: WeightUnit;
+  warnMinutes: number;
+  sessions: SessionSummary[];
+  sessionsLoading: boolean;
+  sessionsError: unknown | null;
+  onRetrySessions: () => void;
+  assignments: Assignment[];
+  activeProgramName?: string | null;
+  scheduleByDay: Map<number, TemplateScheduleEntry>;
+  templates: WorkoutTemplate[];
+  detailCache: Map<number, SessionDetail>;
+  detail: SessionDetail | null;
+  activeId: number | null;
+  detailLoading: boolean;
+  detailError: unknown | null;
+  onRetryDetail: () => void;
+  onSelectSession: (sessionId: number) => void;
+  onOpenWizard: (template: WorkoutTemplate | null, assignmentId?: number | null) => void;
+  onDeleteSession: (session: SessionSummary) => Promise<void>;
+  onFinishWorkout: (detail: SessionDetail) => void;
+  overtimeAsk?: boolean;
+  onDismissOvertime?: () => void;
+  onBlockUpdated: (block: Block) => void;
+  onBlocksReordered?: (blocks: Block[]) => void;
+  onSetUpdated: (set: WorkoutSet) => void;
+  onRefreshDetail: () => Promise<void>;
+  onSessionNotesSaved: (sessionId: number, notes: string | null) => void;
+  onMoved: (updated: SessionSummary) => Promise<void>;
+  activeBlockId?: number | null;
+  onActiveBlockChange?: (blockId: number) => void;
+  canReviewFeedback?: boolean;
+}) {
+  const today = todayIso();
+  const isToday = date === today;
+  const sessionsByDate = useMemo(() => {
+    const map = new Map<string, SessionSummary[]>();
+    for (const s of sessions ?? []) {
+      const list = map.get(s.session_date) ?? [];
+      list.push(s);
+      map.set(s.session_date, list);
+    }
+    for (const list of map.values()) list.sort((a, b) => a.id - b.id);
+    return map;
+  }, [sessions]);
+  const daySessions = sessionsByDate.get(date) ?? [];
+  const plannedEntry = scheduleByDay.get(weekdayIndex(date)) ?? null;
+  const plannedTemplate = plannedEntry
+    ? templates.find((t) => t.id === plannedEntry.template_id) ?? null
+    : null;
+  const selectedDateAssignments = assignments.filter((a) => assignmentMatchesDate(a, date));
+
+  const carouselTrackRef = useRef<HTMLDivElement | null>(null);
+  const swipeRef = useRef<{ x: number; y: number; axis: "h" | "v" | null } | null>(null);
+  const swipeBusyRef = useRef(false);
+  const dateInputRef = useRef<HTMLInputElement>(null);
+
+  function stepDay(delta: -1 | 1, animate = true) {
+    const track = carouselTrackRef.current;
+    if (!animate || !track || swipeBusyRef.current) {
+      onDateChange(shiftIsoDate(date, delta));
+      return;
+    }
+    swipeBusyRef.current = true;
+    track.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)";
+    track.style.transform = delta < 0 ? "translate3d(100%, 0, 0)" : "translate3d(-100%, 0, 0)";
+    window.setTimeout(() => {
+      track.style.transition = "none";
+      track.style.transform = "translate3d(0%, 0, 0)";
+      swipeBusyRef.current = false;
+      onDateChange(shiftIsoDate(date, delta));
+    }, 220);
+  }
+
+  function openDatePicker() {
+    const el = dateInputRef.current as (HTMLInputElement & { showPicker?: () => void }) | null;
+    if (!el) return;
+    if (el.showPicker) el.showPicker();
+    else el.click();
+  }
+
+  const prevDate = shiftIsoDate(date, -1);
+  const nextDate = shiftIsoDate(date, 1);
+
+  return (
+    <>
+      <div className="today-page-head">
+        <div className="today-page-title-wrap">
+          <h2 className="screen-title">{isToday ? "Today" : formatDayLong(date)}</h2>
+          {activeProgramName && (
+            <span className="muted small">Following {activeProgramName}</span>
+          )}
+        </div>
+      </div>
+
+      {selectedDateAssignments.length > 0 && (
+        <div className="card assigned-today-card">
+          <h3 className="section-title">Assigned for {formatDayCompact(date)}</h3>
+          {selectedDateAssignments.map((a) => (
+            <div key={a.id} className="assigned-today-row">
+              <div>
+                <strong>{a.template_name}</strong>
+                {a.completed_at && <span className="badge"> ✓ Completed</span>}
+                {a.notes && <p className="muted small">{a.notes}</p>}
+              </div>
+              {a.template && !a.completed_at && (
+                <button
+                  type="button"
+                  className="btn small primary"
+                  onClick={() => onOpenWizard(a.template, a.id)}
+                >
+                  Start assigned workout
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div
+        className="day-carousel-viewport"
+        onTouchStart={(e) => {
+          if (swipeBusyRef.current || e.touches.length !== 1) return;
+          const tag = (e.target as HTMLElement).tagName;
+          if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+          swipeRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, axis: null };
+        }}
+        onTouchMove={(e) => {
+          const s = swipeRef.current;
+          const track = carouselTrackRef.current;
+          if (!s || !track || e.touches.length !== 1) return;
+          const dx = e.touches[0].clientX - s.x;
+          const dy = e.touches[0].clientY - s.y;
+          if (s.axis === null) {
+            if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+            s.axis = Math.abs(dx) > Math.abs(dy) * 1.2 ? "h" : "v";
+          }
+          if (s.axis === "h") {
+            track.style.transition = "none";
+            track.style.transform = `translate3d(${dx}px, 0, 0)`;
+          }
+        }}
+        onTouchEnd={(e) => {
+          const s = swipeRef.current;
+          swipeRef.current = null;
+          const track = carouselTrackRef.current;
+          if (!s || s.axis !== "h" || e.changedTouches.length !== 1) return;
+          const dx = e.changedTouches[0].clientX - s.x;
+          if (dx < -55) {
+            stepDay(1, true);
+          } else if (dx > 55) {
+            stepDay(-1, true);
+          } else if (track) {
+            track.style.transition = "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
+            track.style.transform = "translate3d(0%, 0, 0)";
+          }
+        }}
+        onTouchCancel={() => {
+          swipeRef.current = null;
+          const track = carouselTrackRef.current;
+          if (track) {
+            track.style.transition = "transform 180ms cubic-bezier(0.22, 1, 0.36, 1)";
+            track.style.transform = "translate3d(0%, 0, 0)";
+          }
+        }}
+      >
+        <div ref={carouselTrackRef} className="day-carousel-track">
+          <div className="day-carousel-panel" aria-hidden="true">
+            <DayPeekPanel
+              date={prevDate}
+              sessions={sessionsByDate.get(prevDate) ?? []}
+              detailCache={detailCache}
+              planned={scheduleByDay.get(weekdayIndex(prevDate)) ?? null}
+              defaultUnit={defaultUnit}
+              warnMinutes={warnMinutes}
+            />
+          </div>
+          <section className="day-carousel-panel today-view">
+            <div className="today-header">
+              <div className="today-actions-left">
+                {!isToday && date > today && (
+                  <button
+                    type="button"
+                    className="pill today-jump-pill"
+                    onClick={() => onDateChange(today)}
+                    title="Jump back to today"
+                  >
+                    ← Today
+                  </button>
+                )}
+              </div>
+              <div className="day-nav">
+                <button
+                  type="button"
+                  className="btn icon day-step-btn"
+                  onClick={() => stepDay(-1)}
+                  aria-label="Previous day"
+                  title="Previous day"
+                >
+                  ‹
+                </button>
+                <button
+                  type="button"
+                  className="day-title day-title-btn"
+                  onClick={openDatePicker}
+                  title="Jump to date"
+                >
+                  {formatDayCompact(date)}
+                </button>
+                <input
+                  ref={dateInputRef}
+                  type="date"
+                  className="day-date-input"
+                  aria-label="Jump to date"
+                  value={date}
+                  onChange={(e) => {
+                    if (e.target.value) onDateChange(e.target.value);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn icon day-step-btn"
+                  onClick={() => stepDay(1)}
+                  aria-label="Next day"
+                  title="Next day"
+                >
+                  ›
+                </button>
+              </div>
+              <div className="today-actions">
+                {!isToday && date < today && (
+                  <button
+                    type="button"
+                    className="pill today-jump-pill"
+                    onClick={() => onDateChange(today)}
+                    title="Jump back to today"
+                  >
+                    Today →
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {sessionsLoading && <p className="muted">Loading sessions…</p>}
+            {sessionsError !== null && (
+              <ErrorBox error={sessionsError} onRetry={onRetrySessions} />
+            )}
+
+            {daySessions.length > 1 && (
+              <div className="session-day-picker">
+                <label className="small">
+                  <span className="muted small">Workout on this day</span>
+                  <select
+                    className="input"
+                    value={activeId ?? daySessions[0].id}
+                    onChange={(e) => onSelectSession(Number(e.target.value))}
+                    aria-label="Choose a workout on this day"
+                  >
+                    {daySessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.title}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {(() => {
+                  const active = daySessions.find((s) => s.id === activeId) ?? daySessions[0];
+                  return <DeleteSessionButton session={active} onDelete={onDeleteSession} compact />;
+                })()}
+              </div>
+            )}
+
+            {!sessionsLoading && sessionsError === null && daySessions.length === 0 && activeId === null && (
+              <div className="card empty-day">
+                {plannedEntry ? (
+                  <>
+                    <p className="empty-day-title">
+                      {isToday ? "Today's plan: " : "Planned: "}
+                      <strong>{plannedEntry.template_name}</strong>
+                    </p>
+                    <p className="muted small">
+                      {GOAL_LABELS[plannedEntry.goal] ?? plannedEntry.goal} · Scheduled for{" "}
+                      {WEEKDAY_NAMES[plannedEntry.day_of_week]}
+                    </p>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() => onOpenWizard(plannedTemplate)}
+                    >
+                      {date > today ? "Plan" : "Start"} {plannedEntry.template_name}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <p className="empty-day-title">
+                      {isToday ? "No workout logged today yet." : "No workout on this day."}
+                    </p>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() => onOpenWizard(null)}
+                    >
+                      {date > today ? "+ Plan Session" : "+ Start Session"}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
+            {detailLoading && activeId !== null && <p className="muted">Loading workout…</p>}
+            {detailError !== null && (
+              <ErrorBox error={detailError} onRetry={onRetryDetail} />
+            )}
+            {detail && detail.id === activeId && !detailLoading && detailError === null && (
+              <SessionView
+                detail={detail}
+                defaultUnit={defaultUnit}
+                warnMinutes={warnMinutes}
+                overtimeAsk={overtimeAsk}
+                onDismissOvertime={onDismissOvertime ?? (() => {})}
+                onFinishWorkout={() => onFinishWorkout(detail)}
+                onBlockUpdated={onBlockUpdated}
+                onBlocksReordered={onBlocksReordered}
+                onSetUpdated={onSetUpdated}
+                onChanged={onRefreshDetail}
+                onSessionNotesSaved={onSessionNotesSaved}
+                onMoved={onMoved}
+                onDelete={onDeleteSession}
+                activeBlockId={activeBlockId}
+                onActiveBlockChange={onActiveBlockChange}
+              />
+            )}
+            {detail && detail.id === activeId && !detailLoading && detailError === null && (
+              <SessionFeedbackPanel
+                sessionId={detail.id}
+                currentUser={currentUser}
+                canReview={canReviewFeedback}
+              />
+            )}
+
+            {!sessionsLoading && sessionsError === null && daySessions.length > 0 && (
+              <div className="add-another-session">
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => onOpenWizard(plannedTemplate)}
+                >
+                  {date > today ? "+ Plan another session" : "+ Add another session"}
+                </button>
+              </div>
+            )}
+          </section>
+          <div className="day-carousel-panel" aria-hidden="true">
+            <DayPeekPanel
+              date={nextDate}
+              sessions={sessionsByDate.get(nextDate) ?? []}
+              detailCache={detailCache}
+              planned={scheduleByDay.get(weekdayIndex(nextDate)) ?? null}
+              defaultUnit={defaultUnit}
+              warnMinutes={warnMinutes}
+            />
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
 
 function DayPeekPanel({
   date,
@@ -20226,8 +21044,28 @@ function CustomExerciseForm({ onCreated }: { onCreated: (ex: Exercise) => void }
 // 4-step pre-session wizard: readiness -> goal -> quote -> plan
 // ---------------------------------------------------------------------------
 
+const PAIN_BODY_PARTS = [
+  "Neck",
+  "Left shoulder",
+  "Right shoulder",
+  "Left elbow",
+  "Right elbow",
+  "Left wrist / hand",
+  "Right wrist / hand",
+  "Chest",
+  "Upper back",
+  "Lower back",
+  "Left hip",
+  "Right hip",
+  "Left knee",
+  "Right knee",
+  "Left ankle / foot",
+  "Right ankle / foot",
+  "Other",
+];
+
 const READINESS_ROWS: {
-  key: "sleep" | "energy" | "stress" | "mood";
+  key: "sleep" | "energy" | "stress" | "work_stress" | "fatigue" | "mood" | "pain";
   label: string;
   low: string;
   high: string;
@@ -20235,10 +21073,16 @@ const READINESS_ROWS: {
   { key: "sleep", label: "Sleep", low: "Exhausted", high: "Rested" },
   { key: "energy", label: "Energy", low: "Drained", high: "Charged" },
   { key: "stress", label: "Stress", low: "High stress", high: "Calm" },
+  { key: "work_stress", label: "Work stress", low: "High", high: "Low" },
+  { key: "fatigue", label: "Fatigue", low: "Exhausted", high: "Fresh" },
   { key: "mood", label: "Mood", low: "Low", high: "Locked in" },
+  { key: "pain", label: "Pain", low: "Severe", high: "None" },
 ];
 
-type Readiness = Record<"sleep" | "energy" | "stress" | "mood", number | null>;
+type Readiness = Record<
+  "sleep" | "energy" | "stress" | "work_stress" | "fatigue" | "mood" | "pain",
+  number | null
+>;
 
 /** Average readiness (5 is best across all metrics, including 5 = calm / low stress). */
 function readinessBadge(r: Readiness): { label: string; tone: string } | null {
@@ -20247,6 +21091,9 @@ function readinessBadge(r: Readiness): { label: string; tone: string } | null {
   if (r.energy !== null) scores.push(r.energy);
   if (r.mood !== null) scores.push(r.mood);
   if (r.stress !== null) scores.push(r.stress);
+  if (r.work_stress !== null) scores.push(r.work_stress);
+  if (r.fatigue !== null) scores.push(r.fatigue);
+  if (r.pain !== null) scores.push(r.pain);
   if (scores.length === 0) return null;
   const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
   if (avg >= 4) return { label: "High Readiness", tone: "good" };
@@ -20288,6 +21135,8 @@ function PreSessionWizard({
   defaultUnit,
   userId,
   sessions,
+  createdBy,
+  workspaceId,
   presetTemplate = null,
   assignmentId = null,
   onCancel,
@@ -20297,6 +21146,8 @@ function PreSessionWizard({
   defaultUnit: WeightUnit;
   userId: number;
   sessions: SessionSummary[];
+  createdBy?: number;
+  workspaceId?: number;
   presetTemplate?: WorkoutTemplate | null;
   assignmentId?: number | null;
   onCancel: () => void;
@@ -20308,7 +21159,16 @@ function PreSessionWizard({
     ? ["Session Goal", "Session Plan", "Quote"]
     : STEP_TITLES;
   const [step, setStep] = useState(isFutureDate ? 2 : 1);
-  const [readiness, setReadiness] = useState<Readiness>({ sleep: null, energy: null, stress: null, mood: null });
+  const [readiness, setReadiness] = useState<Readiness>({
+    sleep: null,
+    energy: null,
+    stress: null,
+    work_stress: null,
+    fatigue: null,
+    mood: null,
+    pain: null,
+  });
+  const [painLocation, setPainLocation] = useState("");
   // "Use template" presets the template and a compatible goal so plan-step filtering keeps it visible.
   const [goal, setGoal] = useState<Goal | null>(presetTemplate ? presetTemplate.goal : null);
   const [quoteIndex, setQuoteIndex] = useState(() => Math.floor(Math.random() * HUSTLE_QUOTES.length));
@@ -20327,7 +21187,7 @@ function PreSessionWizard({
 
   useEffect(() => {
     let cancelled = false;
-    listTemplates()
+    listTemplates(workspaceId ? { workspace_id: workspaceId } : {})
       .then((list) => {
         if (!cancelled) setTemplates(Array.isArray(list) ? list : []);
       })
@@ -20337,7 +21197,7 @@ function PreSessionWizard({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [workspaceId]);
 
   // Escape closes the wizard.
   useEffect(() => {
@@ -20378,12 +21238,17 @@ function PreSessionWizard({
         plan.kind === "template" ? plan.template.name : plan.kind === "repeat" ? plan.session.title : goal ? GOAL_LABELS[goal] : "Workout";
       const created = await createSession({
         user_id: userId,
+        created_by: createdBy,
         title: title.trim() === "" ? fallbackTitle : title.trim(),
         session_date: date,
         weight_unit: defaultUnit,
         readiness_sleep: readiness.sleep ?? undefined,
         readiness_energy: readiness.energy ?? undefined,
         readiness_stress: readiness.stress ?? undefined,
+        readiness_work_stress: readiness.work_stress ?? undefined,
+        readiness_fatigue: readiness.fatigue ?? undefined,
+        readiness_pain: readiness.pain ?? undefined,
+        pain_location: painLocation || undefined,
         readiness_mood: readiness.mood ?? undefined,
         goal: goal ?? undefined,
         template_id: plan.kind === "template" ? plan.template.id : undefined,
@@ -20464,7 +21329,18 @@ function PreSessionWizard({
                 </div>
               </div>
             ))}
-            <p className="muted small">5 is best on every row (5 = calm / low stress). Everything here is optional.</p>
+            {(readiness.pain ?? 0) > 0 && (
+              <label className="auth-field">
+                <span>Pain body part</span>
+                <select className="input" value={painLocation} onChange={(e) => setPainLocation(e.target.value)}>
+                  <option value="">Choose body part…</option>
+                  {PAIN_BODY_PARTS.map((part) => (
+                    <option key={part} value={part}>{part}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <p className="muted small">5 is best on every row (5 = calm / low stress; pain 5 = no pain). Everything here is optional.</p>
             {badge && <span className={"readiness-badge " + badge.tone}>{badge.label}</span>}
           </div>
         )}
@@ -20713,7 +21589,11 @@ function SessionSurveyEditor({
   const [sleep, setSleep] = useState<number | null>(detail.readiness_sleep ?? null);
   const [energy, setEnergy] = useState<number | null>(detail.readiness_energy ?? null);
   const [stress, setStress] = useState<number | null>(detail.readiness_stress ?? null);
+  const [workStress, setWorkStress] = useState<number | null>(detail.readiness_work_stress ?? null);
+  const [fatigue, setFatigue] = useState<number | null>(detail.readiness_fatigue ?? null);
   const [mood, setMood] = useState<number | null>(detail.readiness_mood ?? null);
+  const [pain, setPain] = useState<number | null>(detail.readiness_pain ?? null);
+  const [painLocation, setPainLocation] = useState(detail.pain_location ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -20721,9 +21601,23 @@ function SessionSurveyEditor({
     setSleep(detail.readiness_sleep ?? null);
     setEnergy(detail.readiness_energy ?? null);
     setStress(detail.readiness_stress ?? null);
+    setWorkStress(detail.readiness_work_stress ?? null);
+    setFatigue(detail.readiness_fatigue ?? null);
     setMood(detail.readiness_mood ?? null);
+    setPain(detail.readiness_pain ?? null);
+    setPainLocation(detail.pain_location ?? "");
     setError(null);
-  }, [detail.id, detail.readiness_sleep, detail.readiness_energy, detail.readiness_stress, detail.readiness_mood]);
+  }, [
+    detail.id,
+    detail.readiness_sleep,
+    detail.readiness_energy,
+    detail.readiness_stress,
+    detail.readiness_work_stress,
+    detail.readiness_fatigue,
+    detail.readiness_mood,
+    detail.readiness_pain,
+    detail.pain_location,
+  ]);
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -20741,7 +21635,11 @@ function SessionSurveyEditor({
         readiness_sleep: sleep ?? 0,
         readiness_energy: energy ?? 0,
         readiness_stress: stress ?? 0,
+        readiness_work_stress: workStress ?? 0,
+        readiness_fatigue: fatigue ?? 0,
         readiness_mood: mood ?? 0,
+        readiness_pain: pain ?? 0,
+        pain_location: painLocation,
       });
       await onUpdated();
       onClose();
@@ -20754,7 +21652,11 @@ function SessionSurveyEditor({
             readiness_sleep: sleep ?? 0,
             readiness_energy: energy ?? 0,
             readiness_stress: stress ?? 0,
+            readiness_work_stress: workStress ?? 0,
+            readiness_fatigue: fatigue ?? 0,
             readiness_mood: mood ?? 0,
+            readiness_pain: pain ?? 0,
+            pain_location: painLocation,
           },
         });
         window.dispatchEvent(new Event("gymnote:outbox-changed"));
@@ -20771,7 +21673,10 @@ function SessionSurveyEditor({
     { label: "Sleep", value: sleep, set: setSleep },
     { label: "Energy", value: energy, set: setEnergy },
     { label: "Stress", value: stress, set: setStress },
+    { label: "Work stress", value: workStress, set: setWorkStress },
+    { label: "Fatigue", value: fatigue, set: setFatigue },
     { label: "Mood", value: mood, set: setMood },
+    { label: "Pain", value: pain, set: setPain },
   ];
 
   return createPortal(
@@ -20787,7 +21692,7 @@ function SessionSurveyEditor({
           <div>
             <h3>Pre-session check-in</h3>
             <p className="muted small" style={{ margin: 0 }}>
-              Optional — rate how you feel before starting. 1 = low, 5 = best (5 = calm for stress).
+              Optional — rate how you feel before starting. 1 = low, 5 = best (5 = calm for stress; pain 5 = no pain).
             </p>
           </div>
           <button type="button" className="btn icon" onClick={onClose} disabled={saving} aria-label="Close check-in">
@@ -20815,6 +21720,17 @@ function SessionSurveyEditor({
             </div>
           ))}
         </div>
+        {(pain ?? 0) > 0 && (
+          <label className="auth-field">
+            <span>Pain body part</span>
+            <select className="input" value={painLocation} onChange={(e) => setPainLocation(e.target.value)}>
+              <option value="">Choose body part…</option>
+              {PAIN_BODY_PARTS.map((part) => (
+                <option key={part} value={part}>{part}</option>
+              ))}
+            </select>
+          </label>
+        )}
         {error !== null && <p className="error-text">{error}</p>}
         <div className="survey-modal-actions">
           <button type="button" className="btn" onClick={onClose} disabled={saving}>
@@ -21606,7 +22522,11 @@ function IntakeScreen({
   const [forms, setForms] = useState<IntakeForm[]>([]);
   const [assignments, setAssignments] = useState<IntakeAssignmentSummary[]>([]);
   const [clients, setClients] = useState<RosterClient[]>([]);
-  const [tab, setTab] = useState<"forms" | "assignments">("forms");
+  const [tab, setTab] = usePersistedTab(
+    `gymnote:intake-tab:v1:${isCoach ? "coach" : "client"}:${workspaceId ?? 0}`,
+    "forms",
+    ["forms", "assignments"] as const,
+  );
   const [statusFilter, setStatusFilter] = useState<"all" | "pending" | "submitted" | "reviewed">("all");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
@@ -22469,6 +23389,607 @@ function ClientTrainingPlanScreen({
   );
 }
 
+function mondayOf(dateIso: string): string {
+  const d = parseIsoDate(dateIso);
+  const dow = (d.getDay() + 6) % 7;
+  d.setDate(d.getDate() - dow);
+  return toIsoDate(d);
+}
+
+function WeeklyCheckinCard() {
+  const initial = {
+    week_start: mondayOf(todayIso()),
+    weight: "",
+    body_fat: "",
+    energy: "",
+    sleep: "",
+    wins: "",
+    blockers: "",
+    notes: "",
+  };
+  const [form, setForm] = useState(initial);
+  const [entries, setEntries] = useState<WeeklyCheckin[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const rows = await listMyWeeklyCheckins();
+      setEntries(Array.isArray(rows) ? rows : []);
+    } catch {
+      // non-blocking
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setMsg(null);
+    try {
+      await saveMyWeeklyCheckin({
+        week_start: form.week_start,
+        weight: form.weight !== "" ? Number(form.weight) : undefined,
+        body_fat: form.body_fat !== "" ? Number(form.body_fat) : undefined,
+        energy: form.energy !== "" ? Number(form.energy) : undefined,
+        sleep: form.sleep !== "" ? Number(form.sleep) : undefined,
+        wins: form.wins.trim() || undefined,
+        blockers: form.blockers.trim() || undefined,
+        notes: form.notes.trim() || undefined,
+      });
+      setMsg("Weekly check-in saved.");
+      setForm({ ...initial, week_start: form.week_start });
+      await load();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="card weekly-checkin-card">
+      <h3 className="section-title">Weekly check-in</h3>
+      <p className="muted small">
+        Optional weekly reflection for your coach: measurements, wins, blockers. Sleep/energy here are weekly
+        averages — your per-session check-in covers workout days.
+      </p>
+      {error && <p className="error-text">{error}</p>}
+      {msg && <p className="auth-ok">{msg}</p>}
+      <form className="client-profile-form" onSubmit={(e) => void submit(e)}>
+        <label className="small">Week of
+          <input className="input" type="date" value={form.week_start} onChange={(e) => setForm({ ...form, week_start: e.target.value })} required />
+        </label>
+        <label className="small">Weight
+          <input className="input" type="number" step="0.1" value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} />
+        </label>
+        <label className="small">Body fat %
+          <input className="input" type="number" step="0.1" value={form.body_fat} onChange={(e) => setForm({ ...form, body_fat: e.target.value })} />
+        </label>
+        <label className="small">Weekly energy (1-5)
+          <select className="input" value={form.energy} onChange={(e) => setForm({ ...form, energy: e.target.value })}>
+            <option value="">—</option>
+            {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{n}</option>)}
+          </select>
+        </label>
+        <label className="small">Weekly sleep (1-5)
+          <select className="input" value={form.sleep} onChange={(e) => setForm({ ...form, sleep: e.target.value })}>
+            <option value="">—</option>
+            {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{n}</option>)}
+          </select>
+        </label>
+        <label className="small profile-wide">Wins (one per line)
+          <textarea className="input exercise-textarea" rows={3} placeholder={"e.g.\n- Finished all 4 sessions\n- Back squat PR"} value={form.wins} onChange={(e) => setForm({ ...form, wins: e.target.value })} />
+        </label>
+        <label className="small profile-wide">Blockers (one per line)
+          <textarea className="input exercise-textarea" rows={3} placeholder={"e.g.\n- Work travel\n- Knee soreness"} value={form.blockers} onChange={(e) => setForm({ ...form, blockers: e.target.value })} />
+        </label>
+        <label className="small profile-wide">Notes
+          <textarea className="input exercise-textarea" rows={3} value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} />
+        </label>
+        <button type="submit" className="btn primary" disabled={busy}>{busy ? "Saving…" : "Save weekly check-in"}</button>
+      </form>
+      {entries.length > 0 && (
+        <>
+          <h4 className="section-title">Recent check-ins</h4>
+          <ul className="history-list">
+            {entries.slice(0, 5).map((c) => (
+              <li key={c.id} className="dashboard-session-row">
+                <span>
+                  <strong>Week of {formatShortDate(c.week_start)}</strong>
+                  <span className="muted small">
+                    {c.weight !== null ? ` · ${c.weight}` : ""}
+                    {c.body_fat !== null ? ` · BF ${c.body_fat}%` : ""}
+                    {c.energy !== null ? ` · Energy ${c.energy}/5` : ""}
+                    {c.sleep !== null ? ` · Sleep ${c.sleep}/5` : ""}
+                    {c.wins ? ` · Wins: ${c.wins}` : ""}
+                    {c.blockers ? ` · Blockers: ${c.blockers}` : ""}
+                    {c.notes ? ` · ${c.notes}` : ""}
+                  </span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
+
+function WeeklySummaryCard({
+  workspaceId,
+  clientId,
+  sessions,
+}: {
+  workspaceId: number;
+  clientId: number;
+  sessions: SessionSummary[];
+}) {
+  const [cons, setCons] = useState<ConsistencyData | null>(null);
+  const [metrics, setMetrics] = useState<BodyMetric[]>([]);
+  const [checkins, setCheckins] = useState<WeeklyCheckin[]>([]);
+  const today = todayIso();
+  const start = shiftIsoDate(today, -6);
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      getClientConsistency(workspaceId, clientId, start, today).catch(() => null),
+      listBodyMetrics(workspaceId, clientId).catch(() => []),
+      listClientWeeklyCheckins(workspaceId, clientId).catch(() => []),
+    ]).then(([c, m, w]) => {
+      if (cancelled) return;
+      setCons(c);
+      setMetrics(Array.isArray(m) ? m : []);
+      setCheckins(Array.isArray(w) ? w : []);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceId, clientId, start, today]);
+
+  const weekSessions = sessions.filter((s) => s.session_date >= start && s.session_date <= today);
+  const avg = (key: "readiness_sleep" | "readiness_energy" | "readiness_stress" | "readiness_mood") => {
+    const vals = weekSessions.map((s) => s[key]).filter((v): v is number => typeof v === "number" && v > 0);
+    return vals.length > 0 ? Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10 : null;
+  };
+  const sortedMetrics = [...metrics].sort((a, b) => b.recorded_on.localeCompare(a.recorded_on));
+  const withWeight = sortedMetrics.filter((m) => m.weight !== null);
+  const weightDelta =
+    withWeight.length >= 2 && withWeight[0].weight !== null && withWeight[1].weight !== null
+      ? Math.round((withWeight[0].weight - withWeight[1].weight) * 10) / 10
+      : null;
+  const lastActive = weekSessions.length > 0
+    ? weekSessions.map((s) => s.session_date).sort().slice(-1)[0]
+    : sessions.map((s) => s.session_date).sort().slice(-1)[0] ?? null;
+
+  const notes: string[] = [];
+  if (cons) {
+    if (cons.assigned_total > 0 && cons.assigned_completed < cons.assigned_total) {
+      notes.push(`${cons.assigned_total - cons.assigned_completed} assigned workout${cons.assigned_total - cons.assigned_completed === 1 ? "" : "s"} not completed this week`);
+    }
+    if (cons.sessions_logged > 0 && cons.sessions_finished < cons.sessions_logged) {
+      notes.push(`${cons.sessions_logged - cons.sessions_finished} workout${cons.sessions_logged - cons.sessions_finished === 1 ? "" : "s"} not finished`);
+    }
+    if (cons.blocks_total > cons.blocks_done) {
+      notes.push(`${cons.blocks_total - cons.blocks_done} exercise${cons.blocks_total - cons.blocks_done === 1 ? "" : "s"} skipped`);
+    }
+    if (cons.weeks_with_metrics === 0 && cons.metrics_entries === 0) {
+      notes.push("No weight/measurement logged this week");
+    }
+  }
+
+  return (
+    <div className="card weekly-summary-card">
+      <h3 className="section-title">This week — auto summary</h3>
+      <div className="weekly-summary-grid">
+        <div><span className="muted small">Assigned completed</span><strong>{cons ? `${cons.assigned_completed}/${cons.assigned_total}` : "—"}</strong></div>
+        <div><span className="muted small">Workouts finished</span><strong>{cons ? `${cons.sessions_finished}/${cons.sessions_logged}` : "—"}</strong></div>
+        <div><span className="muted small">Sleep avg</span><strong>{avg("readiness_sleep") ?? "—"}</strong></div>
+        <div><span className="muted small">Energy avg</span><strong>{avg("readiness_energy") ?? "—"}</strong></div>
+        <div><span className="muted small">Weight change</span><strong>{weightDelta !== null ? `${weightDelta > 0 ? "+" : ""}${weightDelta}` : "—"}</strong></div>
+        <div><span className="muted small">Last active</span><strong>{lastActive ? formatShortDate(lastActive) : "—"}</strong></div>
+      </div>
+      {notes.length > 0 ? (
+        <ul className="weekly-summary-notes small">
+          {notes.map((n, i) => <li key={i}>{n}</li>)}
+        </ul>
+      ) : (
+        <p className="muted small">All clear for this week.</p>
+      )}
+      {checkins.length > 0 && (
+        <>
+          <h4 className="section-title">Client weekly check-ins</h4>
+          <ul className="history-list">
+            {checkins.slice(0, 3).map((c) => (
+              <li key={c.id} className="dashboard-session-row">
+                <span>
+                  <strong>Week of {formatShortDate(c.week_start)}</strong>
+                  <span className="muted small">
+                    {c.weight !== null ? ` · ${c.weight}` : ""}
+                    {c.body_fat !== null ? ` · BF ${c.body_fat}%` : ""}
+                    {c.energy !== null ? ` · Energy ${c.energy}/5` : ""}
+                    {c.sleep !== null ? ` · Sleep ${c.sleep}/5` : ""}
+                    {c.wins ? ` · Wins: ${c.wins}` : ""}
+                    {c.blockers ? ` · Blockers: ${c.blockers}` : ""}
+                    {c.notes ? ` · ${c.notes}` : ""}
+                  </span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
+
+function InfoTip({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+  return (
+    <span className="info-tip-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className={"info-tip" + (open ? " open" : "")}
+        aria-label={text}
+        aria-expanded={open}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
+      >
+        i
+      </button>
+      {open && (
+        <span className="info-tip-popover" role="tooltip">
+          {text}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function ConsistencyPanel({
+  workspaceId,
+  clientId,
+  startDate,
+  endDate,
+}: {
+  workspaceId?: number;
+  clientId?: number;
+  startDate: string;
+  endDate: string;
+}) {
+  const [data, setData] = useState<ConsistencyData | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = workspaceId && clientId
+      ? getClientConsistency(workspaceId, clientId, startDate, endDate)
+      : getMyConsistency(startDate, endDate);
+    load
+      .then((res) => {
+        if (!cancelled) {
+          setData(res);
+          setError(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceId, clientId, startDate, endDate]);
+
+  if (error) return <p className="error-text">{error}</p>;
+  if (!data) return <p className="muted small">Loading consistency…</p>;
+
+  const pct = (done: number, total: number): number | null =>
+    total > 0 ? Math.round((done / Math.max(1, total)) * 100) : null;
+  const rows: { label: string; done: number; total: number; hint: string; action: string; group: string }[] = [
+    {
+      group: "Attending",
+      label: "Showed up",
+      done: data.assigned_completed,
+      total: data.assigned_total,
+      hint: "Assigned sessions started or logged in the period ÷ assigned sessions scheduled. Starting an assigned workout marks it attended.",
+      action: "Start or log assigned sessions from your Training Plan",
+    },
+    {
+      group: "Attending",
+      label: "Finished workouts",
+      done: data.sessions_finished,
+      total: data.sessions_logged,
+      hint: "Sessions marked finished with Finish Workout ÷ all sessions logged in the period.",
+      action: "Tap Finish Workout when you're done",
+    },
+    {
+      group: "Completing",
+      label: "Exercises done",
+      done: data.blocks_done,
+      total: data.blocks_total,
+      hint: "Exercises with at least one completed set ÷ total exercises in the period's logged workouts.",
+      action: "Complete at least one set per exercise",
+    },
+    {
+      group: "Completing",
+      label: "Sets done",
+      done: data.sets_completed,
+      total: data.sets_total,
+      hint: "Completed sets ÷ all set rows (planned sets) in the period's logged workouts.",
+      action: "Check off the remaining sets",
+    },
+    {
+      group: "Completing",
+      label: "Sets with data filled",
+      done: data.sets_filled,
+      total: data.sets_completed,
+      hint: "Completed sets with weight, reps, time, distance or calories entered ÷ completed sets.",
+      action: "Log weight/reps (or time/distance) on completed sets",
+    },
+    {
+      group: "Targets",
+      label: "Assigned reps hit",
+      done: data.target_reps_hit,
+      total: data.target_reps_total,
+      hint: "Completed sets matching the exercise's target reps/time from the assigned template ÷ completed sets on exercises with a target. Applies to sessions started from templates after targets were stored.",
+      action: "Complete assigned sets within target reps/time",
+    },
+    {
+      group: "Targets",
+      label: "Assigned weights hit",
+      done: data.target_weight_hit,
+      total: data.target_weight_total,
+      hint: "Completed sets matching the exercise's numeric target weight (within 0.01) ÷ completed sets on exercises with a numeric weight target.",
+      action: "Use the assigned weights on target sets",
+    },
+    {
+      group: "Logging",
+      label: "Check-ins done",
+      done: data.checkin_sessions,
+      total: data.sessions_logged,
+      hint: "Sessions with the pre-session readiness/goal check-in filled ÷ sessions logged.",
+      action: "Fill the pre-session check-in",
+    },
+    {
+      group: "Logging",
+      label: "Session notes",
+      done: data.notes_sessions,
+      total: data.sessions_logged,
+      hint: "Sessions with workout notes ÷ sessions logged.",
+      action: "Add brief notes to your workouts",
+    },
+    {
+      group: "Logging",
+      label: "Weight / measurements",
+      done: data.weeks_with_metrics,
+      total: data.total_weeks,
+      hint: "Weeks in the period with at least one weight/body measurement entry ÷ weeks in the period.",
+      action: "Log weight or body measurements weekly",
+    },
+  ];
+
+  const rowPct = (r: { done: number; total: number }) => pct(r.done, r.total);
+  const validPcts = rows.map(rowPct).filter((v): v is number => v !== null);
+  const overallPct = validPcts.length > 0 ? Math.round(validPcts.reduce((a, b) => a + b, 0) / validPcts.length) : null;
+  const groupOrder = ["Attending", "Completing", "Targets", "Logging"];
+  const groupedRows = groupOrder
+    .map((group) => ({ group, rows: rows.filter((r) => r.group === group) }))
+    .filter((g) => g.rows.length > 0);
+  const keyRows = [rows[0], rows[1], rows[3]];
+  const overallTone = overallPct === null ? "na" : overallPct >= 85 ? "good" : overallPct >= 60 ? "mid" : "low";
+
+  const toFix = rows.filter((r) => {
+    const p = pct(r.done, r.total);
+    return p !== null && p < 100;
+  });
+
+  // Heatmap: honor the selected period; all-time starts at the earliest activity.
+  const dayMap = new Map(data.days.map((d) => [d.date, d]));
+  const isAllTime = startDate <= "1970-01-02";
+  const earliestDay = data.days.reduce<string | null>(
+    (min, d) => (min === null || d.date < min ? d.date : min),
+    null,
+  );
+  const rangeStartDisplay = isAllTime ? earliestDay ?? shiftIsoDate(endDate, -83) : startDate;
+  const rangeStart = parseIsoDate(rangeStartDisplay);
+  const rangeEnd = parseIsoDate(endDate);
+  // Align to full Mon–Sun weeks.
+  rangeStart.setDate(rangeStart.getDate() - ((rangeStart.getDay() + 6) % 7));
+  rangeEnd.setDate(rangeEnd.getDate() + (6 - ((rangeEnd.getDay() + 6) % 7)));
+  const weeks: { date: string; sessions: number; sets: number }[][] = [];
+  const cursor = new Date(rangeStart);
+  while (cursor <= rangeEnd) {
+    const week: { date: string; sessions: number; sets: number }[] = [];
+    for (let d = 0; d < 7; d++) {
+      const iso = toIsoDate(cursor);
+      const entry = dayMap.get(iso);
+      week.push({ date: iso, sessions: entry?.sessions ?? 0, sets: entry?.completed_sets ?? 0 });
+      cursor.setDate(cursor.getDate() + 1);
+    }
+    weeks.push(week);
+  }
+  // Group weeks into month blocks (by week midpoint) so months are spaced and labeled.
+  const endYear = endDate.slice(0, 4);
+  const monthBlocks: { ym: string; label: string; weeks: typeof weeks }[] = [];
+  for (const week of weeks) {
+    const ym = week[3].date.slice(0, 7);
+    const [y, m] = ym.split("-").map(Number);
+    const mon = new Date(y, m - 1, 1).toLocaleDateString(undefined, { month: "short" });
+    const label = String(y) === endYear ? mon : `${mon} '${String(y).slice(-2)}`;
+    const last = monthBlocks[monthBlocks.length - 1];
+    if (last && last.ym === ym) last.weeks.push(week);
+    else monthBlocks.push({ ym, label, weeks: [week] });
+  }
+  const heatRangeLabel = `${formatShortDate(rangeStartDisplay)} – ${formatShortDate(endDate)}`;
+
+  return (
+    <div className="consistency-panel">
+      <div className="card consistency-scorecard">
+        <div className="consistency-scorecard-head">
+          <div>
+            <h3 className="section-title">
+              Client behaviors{" "}
+              <InfoTip text="Behavioral consistency: whether the client shows up, finishes workouts, completes exercises/sets/targets and logs check-ins, notes and measurements." />
+            </h3>
+            <p className="muted small consistency-subtitle">How consistently you follow through on the behaviors that drive results.</p>
+          </div>
+          <div className={"consistency-overall tone-" + overallTone}>
+            <span className="consistency-overall-value">{overallPct === null ? "—" : `${overallPct}%`}</span>
+            <span className="consistency-overall-label">Overall</span>
+          </div>
+        </div>
+
+        <div className="consistency-highlights">
+          {keyRows.map((r) => {
+            const p = pct(r.done, r.total);
+            return (
+              <div className="consistency-highlight" key={r.label}>
+                <div className="consistency-highlight-top">
+                  <span className="consistency-highlight-label">
+                    {r.label} <InfoTip text={r.hint} />
+                  </span>
+                  <strong>{p === null ? "—" : `${p}%`}</strong>
+                </div>
+                <div className="consistency-bar">
+                  <div className={"consistency-bar-fill tone-" + (p === null ? "na" : p >= 85 ? "good" : p >= 60 ? "mid" : "low")} style={{ width: `${p ?? 0}%` }} />
+                </div>
+                <span className="muted small">{r.total > 0 ? `${r.done} of ${r.total}` : "No data yet"}</span>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="consistency-groups">
+          {groupedRows.map(({ group, rows: grows }) => (
+            <div className="consistency-group" key={group}>
+              <h4 className="consistency-group-title">{group}</h4>
+              <ul className="consistency-rows">
+                {grows.map((r) => {
+                  const p = pct(r.done, r.total);
+                  return (
+                    <li key={r.label} className="consistency-row">
+                      <div className="consistency-row-head">
+                        <span className="consistency-row-label">
+                          {r.label} <InfoTip text={r.hint} />
+                        </span>
+                        <span className="consistency-row-value">
+                          <strong>{p === null ? "—" : `${p}%`}</strong>
+                          <span className="muted small">{r.total > 0 ? `${r.done}/${r.total}` : "No data"}</span>
+                        </span>
+                      </div>
+                      <div className="consistency-bar">
+                        <div
+                          className={"consistency-bar-fill tone-" + (p === null ? "na" : p >= 85 ? "good" : p >= 60 ? "mid" : "low")}
+                          style={{ width: `${p ?? 0}%` }}
+                        />
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {toFix.length > 0 && (
+        <div className="card consistency-fix-card">
+          <h3 className="section-title">What to work on</h3>
+          <div className="consistency-fix-list">
+            {toFix.slice(0, 5).map((r) => {
+              const p = pct(r.done, r.total);
+              return (
+                <div className="consistency-fix-item" key={r.label}>
+                  <div className="consistency-fix-head">
+                    <strong>{r.label}</strong>
+                    <span className="muted small">{r.done}/{r.total} ({p}%)</span>
+                  </div>
+                  <span className="consistency-fix-action">{r.action}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="card consistency-heat-card">
+        <h3 className="section-title">
+          Training calendar{" "}
+          <InfoTip text="Each square is one day; darker squares mean more completed sets logged that day." />
+        </h3>
+        <p className="muted small heat-range">Showing {heatRangeLabel}</p>
+        <div className="consistency-heatmap" role="group" aria-label="Workout calendar heatmap">
+          <div className="heat-weekday-labels" aria-hidden="true">
+            {["Mon", "", "Wed", "", "Fri", "", "Sun"].map((l, i) => (
+              <span key={i}>{l}</span>
+            ))}
+          </div>
+          <div className="heat-grid-scroll">
+            <div className="heat-months">
+              {monthBlocks.map((block) => (
+                <div className="heat-month-block" key={block.ym}>
+                  <span className="heat-month-label" title={block.ym}>{block.label}</span>
+                  <div className="heat-month-weeks">
+                    {block.weeks.map((week, wi) => (
+                      <div className="heat-week" key={wi}>
+                        {week.map((day) => {
+                          const level =
+                            day.sessions === 0 ? 0 : day.sets >= 12 ? 4 : day.sets >= 7 ? 3 : day.sets >= 3 ? 2 : 1;
+                          const label = `${day.date}: ${day.sessions} session${day.sessions === 1 ? "" : "s"}, ${day.sets} completed set${day.sets === 1 ? "" : "s"}`;
+                          return (
+                            <span
+                              key={day.date}
+                              className={"heat-cell heat-" + level}
+                              title={label}
+                              aria-label={label}
+                            />
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+        <div className="heat-legend muted small">
+          <span>Less</span>
+          <span className="heat-cell heat-0" />
+          <span className="heat-cell heat-1" />
+          <span className="heat-cell heat-2" />
+          <span className="heat-cell heat-3" />
+          <span className="heat-cell heat-4" />
+          <span>More</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function DexaImportPanel({ scans, onChanged }: { scans: DexaScan[]; onChanged: () => void }) {
   const [drafts, setDrafts] = useState<DexaScanDraft[]>([]);
   const [mappedFields, setMappedFields] = useState<string[]>([]);
@@ -22905,7 +24426,24 @@ function ClientProgressScreen({
   currentUserId: number;
   unit: WeightUnit;
 }) {
-  const [tab, setTab] = useState<"overview" | "strength" | "body">("overview");
+  const progressTabKey = "gymnote:progress-tab:v1:" + currentUserId;
+  const [tab, setTabState] = useState<"overview" | "consistency" | "strength" | "body">(() => {
+    try {
+      const saved = localStorage.getItem(progressTabKey);
+      if (saved === "overview" || saved === "consistency" || saved === "strength" || saved === "body") return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return "overview";
+  });
+  function setTab(next: "overview" | "consistency" | "strength" | "body") {
+    setTabState(next);
+    try {
+      localStorage.setItem(progressTabKey, next);
+    } catch {
+      // ignore storage errors
+    }
+  }
   const [period, setPeriod] = useState<StatsPeriod>("all");
   const [customStart, setCustomStart] = useState<string>(() => shiftIsoDate(todayIso(), -89));
   const [customEnd, setCustomEnd] = useState<string>(() => todayIso());
@@ -22971,6 +24509,143 @@ function ClientProgressScreen({
     void loadExtras();
   }, [loadExtras]);
 
+  const emptyGoalForm = {
+    title: "",
+    metric_type: "body_weight",
+    exercise_id: "",
+    start_value: "",
+    start_date: todayIso(),
+    target_value: "",
+    range_low: "",
+    range_high: "",
+    unit: "lb",
+    target_date: "",
+    notes: "",
+  };
+  const [showGoalForm, setShowGoalForm] = useState(false);
+  const [editingGoalId, setEditingGoalId] = useState<number | null>(null);
+  const [goalForm, setGoalForm] = useState(emptyGoalForm);
+  const [goalExercises, setGoalExercises] = useState<Exercise[]>([]);
+  const [goalBusy, setGoalBusy] = useState(false);
+  const [goalError, setGoalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!showGoalForm || goalExercises.length > 0) return;
+    listExercises()
+      .then((rows) => setGoalExercises(Array.isArray(rows) ? rows : []))
+      .catch(() => {});
+  }, [showGoalForm, goalExercises.length]);
+
+  const goalMetricMeta = GOAL_METRIC_OPTIONS.find((m) => m.value === goalForm.metric_type);
+
+  function closeGoalForm() {
+    setShowGoalForm(false);
+    setEditingGoalId(null);
+    setGoalForm(emptyGoalForm);
+    setGoalError(null);
+  }
+
+  function startAddGoal() {
+    setEditingGoalId(null);
+    setGoalForm(emptyGoalForm);
+    setGoalError(null);
+    setShowGoalForm(true);
+  }
+
+  function startEditGoal(g: ClientGoal) {
+    setEditingGoalId(g.id);
+    setGoalError(null);
+    setGoalForm({
+      title: g.title,
+      metric_type: g.metric_type,
+      exercise_id: g.exercise_id !== null ? String(g.exercise_id) : "",
+      start_value: g.start_value !== null ? String(g.start_value) : "",
+      start_date: g.start_date ?? todayIso(),
+      target_value: g.target_value !== null ? String(g.target_value) : "",
+      range_low: g.range_low !== null ? String(g.range_low) : "",
+      range_high: g.range_high !== null ? String(g.range_high) : "",
+      unit: g.unit ?? unit,
+      target_date: g.target_date ?? "",
+      notes: g.notes ?? "",
+    });
+    setShowGoalForm(true);
+  }
+
+  async function saveMyGoal(e: FormEvent) {
+    e.preventDefault();
+    setGoalError(null);
+    if (!goalForm.title.trim() || !goalForm.target_date) {
+      setGoalError("Title and target date are required.");
+      return;
+    }
+    const hasRange = goalForm.range_low !== "" && goalForm.range_high !== "";
+    if (!goalForm.target_value && !hasRange) {
+      setGoalError("Enter a target value or a low/high range.");
+      return;
+    }
+    if (hasRange && Number(goalForm.range_low) >= Number(goalForm.range_high)) {
+      setGoalError("Range low must be less than range high.");
+      return;
+    }
+    if (goalMetricMeta?.exercise && !goalForm.exercise_id) {
+      setGoalError("Choose an exercise for this goal.");
+      return;
+    }
+    setGoalBusy(true);
+    try {
+      if (editingGoalId !== null) {
+        await updateMyGoal(editingGoalId, {
+          title: goalForm.title.trim(),
+          start_value: goalForm.start_value !== "" ? Number(goalForm.start_value) : undefined,
+          start_date: goalForm.start_date || undefined,
+          target_value: goalForm.target_value !== "" ? Number(goalForm.target_value) : undefined,
+          range_low: hasRange ? Number(goalForm.range_low) : undefined,
+          range_high: hasRange ? Number(goalForm.range_high) : undefined,
+          unit: goalForm.unit || undefined,
+          target_date: goalForm.target_date,
+          notes: goalForm.notes.trim() || undefined,
+        });
+      } else {
+        const ex = goalExercises.find((x) => x.id === Number(goalForm.exercise_id));
+        await createMyGoal({
+          title: goalForm.title.trim(),
+          category: goalMetricMeta?.exercise
+            ? "strength"
+            : goalForm.metric_type.startsWith("body") || goalForm.metric_type.startsWith("dexa")
+              ? "body"
+              : "custom",
+          metric_type: goalForm.metric_type as ClientGoal["metric_type"],
+          exercise_id: goalMetricMeta?.exercise && ex ? ex.id : undefined,
+          exercise_name: goalMetricMeta?.exercise && ex ? ex.name : undefined,
+          start_value: goalForm.start_value !== "" ? Number(goalForm.start_value) : undefined,
+          start_date: goalForm.start_date || undefined,
+          target_value: goalForm.target_value !== "" ? Number(goalForm.target_value) : undefined,
+          range_low: hasRange ? Number(goalForm.range_low) : undefined,
+          range_high: hasRange ? Number(goalForm.range_high) : undefined,
+          unit: goalForm.unit || undefined,
+          target_date: goalForm.target_date,
+          notes: goalForm.notes.trim() || undefined,
+        });
+      }
+      closeGoalForm();
+      await loadExtras();
+    } catch (err) {
+      setGoalError(errorMessage(err));
+    } finally {
+      setGoalBusy(false);
+    }
+  }
+
+  async function removeMyGoal(g: ClientGoal) {
+    if (!window.confirm(`Delete goal "${g.title}"?`)) return;
+    try {
+      await deleteMyGoal(g.id);
+      await loadExtras();
+    } catch (err) {
+      setGoalError(errorMessage(err));
+    }
+  }
+
   const periodLabel =
     period === "all"
       ? "All time"
@@ -23023,6 +24698,8 @@ function ClientProgressScreen({
 
   const activeGoals = goals.filter((g) => g.status === "active");
   const endedGoals = goals.filter((g) => g.status !== "active");
+  const recentEndedGoals = endedGoals.filter(goalEndedWithin30Days);
+  const olderEndedGoals = endedGoals.filter((g) => !goalEndedWithin30Days(g));
 
   const periodAssignments = assignments.filter((a) => {
     const d = a.scheduled_date ?? a.start_date;
@@ -23078,6 +24755,7 @@ function ClientProgressScreen({
         {(
           [
             ["overview", "Overview"],
+            ["consistency", "Consistency"],
             ["strength", "Strength"],
             ["body", "Body"],
           ] as const
@@ -23098,21 +24776,102 @@ function ClientProgressScreen({
       {tab === "overview" && (
         <>
           <div className="card self-goals-card">
-            <h3 className="section-title">My goals</h3>
-            {activeGoals.length === 0 ? (
-              <p className="muted small">No active goals yet — your coach can add goals from your client profile.</p>
+            <div className="dashboard-card-head">
+              <h3 className="section-title">My goals</h3>
+              <button
+                type="button"
+                className="btn small primary"
+                onClick={() => (showGoalForm ? closeGoalForm() : startAddGoal())}
+              >
+                {showGoalForm ? "Cancel" : "Add goal"}
+              </button>
+            </div>
+            {goalError && <p className="error-text">{goalError}</p>}
+            {showGoalForm && (
+              <form className="client-profile-form my-goal-form" onSubmit={(e) => void saveMyGoal(e)}>
+                <label className="small profile-wide">Title
+                  <input className="input" placeholder="e.g. Reach 175 lb" value={goalForm.title} onChange={(e) => setGoalForm({ ...goalForm, title: e.target.value })} required />
+                </label>
+                {editingGoalId !== null && (
+                  <p className="muted small profile-wide">Editing “{goalForm.title}” — metric/exercise stay fixed.</p>
+                )}
+                <label className="small">Metric
+                  <select className="input" disabled={editingGoalId !== null} value={goalForm.metric_type} onChange={(e) => setGoalForm({ ...goalForm, metric_type: e.target.value })}>
+                    {GOAL_METRIC_OPTIONS.map((m) => (
+                      <option key={m.value} value={m.value}>{m.label}</option>
+                    ))}
+                  </select>
+                </label>
+                {goalMetricMeta?.exercise && (
+                  <label className="small">Exercise
+                    <select className="input" disabled={editingGoalId !== null} value={goalForm.exercise_id} onChange={(e) => setGoalForm({ ...goalForm, exercise_id: e.target.value })}>
+                      <option value="">Choose exercise…</option>
+                      {goalExercises.map((ex) => (
+                        <option key={ex.id} value={ex.id}>{ex.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <label className="small">Baseline value
+                  <input className="input" type="number" step="0.1" value={goalForm.start_value} onChange={(e) => setGoalForm({ ...goalForm, start_value: e.target.value })} />
+                </label>
+                <label className="small">Baseline date
+                  <input className="input" type="date" value={goalForm.start_date} onChange={(e) => setGoalForm({ ...goalForm, start_date: e.target.value })} />
+                </label>
+                <label className="small">Target value
+                  <input className="input" type="number" step="0.1" value={goalForm.target_value} onChange={(e) => setGoalForm({ ...goalForm, target_value: e.target.value })} />
+                </label>
+                <label className="small">Range low (optional)
+                  <input className="input" type="number" step="0.1" value={goalForm.range_low} onChange={(e) => setGoalForm({ ...goalForm, range_low: e.target.value })} />
+                </label>
+                <label className="small">Range high (optional)
+                  <input className="input" type="number" step="0.1" value={goalForm.range_high} onChange={(e) => setGoalForm({ ...goalForm, range_high: e.target.value })} />
+                </label>
+                <label className="small">Unit
+                  <select className="input" value={goalForm.unit} onChange={(e) => setGoalForm({ ...goalForm, unit: e.target.value })}>
+                    <option value="lb">lb</option>
+                    <option value="kg">kg</option>
+                    <option value="%">%</option>
+                    <option value="reps">reps</option>
+                    <option value="cm²">cm²</option>
+                    <option value="g/cm²">g/cm²</option>
+                  </select>
+                </label>
+                <label className="small">Target date
+                  <input className="input" type="date" value={goalForm.target_date} onChange={(e) => setGoalForm({ ...goalForm, target_date: e.target.value })} required />
+                </label>
+                <label className="small profile-wide">Notes
+                  <input className="input" value={goalForm.notes} onChange={(e) => setGoalForm({ ...goalForm, notes: e.target.value })} />
+                </label>
+                <button type="submit" className="btn primary" disabled={goalBusy}>
+                  {goalBusy ? "Saving…" : editingGoalId !== null ? "Save changes" : "Save goal"}
+                </button>
+                <p className="muted small profile-wide">Your coach can review and adjust targets to keep them realistic.</p>
+              </form>
+            )}
+            {activeGoals.length === 0 && recentEndedGoals.length === 0 ? (
+              <p className="muted small">No goals yet — add one above, and your coach can refine it.</p>
             ) : (
               <div className="goals-list">
-                {activeGoals.map((g) => (
-                  <GoalProgressView key={g.id} goal={g} />
+                {[...activeGoals, ...recentEndedGoals].map((g) => (
+                  <div key={g.id} className="goal-row">
+                    <GoalProgressView goal={g} />
+                    <div className="goal-client-actions">
+                      <button type="button" className="btn small" onClick={() => startEditGoal(g)}>Edit</button>
+                      <button type="button" className="btn small danger-outline" onClick={() => void removeMyGoal(g)}>Delete</button>
+                    </div>
+                  </div>
                 ))}
               </div>
             )}
-            {endedGoals.length > 0 && (
+            {recentEndedGoals.length > 0 && activeGoals.length === 0 && (
+              <p className="muted small">Recently completed / ended goals stay here for 30 days.</p>
+            )}
+            {olderEndedGoals.length > 0 && (
               <details className="goal-ended-details">
-                <summary className="small muted">Completed / ended goals ({endedGoals.length})</summary>
+                <summary className="small muted">Completed / ended goals ({olderEndedGoals.length})</summary>
                 <div className="goals-list">
-                  {endedGoals.map((g) => (
+                  {olderEndedGoals.map((g) => (
                     <GoalProgressView key={g.id} goal={g} />
                   ))}
                 </div>
@@ -23120,24 +24879,25 @@ function ClientProgressScreen({
             )}
           </div>
 
+          <WeeklyCheckinCard />
           {periodControls()}
           {statsError !== null && <p className="error-text">{errorMessage(statsError)}</p>}
           <div className="stats-grid">
             <div className="card stat">
               <span className="stat-value">{stats?.total_workouts ?? "—"}</span>
-              <span className="muted small">Workouts · {periodLabel}</span>
+              <span className="muted small">Workouts · {periodLabel} <InfoTip text="Number of sessions you logged during the selected period." /></span>
             </div>
             <div className="card stat">
               <span className="stat-value">{stats?.completed_sets ?? "—"}</span>
-              <span className="muted small">Completed sets</span>
+              <span className="muted small">Completed sets <InfoTip text="Set rows you checked off as completed in the selected period." /></span>
             </div>
             <div className="card stat">
               <span className="stat-value">{stats?.weekly_streak ?? "—"}</span>
-              <span className="muted small">Weekly streak</span>
+              <span className="muted small">Weekly streak <InfoTip text="Consecutive weeks up to now with at least one logged workout." /></span>
             </div>
             <div className="card stat">
               <span className="stat-value">{periodAssignments.length > 0 ? `${completedAssignments}/${periodAssignments.length}` : "—"}</span>
-              <span className="muted small">Assigned completed{periodAssignments.length > 0 ? ` (${assignPct}%)` : ""}</span>
+              <span className="muted small">Assigned completed{periodAssignments.length > 0 ? ` (${assignPct}%)` : ""} <InfoTip text="Assigned workouts you started/logged ÷ assigned workouts scheduled in the period." /></span>
             </div>
           </div>
           {periodAssignments.length > 0 && (
@@ -23167,6 +24927,13 @@ function ClientProgressScreen({
               </ul>
             </div>
           )}
+        </>
+      )}
+
+      {tab === "consistency" && (
+        <>
+          {periodControls()}
+          <ConsistencyPanel startDate={startDate} endDate={endDate} />
         </>
       )}
 

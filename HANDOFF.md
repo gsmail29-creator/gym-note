@@ -1,14 +1,13 @@
 # GymNote Handoff
 
-**Last commit:** `cd0716d` on `main` — `ops: add health endpoint and Oracle ARM/Funnel deployment tooling` (docs updated in the follow-up handoff commit)
+**Last commit:** `79d4ed4` on `main` — `feat: stats/goals revamp with ranges, pace diagnostics, DEXA CSV import and client progress tabs` (previous: `6b4cfe4`).
 
-**Working tree:** clean after the handoff update. See §8/§9 for product features and §10 for hosting/deployment decisions.
+**Working tree:** dirty — uncommitted behavioral-consistency/check-in work in `src/db.rs`, `src/lib.rs`, `tests/api_integration.rs`, `web/src/{App.tsx,api.ts,styles.css}`, plus untracked `scripts/seed_test_accounts.py`. See §11. §8/§9 features were committed (`0f2572c`/`0701d46`/subsequent) and are now superseded by newer commits.
 
 **Verification (last run):**
-- `cargo test` → **114 passed, 0 failed**
-- `npm --prefix web run build` → passes (`tsc --noEmit` + vite build)
-- `gymnote-backend.service` active on `:3000` serving current binary + `web/dist` (200)
-- DB: 49 tables, 297 exercises, 297 with description/cues/equipment, 614 free-exercise-db demo image links, 8 custom templates, 3 multi-week programs, 20 workout assignments.
+- `cargo test` → **117 passed, 0 failed**
+- `npm --prefix web run build` → passes after adding missing TS types/exports in `web/src/api.ts` (`readiness_fatigue`/`readiness_work_stress`/`readiness_pain`/`pain_location` on session types; `createMyGoal`/`updateMyGoal`/`deleteMyGoal`)
+- DB: 52 tables, 297 exercises, 297 with description/cues/equipment, 614 free-exercise-db demo image links, 17 templates, 3 multi-week programs, 126 workout assignments.
 
 **Design docs:** `.kiro/HIGH_LEVEL_DESIGN.md` + `.kiro/designs/<area>.md` (low-level designs). See `.kiro/README.md`.
 
@@ -18,7 +17,7 @@
 
 - **Rust Backend (`src/`):**
   - [src/main.rs](src/main.rs): serves `web/dist`; env `GYM_NOTE_DB`, `GYM_NOTE_PORT`, `GYM_NOTE_WEB_DIR`; listens `0.0.0.0:3000`; `GYM_NOTE_EXERCISE_MEDIA_DIR` (default `uploads/exercises`) served at `/exercise-images`.
-  - [src/db.rs](src/db.rs): SQLite schema + idempotent migrations. 42 tables. Key recent migrations: `migrate_user_settings` (timezone/currency/theme), `migrate_billing_v2` (tax/invoice line items/seller snapshot), `migrate_workspaces`, `migrate_exercises_v2` (aliases, duplicate merges, block source names), `migrate_exercises_context` (context/favorites/media/equipment + starter text), `migrate_program_builder` (template metadata + block prescription fields).
+  - [src/db.rs](src/db.rs): SQLite schema + idempotent migrations. 52 tables. Key recent migrations: `migrate_user_settings` (timezone/currency/theme), `migrate_billing_v2` (tax/invoice line items/seller snapshot), `migrate_workspaces`, `migrate_exercises_v2` (aliases, duplicate merges, block source names), `migrate_exercises_context` (context/favorites/media/equipment + starter text), `migrate_program_builder` (template metadata + block prescription fields).
   - [src/lib.rs](src/lib.rs): Axum routes; auth cookie/Bearer, 30-min idle timeout, invite-only signup, rate limits.
     - **Workspaces/coaching:** workspace CRUD/members/roster, dashboard/reviews, client profile tabs, goals/milestones, item/session comments, grading/feedback share, notifications/web push.
     - **Scheduling:** working hours → auto slots, spots/group capacity, recurring series, trainer slots/bookings, cutoffs/advance window, UTC storage + per-user IANA timezone localization, FullCalendar v7.
@@ -209,3 +208,24 @@ Goal: get the first customer (trainer switching from TrainerHeroic) with low fri
 3. Set `/etc/gymnote-backup.env` (passphrase + rclone remote), run restore drill once; set Oracle billing budget alert.
 4. Add external uptime monitor on the Funnel `/api/health`; verify idle-guard timer; confirm PWA install on Android.
 5. Implement/verify v1 security items (rate limits, Turnstile, headers, invite-only) and trainer import/export flow.
+
+---
+
+## 11. Current Uncommitted Work (behavioral consistency + check-ins)
+
+- **DB migrations (`src/db.rs`):**
+  - `migrate_session_checkin_extras`: table `session_checkin_extras` (fatigue, work_stress, pain_severity, pain_location per session).
+  - `migrate_block_targets`: adds `blocks.target_reps` / `blocks.target_weight` (copied onto session blocks for consistency checks).
+  - `migrate_weekly_checkins`: table `weekly_checkins` (per-user week_start unique; weight, body_fat, energy 1–5, sleep 1–5, wins/blockers/notes).
+- **Backend (`src/lib.rs`):**
+  - Client self-service goals: `GET/POST /api/me/goals`, `PATCH/DELETE /api/me/goals/{id}` (`create_my_goal`/`update_my_goal`/`delete_my_goal`), pace fields null for self goals.
+  - Session check-in extras exposed as `readiness_fatigue`, `readiness_work_stress`, `readiness_pain`, `pain_location` on create/update/detail; session blocks include `target_reps`/`target_weight`.
+  - Weekly check-ins: `GET/POST /api/me/weekly-checkins`, `GET /api/workspaces/{ws}/clients/{client}/weekly-checkins`.
+  - Consistency metrics: `GET /api/me/consistency?start=&end=` and `GET /api/workspaces/{ws}/clients/{client}/consistency` (`ConsistencyData`: workout days, sessions assigned/completed, blocks/sets completed, notes/checkins/metrics, target reps/weight hit, daily heatmap).
+- **Frontend (`web/src/App.tsx`, `api.ts`, `styles.css`):**
+  - `ConsistencyPanel` with overall score, grouped breakdown, fix suggestions, workout calendar heatmap; client Progress tabs persisted `overview/consistency/strength/body`, coach progress tabs `overview/consistency/strength/history`.
+  - `WeeklyCheckinCard` + `WeeklySummaryCard`; session check-in UI adds work stress/fatigue/pain + pain location selects; self-goal create/edit/delete via `/api/me/goals`; `InfoTip`.
+  - `api.ts`: `getMyConsistency`, `getClientConsistency`, `WeeklyCheckin` list/save + client list, `createMyGoal`/`updateMyGoal`/`deleteMyGoal`.
+- **Tests:** `client_self_goals_and_checkin_extras` (client goal CRUD, session check-in extras set/clear). Total 117 passing.
+- **Script:** `scripts/seed_test_accounts.py` — idempotent rich test account/demo seeding (trainer@test.local/client@test.local + demo clients, programs, assignments, data); untracked, not run as part of verification.
+- **Next:** restart backend to serve new schema/routes, spot-check UI, then commit this work and update this handoff.

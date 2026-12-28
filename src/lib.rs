@@ -174,6 +174,10 @@ struct SessionSummary {
     readiness_energy: Option<i64>,
     readiness_stress: Option<i64>,
     readiness_mood: Option<i64>,
+    readiness_fatigue: Option<i64>,
+    readiness_work_stress: Option<i64>,
+    readiness_pain: Option<i64>,
+    pain_location: Option<String>,
     goal: Option<String>,
     post_rpe: Option<i64>,
     post_feeling: Option<i64>,
@@ -195,6 +199,10 @@ struct CreateSessionRequest {
     readiness_energy: Option<i64>,
     readiness_stress: Option<i64>,
     readiness_mood: Option<i64>,
+    readiness_fatigue: Option<i64>,
+    readiness_work_stress: Option<i64>,
+    readiness_pain: Option<i64>,
+    pain_location: Option<String>,
     goal: Option<String>,
     template_id: Option<i64>,
     copy_from_session_id: Option<i64>,
@@ -219,6 +227,10 @@ struct UpdateSessionRequest {
     readiness_energy: Option<i64>,
     readiness_stress: Option<i64>,
     readiness_mood: Option<i64>,
+    readiness_fatigue: Option<i64>,
+    readiness_work_stress: Option<i64>,
+    readiness_pain: Option<i64>,
+    pain_location: Option<String>,
     goal: Option<String>,
     post_rpe: Option<i64>,
     post_feeling: Option<i64>,
@@ -341,6 +353,10 @@ struct SessionResponse {
     readiness_energy: Option<i64>,
     readiness_stress: Option<i64>,
     readiness_mood: Option<i64>,
+    readiness_fatigue: Option<i64>,
+    readiness_work_stress: Option<i64>,
+    readiness_pain: Option<i64>,
+    pain_location: Option<String>,
     goal: Option<String>,
     post_rpe: Option<i64>,
     post_feeling: Option<i64>,
@@ -604,6 +620,39 @@ struct SetResponse {
     has_video: bool,
 }
 
+fn sanitize_readiness(v: Option<i64>) -> Option<i64> {
+    v.and_then(|x| if (1..=5).contains(&x) { Some(x) } else if x == 0 { None } else { None })
+}
+
+fn save_checkin_extras(
+    conn: &rusqlite::Connection,
+    session_id: i64,
+    fatigue: Option<i64>,
+    work_stress: Option<i64>,
+    pain: Option<i64>,
+    pain_location: Option<&str>,
+) -> rusqlite::Result<()> {
+    let part = pain_location.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string());
+    conn.execute(
+        "INSERT INTO session_checkin_extras (session_id, fatigue, work_stress, pain_severity, pain_location)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(session_id) DO UPDATE SET
+            fatigue = excluded.fatigue,
+            work_stress = excluded.work_stress,
+            pain_severity = excluded.pain_severity,
+            pain_location = excluded.pain_location,
+            updated_at = datetime('now')",
+        (
+            session_id,
+            sanitize_readiness(fatigue),
+            sanitize_readiness(work_stress),
+            sanitize_readiness(pain),
+            part,
+        ),
+    )?;
+    Ok(())
+}
+
 fn load_session(
     conn: &rusqlite::Connection,
     session_id: i64,
@@ -710,6 +759,19 @@ fn load_session(
         blocks_with_sets.push(block);
     }
 
+    let (readiness_fatigue, readiness_work_stress, readiness_pain, pain_location): (
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT fatigue, work_stress, pain_severity, pain_location FROM session_checkin_extras WHERE session_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None, None, None));
     Ok(Some(SessionResponse {
         id,
         user_id,
@@ -726,6 +788,10 @@ fn load_session(
         readiness_energy,
         readiness_stress,
         readiness_mood,
+        readiness_fatigue,
+        readiness_work_stress,
+        readiness_pain,
+        pain_location,
         goal,
         post_rpe,
         post_feeling,
@@ -754,6 +820,10 @@ fn session_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session
         readiness_energy: row.get(10)?,
         readiness_stress: row.get(11)?,
         readiness_mood: row.get(12)?,
+        readiness_fatigue: None,
+        readiness_work_stress: None,
+        readiness_pain: None,
+        pain_location: None,
         goal: row.get(13)?,
         post_rpe: row.get(14)?,
         post_feeling: row.get(15)?,
@@ -1063,6 +1133,21 @@ async fn create_session(
         ),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if payload.readiness_fatigue.is_some()
+        || payload.readiness_work_stress.is_some()
+        || payload.readiness_pain.is_some()
+        || payload.pain_location.is_some()
+    {
+        save_checkin_extras(
+            &tx,
+            session_id,
+            payload.readiness_fatigue,
+            payload.readiness_work_stress,
+            payload.readiness_pain,
+            payload.pain_location.as_deref(),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
 
     if let Some(template_id) = payload.template_id {
         copy_template_into_session(&tx, template_id, session_id, weight_unit)
@@ -1102,6 +1187,8 @@ struct PlannedSessionBlock<'a> {
     weight_unit: &'a str,
     sort_order: i64,
     count: i64,
+    target_reps: Option<&'a str>,
+    target_weight: Option<&'a str>,
 }
 
 /// Adds a block with 'count' empty sets (weight/reps NULL, not completed).
@@ -1118,9 +1205,11 @@ fn add_planned_block(
         weight_unit,
         sort_order,
         count,
+        target_reps,
+        target_weight,
     } = *planned;
     tx.execute(
-        "INSERT INTO blocks (session_id, exercise_name, block_type, sort_order, exercise_id, muscle_group, weight_unit) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO blocks (session_id, exercise_name, block_type, sort_order, exercise_id, muscle_group, weight_unit, target_reps, target_weight) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         (
             session_id,
             exercise_name,
@@ -1129,6 +1218,8 @@ fn add_planned_block(
             exercise_id,
             muscle_group,
             weight_unit,
+            target_reps,
+            target_weight,
         ),
     )?;
     let block_id = tx.last_insert_rowid();
@@ -1148,10 +1239,20 @@ fn copy_template_into_session(
     session_id: i64,
     weight_unit: &str,
 ) -> rusqlite::Result<()> {
-    type TemplateBlockRow = (String, Option<i64>, Option<String>, String, i64, i64);
+    type TemplateBlockRow = (
+        String,
+        Option<i64>,
+        Option<String>,
+        String,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+    );
     let blocks: Vec<TemplateBlockRow> = {
         let mut stmt = tx.prepare(
-            "SELECT exercise_name, exercise_id, muscle_group, block_type, default_sets, sort_order
+            "SELECT exercise_name, exercise_id, muscle_group, block_type, default_sets, sort_order,
+                    target_reps, target_weight
              FROM template_blocks WHERE template_id = ?1 ORDER BY sort_order, id",
         )?;
         let rows = stmt
@@ -1163,12 +1264,14 @@ fn copy_template_into_session(
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
-    for (index, (name, exercise_id, muscle, block_type, default_sets, _)) in blocks.iter().enumerate() {
+    for (index, (name, exercise_id, muscle, block_type, default_sets, _, target_reps, target_weight)) in blocks.iter().enumerate() {
         add_planned_block(
             tx,
             session_id,
@@ -1180,6 +1283,8 @@ fn copy_template_into_session(
                 weight_unit,
                 sort_order: (index + 1) as i64,
                 count: *default_sets,
+                target_reps: target_reps.as_deref(),
+                target_weight: target_weight.as_deref(),
             },
         )?;
     }
@@ -1192,10 +1297,10 @@ fn copy_session_blocks(
     source_id: i64,
     session_id: i64,
 ) -> rusqlite::Result<()> {
-    type SourceBlockRow = (i64, String, String, Option<i64>, Option<String>, String);
+    type SourceBlockRow = (i64, String, String, Option<i64>, Option<String>, String, Option<String>, Option<String>);
     let blocks: Vec<SourceBlockRow> = {
         let mut stmt = tx.prepare(
-            "SELECT id, exercise_name, block_type, exercise_id, muscle_group, weight_unit
+            "SELECT id, exercise_name, block_type, exercise_id, muscle_group, weight_unit, target_reps, target_weight
              FROM blocks WHERE session_id = ?1 AND archived_at IS NULL ORDER BY sort_order, id",
         )?;
         let rows = stmt
@@ -1207,12 +1312,14 @@ fn copy_session_blocks(
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
-    for (index, (block_id, name, block_type, exercise_id, muscle, unit)) in blocks.iter().enumerate() {
+    for (index, (block_id, name, block_type, exercise_id, muscle, unit, target_reps, target_weight)) in blocks.iter().enumerate() {
         let count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM sets WHERE block_id = ?1",
             [block_id],
@@ -1229,6 +1336,8 @@ fn copy_session_blocks(
                 weight_unit: unit,
                 sort_order: (index + 1) as i64,
                 count,
+                target_reps: target_reps.as_deref(),
+                target_weight: target_weight.as_deref(),
             },
         )?;
     }
@@ -1317,6 +1426,9 @@ async fn reset_session(
     if rows_affected == 0 {
         return Err(StatusCode::NOT_FOUND);
     }
+
+    tx.execute("DELETE FROM session_checkin_extras WHERE session_id = ?1", [session_id])
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     tx.execute(
         "UPDATE blocks SET notes = NULL WHERE session_id = ?1 AND archived_at IS NULL",
@@ -8263,6 +8375,320 @@ async fn list_my_goals(
     Ok(Json(out))
 }
 
+fn client_goal_workspace(conn: &rusqlite::Connection, user_id: i64) -> Result<i64, StatusCode> {
+    if let Some(id) = conn
+        .query_row(
+            "SELECT w.id FROM workspaces w
+             JOIN workspace_members m ON m.workspace_id = w.id
+             WHERE m.user_id = ?1 AND m.role = 'client' AND m.status = 'active' AND w.kind != 'personal'
+             ORDER BY w.id LIMIT 1",
+            [user_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Ok(id);
+    }
+    ensure_personal_workspace(conn, user_id)
+}
+
+async fn create_my_goal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateClientGoalRequest>,
+) -> Result<(StatusCode, Json<ClientGoalResponse>), StatusCode> {
+    let title = payload.title.trim();
+    if title.is_empty() || title.len() > 200 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let category = payload.category.as_deref().unwrap_or("custom");
+    if !matches!(category, "strength" | "body" | "habit" | "custom") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let metric_type = payload.metric_type.trim();
+    if !valid_goal_metric(metric_type) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut exercise_name = clean_opt(payload.exercise_name.clone());
+    let start_date = payload.start_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let target_date = payload.target_date.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(d) = start_date {
+        if !is_valid_date(d) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let Some(d) = target_date {
+        if !is_valid_date(d) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if let (Some(s), Some(t)) = (start_date, target_date) {
+        if s > t {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    if payload.target_value.is_some_and(|v| !v.is_finite())
+        || payload.start_value.is_some_and(|v| !v.is_finite())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if payload.range_low.is_some() != payload.range_high.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let (Some(lo), Some(hi)) = (payload.range_low, payload.range_high) {
+        if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let has_range = payload.range_low.is_some() && payload.range_high.is_some();
+    if payload.target_value.is_none() && !has_range && metric_type != "custom" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let tolerance_percent = payload.tolerance_percent.unwrap_or(10.0);
+    if !tolerance_percent.is_finite() || !(0.0..=100.0).contains(&tolerance_percent) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if metric_type == "exercise_nrm" {
+        let rt = payload.rep_target.unwrap_or(0);
+        if !(1..=20).contains(&rt) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let workspace_id = client_goal_workspace(&conn, authed.id)?;
+    let mut exercise_id = payload.exercise_id;
+    if is_exercise_metric(metric_type) {
+        if let Some(ex_id) = exercise_id {
+            let name: Option<String> = conn
+                .query_row("SELECT name FROM exercises WHERE id = ?1", [ex_id], |r| r.get(0))
+                .optional()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if name.is_none() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            if exercise_name.is_none() {
+                exercise_name = name;
+            }
+        } else if exercise_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+            return Err(StatusCode::BAD_REQUEST);
+        } else {
+            exercise_id = exercise_name.as_deref().and_then(|name| {
+                conn.query_row(
+                    "SELECT id FROM exercises WHERE lower(name) = lower(?1) LIMIT 1",
+                    [name],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
+        }
+    }
+    let unit = clean_opt(payload.unit.clone());
+    let notes = clean_opt(payload.notes.clone());
+    let mut start_value = payload.start_value;
+    if start_value.is_none() && metric_type != "custom" {
+        let probe = GoalRow {
+            id: 0,
+            workspace_id,
+            client_id: authed.id,
+            created_by: Some(authed.id),
+            title: title.to_string(),
+            category: category.to_string(),
+            metric_type: metric_type.to_string(),
+            exercise_id,
+            exercise_name: exercise_name.clone(),
+            rep_target: payload.rep_target,
+            start_value: None,
+            target_value: payload.target_value,
+            range_low: payload.range_low,
+            range_high: payload.range_high,
+            tolerance_percent,
+            unit: unit.clone(),
+            start_date: start_date.map(str::to_string),
+            target_date: target_date.map(str::to_string),
+            status: "active".to_string(),
+            completed_at: None,
+            achieved_value: None,
+            notes: notes.clone(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        match compute_goal_current_value(&conn, &probe)? {
+            Some(v) => start_value = Some(v),
+            None => return Err(StatusCode::BAD_REQUEST),
+        }
+    }
+    let start_date_value = match start_date {
+        Some(d) => d.to_string(),
+        None => conn
+            .query_row("SELECT date('now')", [], |r| r.get(0))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    };
+    conn.execute(
+        "INSERT INTO client_goals (workspace_id, client_id, created_by, title, category, metric_type, exercise_id, exercise_name, rep_target, start_value, target_value, range_low, range_high, tolerance_percent, unit, start_date, target_date, notes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        rusqlite::params![
+            workspace_id,
+            authed.id,
+            authed.id,
+            title,
+            category,
+            metric_type,
+            exercise_id,
+            &exercise_name,
+            payload.rep_target,
+            start_value,
+            payload.target_value,
+            payload.range_low,
+            payload.range_high,
+            tolerance_percent,
+            &unit,
+            &start_date_value,
+            target_date,
+            &notes,
+        ],
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let id = conn.last_insert_rowid();
+    let row = load_goal(&conn, Some(workspace_id), authed.id, id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((StatusCode::CREATED, Json(goal_to_response(&conn, row, false)?)))
+}
+
+async fn update_my_goal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(goal_id): Path<i64>,
+    Json(payload): Json<UpdateClientGoalRequest>,
+) -> Result<Json<ClientGoalResponse>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let Some(mut row) = load_goal(&conn, None, authed.id, goal_id)? else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if let Some(title) = payload.title.as_deref() {
+        let title = title.trim();
+        if title.is_empty() || title.len() > 200 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.title = title.to_string();
+    }
+    if let Some(v) = payload.start_value {
+        if !v.is_finite() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.start_value = Some(v);
+    }
+    if let Some(v) = payload.target_value {
+        if !v.is_finite() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.target_value = Some(v);
+    }
+    if let Some(v) = payload.range_low {
+        if !v.is_finite() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.range_low = Some(v);
+    }
+    if let Some(v) = payload.range_high {
+        if !v.is_finite() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.range_high = Some(v);
+    }
+    if row.range_low.is_some() != row.range_high.is_some()
+        || matches!((row.range_low, row.range_high), (Some(lo), Some(hi)) if lo >= hi)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(tol) = payload.tolerance_percent {
+        if !tol.is_finite() || !(0.0..=100.0).contains(&tol) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.tolerance_percent = tol;
+    }
+    if let Some(unit) = payload.unit {
+        row.unit = clean_opt(Some(unit));
+    }
+    if let Some(date) = payload.start_date {
+        let trimmed = date.trim();
+        if !trimmed.is_empty() && !is_valid_date(trimmed) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if !trimmed.is_empty() {
+            row.start_date = Some(trimmed.to_string());
+        }
+    }
+    if let Some(date) = payload.target_date {
+        let trimmed = date.trim();
+        if !trimmed.is_empty() && !is_valid_date(trimmed) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.target_date = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+    }
+    if let Some(notes) = payload.notes {
+        row.notes = clean_opt(Some(notes));
+    }
+    if let Some(status) = payload.status.as_deref() {
+        if !matches!(status, "active" | "completed" | "abandoned" | "archived") {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        row.status = status.to_string();
+        if status == "completed" {
+            let current = compute_goal_current_value(&conn, &row)?;
+            row.achieved_value = current;
+            row.completed_at = Some(
+                conn.query_row("SELECT datetime('now')", [], |r| r.get::<_, String>(0))
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            );
+        } else if status == "active" {
+            row.completed_at = None;
+            row.achieved_value = None;
+        }
+    }
+    conn.execute(
+        "UPDATE client_goals SET title=?1, start_value=?2, target_value=?3, range_low=?4, range_high=?5, tolerance_percent=?6, unit=?7, start_date=?8, target_date=?9, status=?10, completed_at=?11, achieved_value=?12, notes=?13, updated_at=datetime('now') WHERE id=?14",
+        (
+            &row.title,
+            row.start_value,
+            row.target_value,
+            row.range_low,
+            row.range_high,
+            row.tolerance_percent,
+            &row.unit,
+            &row.start_date,
+            &row.target_date,
+            &row.status,
+            &row.completed_at,
+            row.achieved_value,
+            &row.notes,
+            row.id,
+        ),
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let updated = load_goal(&conn, None, authed.id, goal_id)?.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(goal_to_response(&conn, updated, false)?))
+}
+
+async fn delete_my_goal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(goal_id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    let changed = conn
+        .execute("DELETE FROM client_goals WHERE id = ?1 AND client_id = ?2", (goal_id, authed.id))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if changed == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 struct GoalCurrentQuery {
     metric_type: String,
@@ -8672,6 +9098,633 @@ async fn delete_client_goal(
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Weekly check-ins (client form + coach review)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct WeeklyCheckinRequest {
+    week_start: Option<String>,
+    weight: Option<f64>,
+    body_fat: Option<f64>,
+    energy: Option<i64>,
+    sleep: Option<i64>,
+    wins: Option<String>,
+    blockers: Option<String>,
+    notes: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WeeklyCheckinResponse {
+    id: i64,
+    user_id: i64,
+    week_start: String,
+    weight: Option<f64>,
+    body_fat: Option<f64>,
+    energy: Option<i64>,
+    sleep: Option<i64>,
+    wins: Option<String>,
+    blockers: Option<String>,
+    notes: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+const WEEKLY_CHECKIN_COLS: &str = "id, user_id, week_start, weight, body_fat, energy, sleep, wins, blockers, notes, created_at, updated_at";
+
+fn weekly_checkin_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WeeklyCheckinResponse> {
+    Ok(WeeklyCheckinResponse {
+        id: row.get(0)?,
+        user_id: row.get(1)?,
+        week_start: row.get(2)?,
+        weight: row.get(3)?,
+        body_fat: row.get(4)?,
+        energy: row.get(5)?,
+        sleep: row.get(6)?,
+        wins: row.get(7)?,
+        blockers: row.get(8)?,
+        notes: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+fn list_weekly_checkins_for(conn: &rusqlite::Connection, user_id: i64) -> Result<Vec<WeeklyCheckinResponse>, StatusCode> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {WEEKLY_CHECKIN_COLS} FROM weekly_checkins WHERE user_id = ?1 ORDER BY week_start DESC LIMIT 52"
+        ))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rows = stmt
+        .query_map([user_id], weekly_checkin_from_row)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(rows)
+}
+
+async fn list_my_weekly_checkins(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<WeeklyCheckinResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    Ok(Json(list_weekly_checkins_for(&conn, authed.id)?))
+}
+
+async fn save_my_weekly_checkin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<WeeklyCheckinRequest>,
+) -> Result<(StatusCode, Json<WeeklyCheckinResponse>), ApiError> {
+    let conn = state.db.lock().await;
+    let authed = extract_auth_user(&headers, &conn)
+        .map_err(|_| db_error())?
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let week_start = match payload.week_start.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => {
+            if !is_valid_date(d) {
+                return Err(api_error(StatusCode::BAD_REQUEST, "week_start must be YYYY-MM-DD"));
+            }
+            d.to_string()
+        }
+        None => conn.query_row("SELECT date('now')", [], |r| r.get::<_, String>(0)).map_err(|_| db_error())?,
+    };
+    for v in [payload.weight, payload.body_fat].into_iter().flatten() {
+        if !v.is_finite() {
+            return Err(api_error(StatusCode::BAD_REQUEST, "Values must be finite numbers"));
+        }
+    }
+    for v in [payload.energy, payload.sleep].into_iter().flatten() {
+        if !(1..=5).contains(&v) {
+            return Err(api_error(StatusCode::BAD_REQUEST, "energy/sleep must be 1-5"));
+        }
+    }
+    let wins = clean_opt(payload.wins);
+    let blockers = clean_opt(payload.blockers);
+    let notes = clean_opt(payload.notes);
+    if payload.weight.is_none()
+        && payload.body_fat.is_none()
+        && payload.energy.is_none()
+        && payload.sleep.is_none()
+        && wins.is_none()
+        && blockers.is_none()
+        && notes.is_none()
+    {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Add at least one check-in field"));
+    }
+    conn.execute(
+        "INSERT INTO weekly_checkins (user_id, week_start, weight, body_fat, energy, sleep, wins, blockers, notes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(user_id, week_start) DO UPDATE SET
+            weight = excluded.weight, body_fat = excluded.body_fat,
+            energy = excluded.energy, sleep = excluded.sleep,
+            wins = excluded.wins, blockers = excluded.blockers,
+            notes = excluded.notes, updated_at = datetime('now')",
+        rusqlite::params![
+            authed.id,
+            &week_start,
+            payload.weight,
+            payload.body_fat,
+            payload.energy,
+            payload.sleep,
+            &wins,
+            &blockers,
+            &notes,
+        ],
+    )
+    .map_err(|_| db_error())?;
+    let row = conn
+        .query_row(
+            &format!("SELECT {WEEKLY_CHECKIN_COLS} FROM weekly_checkins WHERE user_id = ?1 AND week_start = ?2"),
+            (authed.id, &week_start),
+            weekly_checkin_from_row,
+        )
+        .map_err(|_| db_error())?;
+    Ok((StatusCode::CREATED, Json(row)))
+}
+
+async fn list_client_weekly_checkins(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+) -> Result<Json<Vec<WeeklyCheckinResponse>>, StatusCode> {
+    let conn = state.db.lock().await;
+    let authed = require_auth(&headers, &conn)?;
+    require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    Ok(Json(list_weekly_checkins_for(&conn, client_id)?))
+}
+
+// ---------------------------------------------------------------------------
+// Behavioral consistency scorecard (client actions: showing up, finishing, logging)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct ConsistencyQuery {
+    start: Option<String>,
+    end: Option<String>,
+    user_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct ConsistencyDay {
+    date: String,
+    sessions: i64,
+    completed_sets: i64,
+}
+
+#[derive(Serialize)]
+struct ConsistencyResponse {
+    start_date: String,
+    end_date: String,
+    workout_days: i64,
+    active_weeks: i64,
+    total_weeks: i64,
+    sessions_logged: i64,
+    sessions_finished: i64,
+    assigned_total: i64,
+    assigned_completed: i64,
+    blocks_total: i64,
+    blocks_done: i64,
+    sets_total: i64,
+    sets_completed: i64,
+    sets_filled: i64,
+    notes_sessions: i64,
+    checkin_sessions: i64,
+    metrics_entries: i64,
+    weeks_with_metrics: i64,
+    target_reps_total: i64,
+    target_reps_hit: i64,
+    target_weight_total: i64,
+    target_weight_hit: i64,
+    days: Vec<ConsistencyDay>,
+}
+
+fn parse_target_range(raw: &str) -> Option<(f64, f64, bool)> {
+    let lower = raw.trim().to_lowercase();
+    if lower.is_empty() || lower.contains("rpe") || lower.contains('%') {
+        return None;
+    }
+    let nums: Vec<f64> = lower
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f64>().ok())
+        .collect();
+    if nums.is_empty() {
+        return None;
+    }
+    let is_seconds = (lower.contains('s') || lower.contains("sec")) && !lower.contains("rep");
+    let lo = nums[0];
+    let hi = nums.get(1).copied().unwrap_or(lo);
+    Some((lo.min(hi), lo.max(hi), is_seconds))
+}
+
+fn parse_target_weight_range(raw: &str) -> Option<(f64, f64)> {
+    let lower = raw.trim().to_lowercase();
+    if lower.is_empty() || lower.contains("rpe") || lower.contains('%') || lower.contains("bodyweight") {
+        return None;
+    }
+    let nums: Vec<f64> = lower
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f64>().ok())
+        .collect();
+    if nums.is_empty() {
+        return None;
+    }
+    let lo = nums[0];
+    let hi = nums.get(1).copied().unwrap_or(lo);
+    Some((lo.min(hi), lo.max(hi)))
+}
+
+fn compute_consistency(
+    conn: &rusqlite::Connection,
+    target_user_id: i64,
+    start: &str,
+    end: &str,
+) -> Result<ConsistencyResponse, StatusCode> {
+    let mut sessions_logged = 0i64;
+    let mut sessions_finished = 0i64;
+    let mut notes_sessions = 0i64;
+    let mut checkin_sessions = 0i64;
+    let mut day_map: std::collections::BTreeMap<String, (i64, i64)> = std::collections::BTreeMap::new();
+    let mut earliest_session: Option<String> = None;
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, s.session_date, s.finished_at, s.notes, s.readiness_sleep, s.readiness_energy,
+                        s.readiness_stress, s.readiness_mood, s.goal
+                 FROM sessions s
+                 WHERE s.user_id = ?1 AND s.archived_at IS NULL
+                   AND s.session_date IS NOT NULL AND s.session_date >= ?2 AND s.session_date <= ?3
+                 ORDER BY s.session_date, s.id",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((target_user_id, start, end), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        for row in rows {
+            let (_id, date, finished, notes, sleep, energy, stress, mood, goal) =
+                row.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            sessions_logged += 1;
+            if finished.is_some() {
+                sessions_finished += 1;
+            }
+            if notes.as_deref().map(str::trim).is_some_and(|n| !n.is_empty()) {
+                notes_sessions += 1;
+            }
+            if sleep.is_some() || energy.is_some() || stress.is_some() || mood.is_some() || goal.is_some() {
+                checkin_sessions += 1;
+            }
+            if earliest_session.as_deref().map_or(true, |d| date.as_str() < d) {
+                earliest_session = Some(date.clone());
+            }
+            let entry = day_map.entry(date).or_insert((0, 0));
+            entry.0 += 1;
+        }
+        let mut completed_stmt = conn
+            .prepare(
+                "SELECT s.session_date, COUNT(*)
+                 FROM sets st
+                 JOIN blocks b ON b.id = st.block_id
+                 JOIN sessions s ON s.id = b.session_id
+                 WHERE s.user_id = ?1 AND s.archived_at IS NULL AND b.archived_at IS NULL
+                   AND COALESCE(st.completed,0) = 1
+                   AND s.session_date IS NOT NULL AND s.session_date >= ?2 AND s.session_date <= ?3
+                 GROUP BY s.session_date",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let counts = completed_stmt
+            .query_map((target_user_id, start, end), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        for row in counts {
+            let (date, completed_sets) = row.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let entry = day_map.entry(date).or_insert((0, 0));
+            entry.1 += completed_sets;
+        }
+    }
+
+    let mut blocks_total = 0i64;
+    let mut blocks_done = 0i64;
+    let mut sets_total = 0i64;
+    let mut sets_completed = 0i64;
+    let mut sets_filled = 0i64;
+    let mut target_reps_total = 0i64;
+    let mut target_reps_hit = 0i64;
+    let mut target_weight_total = 0i64;
+    let mut target_weight_hit = 0i64;
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT b.id, b.target_reps, b.target_weight,
+                        st.id, st.completed, st.weight, st.reps, st.duration_sec, st.distance_m, st.calories
+                 FROM blocks b
+                 JOIN sessions s ON s.id = b.session_id
+                 LEFT JOIN sets st ON st.block_id = b.id
+                 WHERE s.user_id = ?1 AND s.archived_at IS NULL AND b.archived_at IS NULL
+                   AND s.session_date IS NOT NULL AND s.session_date >= ?2 AND s.session_date <= ?3
+                 ORDER BY b.id, st.id",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((target_user_id, start, end), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<f64>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
+                    r.get::<_, Option<f64>>(8)?,
+                    r.get::<_, Option<f64>>(9)?,
+                ))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        let mut current_block: Option<i64> = None;
+        let mut rep_target: Option<(f64, f64, bool)> = None;
+        let mut weight_target: Option<(f64, f64)> = None;
+        let mut block_had_completed = false;
+
+        for row in rows {
+            let (
+                block_id,
+                target_reps_raw,
+                target_weight_raw,
+                set_id,
+                completed,
+                weight,
+                reps,
+                duration,
+                distance,
+                calories,
+            ) = row.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if current_block != Some(block_id) {
+                if current_block.is_some() && block_had_completed {
+                    blocks_done += 1;
+                }
+                current_block = Some(block_id);
+                block_had_completed = false;
+                blocks_total += 1;
+                rep_target = target_reps_raw.as_deref().and_then(parse_target_range);
+                weight_target = target_weight_raw.as_deref().and_then(parse_target_weight_range);
+            }
+            if set_id.is_none() {
+                continue;
+            }
+            sets_total += 1;
+            let is_completed = completed.unwrap_or(0) == 1;
+            if !is_completed {
+                continue;
+            }
+            sets_completed += 1;
+            block_had_completed = true;
+            let is_filled = weight.is_some_and(|w| w > 0.0)
+                || reps.is_some_and(|r| r > 0)
+                || duration.is_some()
+                || distance.is_some()
+                || calories.is_some();
+            if is_filled {
+                sets_filled += 1;
+            }
+            if let Some((lo, hi, is_seconds)) = rep_target {
+                target_reps_total += 1;
+                let hit = if is_seconds {
+                    duration.map(|d| d as f64 >= lo && d as f64 <= hi).unwrap_or(false)
+                } else {
+                    reps.map(|r| r as f64 >= lo && r as f64 <= hi).unwrap_or(false)
+                };
+                if hit {
+                    target_reps_hit += 1;
+                }
+            }
+            if let Some((lo, hi)) = weight_target {
+                target_weight_total += 1;
+                if weight.is_some_and(|w| w >= lo - 0.01 && w <= hi + 0.01) {
+                    target_weight_hit += 1;
+                }
+            }
+        }
+        if current_block.is_some() && block_had_completed {
+            blocks_done += 1;
+        }
+    }
+
+    // Assignments scheduled in the period.
+    let mut assigned_total = 0i64;
+    let mut assigned_completed = 0i64;
+    {
+        let mut stmt = conn
+            .prepare("SELECT scheduled_date, start_date, end_date, completed_at FROM workout_assignments WHERE client_id = ?1 AND archived_at IS NULL")
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map([target_user_id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        for (scheduled, start_d, end_d, completed_at) in rows {
+            let in_period = if let Some(d) = scheduled.as_deref() {
+                d >= start && d <= end
+            } else if let Some(sd) = start_d.as_deref() {
+                let ed = end_d.as_deref().unwrap_or(sd);
+                sd <= end && ed >= start
+            } else {
+                false
+            };
+            if in_period {
+                assigned_total += 1;
+                if completed_at.is_some() {
+                    assigned_completed += 1;
+                }
+            }
+        }
+    }
+
+    // Body metric logging consistency.
+    let mut metrics_entries = 0i64;
+    let mut weeks_with_metrics_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut earliest_metric: Option<String> = None;
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT recorded_on, strftime('%Y-%W', recorded_on)
+                 FROM body_metrics WHERE user_id = ?1 AND recorded_on >= ?2 AND recorded_on <= ?3",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((target_user_id, start, end), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        for row in rows {
+            let (date, week) = row.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            metrics_entries += 1;
+            if earliest_metric.as_deref().map_or(true, |d| date.as_str() < d) {
+                earliest_metric = Some(date.clone());
+            }
+            if date.len() >= 10 {
+                if let Some(week) = week {
+                    weeks_with_metrics_set.insert(week);
+                }
+            }
+        }
+    }
+
+    let workout_days = day_map.len() as i64;
+    // Active weeks from session days.
+    let mut active_weeks_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT strftime('%Y-%W', s.session_date)
+                 FROM sessions s
+                 WHERE s.user_id = ?1 AND s.archived_at IS NULL
+                   AND s.session_date IS NOT NULL AND s.session_date >= ?2 AND s.session_date <= ?3",
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rows = stmt
+            .query_map((target_user_id, start, end), |r| r.get::<_, Option<String>>(0))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        for row in rows {
+            if let Some(week) = row.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
+                active_weeks_set.insert(week);
+            }
+        }
+    }
+    let earliest_activity = match (&earliest_session, &earliest_metric) {
+        (Some(a), Some(b)) => Some(if a <= b { a.clone() } else { b.clone() }),
+        (Some(a), None) => Some(a.clone()),
+        (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
+    };
+    let total_weeks: i64 = if sessions_logged == 0 && metrics_entries == 0 {
+        0
+    } else {
+        let eff_start = earliest_activity.as_deref().unwrap_or(start).max(start);
+        conn.query_row(
+            "SELECT MAX(1, CAST((julianday(?2) - julianday(?1)) / 7.0 AS INTEGER) + 1)",
+            (eff_start, end),
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .unwrap_or(0)
+    };
+
+    let days: Vec<ConsistencyDay> = day_map
+        .into_iter()
+        .map(|(date, (sessions, completed_sets))| ConsistencyDay {
+            date,
+            sessions,
+            completed_sets,
+        })
+        .collect();
+
+    Ok(ConsistencyResponse {
+        start_date: start.to_string(),
+        end_date: end.to_string(),
+        workout_days,
+        active_weeks: active_weeks_set.len() as i64,
+        total_weeks,
+        sessions_logged,
+        sessions_finished,
+        assigned_total,
+        assigned_completed,
+        blocks_total,
+        blocks_done,
+        sets_total,
+        sets_completed,
+        sets_filled,
+        notes_sessions,
+        checkin_sessions,
+        metrics_entries,
+        weeks_with_metrics: weeks_with_metrics_set.len() as i64,
+        target_reps_total,
+        target_reps_hit,
+        target_weight_total,
+        target_weight_hit,
+        days,
+    })
+}
+
+async fn my_consistency(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ConsistencyQuery>,
+) -> Result<Json<ConsistencyResponse>, ApiError> {
+    let start = query.start.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("1970-01-01");
+    let end = query.end.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+    if !is_valid_date(start) || (!end.is_empty() && !is_valid_date(end)) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "start and end must be YYYY-MM-DD"));
+    }
+    let conn = state.db.lock().await;
+    let user = extract_auth_user(&headers, &conn)
+        .map_err(|_| db_error())?
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    let end_date = if end.is_empty() {
+        conn.query_row("SELECT date('now')", [], |r| r.get::<_, String>(0))
+            .map_err(|_| db_error())?
+    } else {
+        end.to_string()
+    };
+    let target = user.id;
+    let resp = compute_consistency(&conn, target, start, &end_date).map_err(|_| db_error())?;
+    Ok(Json(resp))
+}
+
+async fn client_consistency(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((workspace_id, client_id)): Path<(i64, i64)>,
+    Query(query): Query<ConsistencyQuery>,
+) -> Result<Json<ConsistencyResponse>, ApiError> {
+    let start = query.start.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("1970-01-01");
+    let end = query.end.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+    if !is_valid_date(start) || (!end.is_empty() && !is_valid_date(end)) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "start and end must be YYYY-MM-DD"));
+    }
+    let conn = state.db.lock().await;
+    let user = extract_auth_user(&headers, &conn)
+        .map_err(|_| db_error())?
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "Not logged in"))?;
+    require_workspace_client(&conn, workspace_id, client_id, user.id).map_err(|s| {
+        if s == StatusCode::FORBIDDEN {
+            api_error(StatusCode::FORBIDDEN, "Not allowed to view this client")
+        } else {
+            db_error()
+        }
+    })?;
+    let end_date = if end.is_empty() {
+        conn.query_row("SELECT date('now')", [], |r| r.get::<_, String>(0))
+            .map_err(|_| db_error())?
+    } else {
+        end.to_string()
+    };
+    let resp = compute_consistency(&conn, client_id, start, &end_date).map_err(|_| db_error())?;
+    Ok(Json(resp))
 }
 
 // ---------------------------------------------------------------------------
@@ -11594,6 +12647,23 @@ async fn update_session(
     if let Some(v) = payload.readiness_mood {
         session.readiness_mood = if v == 0 { None } else { Some(v) };
     }
+    let mut extras_touched = false;
+    if let Some(v) = payload.readiness_fatigue {
+        session.readiness_fatigue = sanitize_readiness(Some(v));
+        extras_touched = true;
+    }
+    if let Some(v) = payload.readiness_work_stress {
+        session.readiness_work_stress = sanitize_readiness(Some(v));
+        extras_touched = true;
+    }
+    if let Some(v) = payload.readiness_pain {
+        session.readiness_pain = sanitize_readiness(Some(v));
+        extras_touched = true;
+    }
+    if let Some(p) = payload.pain_location {
+        session.pain_location = if p.trim().is_empty() { None } else { Some(p.trim().to_string()) };
+        extras_touched = true;
+    }
     if let Some(g) = goal {
         session.goal = if g.is_empty() {
             None
@@ -11618,6 +12688,17 @@ async fn update_session(
         };
     }
 
+    if extras_touched {
+        save_checkin_extras(
+            &conn,
+            session_id,
+            session.readiness_fatigue,
+            session.readiness_work_stress,
+            session.readiness_pain,
+            session.pain_location.as_deref(),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
     conn.execute(
         "UPDATE sessions SET title = ?1, notes = ?2, session_date = ?3, weight_unit = ?4,
              readiness_sleep = ?5, readiness_energy = ?6, readiness_stress = ?7, readiness_mood = ?8, goal = ?9,
@@ -14942,12 +16023,36 @@ fn apply_series_cancel_future(
     Ok(())
 }
 
+enum BookingError {
+    Status(StatusCode),
+    Message(StatusCode, String),
+}
+
+impl From<StatusCode> for BookingError {
+    fn from(status: StatusCode) -> Self {
+        BookingError::Status(status)
+    }
+}
+
+impl IntoResponse for BookingError {
+    fn into_response(self) -> Response {
+        let (status, message) = match self {
+            BookingError::Status(status) => (
+                status,
+                status.canonical_reason().unwrap_or("Request failed").to_string(),
+            ),
+            BookingError::Message(status, message) => (status, message),
+        };
+        (status, Json(serde_json::json!({ "error": message }))).into_response()
+    }
+}
+
 fn check_booking_entitlement(
     conn: &rusqlite::Connection,
     trainer_id: i64,
     client_id: i64,
     slot_starts_at: &str,
-) -> Result<Option<i64>, StatusCode> {
+) -> Result<Option<i64>, BookingError> {
     let active_plans: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM trainer_plans WHERE trainer_id = ?1 AND active = 1",
@@ -14970,7 +16075,10 @@ fn check_booking_entitlement(
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let Some((sub_id, per_week)) = sub else {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(BookingError::Message(
+            StatusCode::BAD_REQUEST,
+            "No active coaching subscription for this trainer.".to_string(),
+        ));
     };
     if per_week <= 0 {
         return Ok(Some(sub_id));
@@ -14992,14 +16100,17 @@ fn check_booking_entitlement(
             "SELECT COUNT(*) FROM slot_bookings b
              JOIN trainer_slots s ON s.id = b.slot_id
              WHERE b.client_id = ?1 AND s.trainer_id = ?2
-               AND b.status IN ('pending_approval', 'confirmed')
+               AND b.status = 'confirmed'
                AND s.starts_at >= ?3 AND s.starts_at < ?4",
             (client_id, trainer_id, &week_start_utc, &week_end_utc),
             |row| row.get(0),
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if booked >= per_week {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(BookingError::Message(
+            StatusCode::BAD_REQUEST,
+            format!("Weekly session limit reached ({booked} of {per_week} confirmed for this week)."),
+        ));
     }
     Ok(Some(sub_id))
 }
@@ -15008,11 +16119,11 @@ async fn create_slot_booking(
     State(state): State<AppState>,
     Path(slot_id): Path<i64>,
     Json(payload): Json<CreateSlotBookingRequest>,
-) -> Result<(StatusCode, Json<SlotBookingResponse>), StatusCode> {
+) -> Result<(StatusCode, Json<SlotBookingResponse>), BookingError> {
     let scope = match payload.scope.as_deref() {
         None | Some("this") => "this",
         Some("future") => "future",
-        _ => return Err(StatusCode::BAD_REQUEST),
+        _ => return Err(BookingError::from(StatusCode::BAD_REQUEST)),
     };
     let mut conn = state.db.lock().await;
     let tx = conn
@@ -15020,17 +16131,17 @@ async fn create_slot_booking(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let Some(slot) = load_slot(&tx, slot_id)? else {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(BookingError::from(StatusCode::NOT_FOUND));
     };
     if slot.status != "open" {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(BookingError::from(StatusCode::BAD_REQUEST));
     }
     let calendar_shared = require_active_link(&tx, slot.trainer_id, payload.client_id)?;
     check_subscription_for(&tx, payload.subscription_id, slot.trainer_id, payload.client_id)?;
 
     let is_trainer_booking = payload.booked_by == Some(slot.trainer_id);
     if !is_trainer_booking && !calendar_shared {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(BookingError::from(StatusCode::FORBIDDEN));
     }
     if !is_trainer_booking {
         let slot_is_past: i64 = tx
@@ -15041,11 +16152,11 @@ async fn create_slot_booking(
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if slot_is_past != 0 {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(BookingError::from(StatusCode::BAD_REQUEST));
         }
     }
     if !is_trainer_booking && !within_advance_window(&tx, &slot.starts_at, slot.trainer_id) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(BookingError::from(StatusCode::BAD_REQUEST));
     }
     let mut effective_subscription_id = payload.subscription_id;
     if !is_trainer_booking && payload.reschedule_from_booking_id.is_none() {
@@ -15070,19 +16181,19 @@ async fn create_slot_booking(
             .optional()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let Some((old_client, old_slot, old_status, old_trainer, rec_id, old_starts, old_ends)) = old else {
-            return Err(StatusCode::NOT_FOUND);
+            return Err(BookingError::from(StatusCode::NOT_FOUND));
         };
         if old_client != payload.client_id {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(BookingError::from(StatusCode::FORBIDDEN));
         }
         if old_trainer != slot.trainer_id {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(BookingError::from(StatusCode::FORBIDDEN));
         }
         if old_status != "confirmed" {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(BookingError::from(StatusCode::BAD_REQUEST));
         }
         if old_slot == slot_id {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(BookingError::from(StatusCode::BAD_REQUEST));
         }
         old_info = Some((old_slot, old_id, rec_id, old_starts, old_ends));
     }
@@ -15093,7 +16204,7 @@ async fn create_slot_booking(
         None => true,
     };
     if old_info.is_some() && !is_trainer_booking && !within_policy {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(BookingError::from(StatusCode::BAD_REQUEST));
     }
     let status = if is_trainer_booking || old_info.is_some() {
         "confirmed"
@@ -15110,7 +16221,7 @@ async fn create_slot_booking(
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if duplicate.is_some() {
-        return Err(StatusCode::CONFLICT);
+        return Err(BookingError::from(StatusCode::CONFLICT));
     }
 
     let overlapping: i64 = tx
@@ -15132,7 +16243,7 @@ async fn create_slot_booking(
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if overlapping > 0 {
-        return Err(StatusCode::CONFLICT);
+        return Err(BookingError::from(StatusCode::CONFLICT));
     }
 
     let confirmed: i64 = tx
@@ -15143,7 +16254,7 @@ async fn create_slot_booking(
         )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if confirmed >= slot.capacity {
-        return Err(StatusCode::CONFLICT);
+        return Err(BookingError::from(StatusCode::CONFLICT));
     }
     let recurring_id = old_info.as_ref().and_then(|x| x.2);
     tx.execute(
@@ -15271,14 +16382,14 @@ async fn update_booking(
     State(state): State<AppState>,
     Path(booking_id): Path<i64>,
     Json(payload): Json<BookingActionRequest>,
-) -> Result<Json<SlotBookingResponse>, StatusCode> {
+) -> Result<Json<SlotBookingResponse>, BookingError> {
     if payload.action != "approve" && payload.action != "decline" && payload.action != "cancel" {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(BookingError::from(StatusCode::BAD_REQUEST));
     }
     let scope = match payload.scope.as_deref() {
         None | Some("this") => "this",
         Some("future") => "future",
-        _ => return Err(StatusCode::BAD_REQUEST),
+        _ => return Err(BookingError::from(StatusCode::BAD_REQUEST)),
     };
     let reason = clean_opt(payload.reason.clone());
     let mut conn = state.db.lock().await;
@@ -15297,11 +16408,11 @@ async fn update_booking(
     match payload.action.as_str() {
         "approve" => {
             if payload.actor_id != slot.trainer_id {
-                return Err(StatusCode::FORBIDDEN);
+                return Err(BookingError::from(StatusCode::FORBIDDEN));
             }
             if original_status == "pending_approval" {
                 if slot.status != "open" {
-                    return Err(StatusCode::BAD_REQUEST);
+                    return Err(BookingError::from(StatusCode::BAD_REQUEST));
                 }
                 let confirmed: i64 = tx
                     .query_row(
@@ -15311,7 +16422,18 @@ async fn update_booking(
                     )
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 if confirmed >= slot.capacity {
-                    return Err(StatusCode::CONFLICT);
+                    return Err(BookingError::from(StatusCode::CONFLICT));
+                }
+                if let Some(sub_id) =
+                    check_booking_entitlement(&tx, slot.trainer_id, booking.client_id, &slot.starts_at)?
+                {
+                    if booking.subscription_id.is_none() {
+                        tx.execute(
+                            "UPDATE slot_bookings SET subscription_id = ?2 WHERE id = ?1",
+                            (booking_id, sub_id),
+                        )
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    }
                 }
                 tx.execute(
                     "UPDATE slot_bookings SET status = 'confirmed' WHERE id = ?1",
@@ -15362,12 +16484,12 @@ async fn update_booking(
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 result_kind = "cancel_approved".to_string();
             } else {
-                return Err(StatusCode::BAD_REQUEST);
+                return Err(BookingError::from(StatusCode::BAD_REQUEST));
             }
         }
         "decline" => {
             if payload.actor_id != slot.trainer_id {
-                return Err(StatusCode::FORBIDDEN);
+                return Err(BookingError::from(StatusCode::FORBIDDEN));
             }
             if original_status == "pending_approval" {
                 tx.execute(
@@ -15400,16 +16522,16 @@ async fn update_booking(
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 result_kind = "cancel_declined".to_string();
             } else {
-                return Err(StatusCode::BAD_REQUEST);
+                return Err(BookingError::from(StatusCode::BAD_REQUEST));
             }
         }
         _ => {
             if payload.actor_id != booking.client_id && payload.actor_id != slot.trainer_id {
-                return Err(StatusCode::FORBIDDEN);
+                return Err(BookingError::from(StatusCode::FORBIDDEN));
             }
             if payload.actor_id == slot.trainer_id {
                 if !matches!(original_status.as_str(), "pending_approval" | "confirmed" | "cancel_requested") {
-                    return Err(StatusCode::BAD_REQUEST);
+                    return Err(BookingError::from(StatusCode::BAD_REQUEST));
                 }
                 if scope == "future" {
                     if let Some(rec_id) = booking.recurring_booking_id {
@@ -15425,7 +16547,7 @@ async fn update_booking(
                 scope_used = scope.to_string();
             } else {
                 if original_status != "pending_approval" && original_status != "confirmed" {
-                    return Err(StatusCode::BAD_REQUEST);
+                    return Err(BookingError::from(StatusCode::BAD_REQUEST));
                 }
                 if original_status == "pending_approval" {
                     if scope == "future" {
@@ -15444,7 +16566,7 @@ async fn update_booking(
                     let cutoff = trainer_cutoff_hours(&tx, slot.trainer_id);
                     let within = hours_until_starts(&tx, &slot.starts_at) >= cutoff as f64;
                     if !within {
-                        return Err(StatusCode::BAD_REQUEST);
+                        return Err(BookingError::from(StatusCode::BAD_REQUEST));
                     }
                     if scope == "future" {
                         if let Some(rec_id) = booking.recurring_booking_id {
@@ -19055,6 +20177,10 @@ async fn review_intake_assignment(
 // ---------------------------------------------------------------------------
 
 const AUTH_COOKIE: &str = "gym_note_session";
+/// Sessions stay logged in for phones/PWAs; idle expiry slides 90 days on activity.
+const SESSION_TTL_DAYS: i64 = 90;
+/// Cookie lifetime (400 days is the browser maximum).
+const SESSION_COOKIE_MAX_AGE_SECS: i64 = 400 * 24 * 60 * 60;
 
 #[derive(Serialize, Clone, Debug)]
 struct WorkspaceSummary {
@@ -19218,8 +20344,7 @@ fn extract_auth_user(
             "SELECT u.id, u.name, u.email, u.phone, u.role, u.is_admin,
                     u.default_weight_unit, u.default_rest_sec, u.warn_minutes, u.timezone, u.currency, u.theme
              FROM auth_sessions a JOIN users u ON u.id = a.user_id
-             WHERE a.token_hash = ?1 AND a.expires_at > datetime('now')
-               AND COALESCE(a.last_seen_at, a.created_at) > datetime('now', '-30 minutes')",
+             WHERE a.token_hash = ?1 AND a.expires_at > datetime('now')",
             [&token_hash],
             |row| {
                 Ok(UserSummary {
@@ -19244,7 +20369,10 @@ fn extract_auth_user(
     match user {
         Some(mut user) => {
             let _ = db.execute(
-                "UPDATE auth_sessions SET last_seen_at = datetime('now') WHERE token_hash = ?1",
+                &format!(
+                    "UPDATE auth_sessions SET last_seen_at = datetime('now'), expires_at = datetime('now', '+{} days') WHERE token_hash = ?1",
+                    SESSION_TTL_DAYS
+                ),
                 [&token_hash],
             );
             user.workspaces = load_user_workspaces(db, user.id)?;
@@ -19258,7 +20386,10 @@ fn extract_auth_user(
 fn create_auth_session(db: &rusqlite::Connection, user_id: i64) -> Result<String, ApiError> {
     let token = generate_token();
     db.execute(
-        "INSERT INTO auth_sessions (token_hash, user_id, expires_at, last_seen_at) VALUES (?1, ?2, datetime('now', '+30 days'), datetime('now'))",
+        &format!(
+            "INSERT INTO auth_sessions (token_hash, user_id, expires_at, last_seen_at) VALUES (?1, ?2, datetime('now', '+{} days'), datetime('now'))",
+            SESSION_TTL_DAYS
+        ),
         (sha256_hex(&token), user_id),
     )
     .map_err(|_| db_error())?;
@@ -19267,7 +20398,7 @@ fn create_auth_session(db: &rusqlite::Connection, user_id: i64) -> Result<String
 
 fn session_cookie(token: &str) -> HeaderValue {
     HeaderValue::from_str(&format!(
-        "{AUTH_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000"
+        "{AUTH_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE_SECS}"
     ))
     .expect("cookie header is valid ascii")
 }
@@ -19798,11 +20929,19 @@ async fn require_auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let refresh_cookie = req.uri().path() == "/api/auth/me" && extract_token(req.headers()).is_some();
+    let token = if refresh_cookie { extract_token(req.headers()) } else { None };
     let conn = state.db.lock().await;
     let authed = extract_auth_user(req.headers(), &conn);
     drop(conn);
     match authed {
-        Ok(Some(_)) => next.run(req).await,
+        Ok(Some(_)) => {
+            let mut response = next.run(req).await;
+            if let Some(token) = token {
+                response.headers_mut().insert(header::SET_COOKIE, session_cookie(&token));
+            }
+            response
+        }
         Ok(None) => (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "Please sign in." })),
@@ -21558,7 +22697,18 @@ pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Re
             "/api/workspaces/{id}/clients/{client_id}/goals/{goal_id}",
             patch(update_client_goal).delete(delete_client_goal),
         )
-        .route("/api/me/goals", get(list_my_goals))
+        .route("/api/me/goals", get(list_my_goals).post(create_my_goal))
+        .route("/api/me/consistency", get(my_consistency))
+        .route("/api/me/weekly-checkins", get(list_my_weekly_checkins).post(save_my_weekly_checkin))
+        .route(
+            "/api/workspaces/{id}/clients/{client_id}/weekly-checkins",
+            get(list_client_weekly_checkins),
+        )
+        .route(
+            "/api/workspaces/{id}/clients/{client_id}/consistency",
+            get(client_consistency),
+        )
+        .route("/api/me/goals/{id}", patch(update_my_goal).delete(delete_my_goal))
         .route("/api/me/dexa/parse", post(parse_my_dexa_csv))
         .route("/api/me/dexa/scans", get(list_my_dexa_scans).post(create_my_dexa_scans))
         .route("/api/me/dexa/scans/{id}", delete(delete_my_dexa_scan))

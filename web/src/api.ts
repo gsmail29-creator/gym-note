@@ -46,6 +46,10 @@ export interface SessionSummary {
   readiness_energy: number | null; // 1..=5
   readiness_stress: number | null; // 1..=5 (lower = calmer)
   readiness_mood: number | null; // 1..=5
+  readiness_fatigue: number | null; // 1..=5
+  readiness_work_stress: number | null; // 1..=5
+  readiness_pain: number | null; // 1..=5
+  pain_location: string | null;
   goal: Goal | null;
   post_rpe: number | null; // 1..=10
   post_feeling: number | null; // 1..=5
@@ -124,6 +128,10 @@ export interface CreateSessionRequest {
   readiness_energy?: number;
   readiness_stress?: number;
   readiness_mood?: number;
+  readiness_fatigue?: number;
+  readiness_work_stress?: number;
+  readiness_pain?: number;
+  pain_location?: string;
   goal?: Goal;
   template_id?: number; // pre-populate from a template (not with copy_from_session_id)
   copy_from_session_id?: number; // repeat a past session's exercises with empty sets
@@ -140,6 +148,10 @@ export interface UpdateSessionRequest {
   readiness_energy?: number;
   readiness_stress?: number;
   readiness_mood?: number;
+  readiness_fatigue?: number;
+  readiness_work_stress?: number;
+  readiness_pain?: number;
+  pain_location?: string;
   goal?: Goal | "";
   post_rpe?: number;
   post_feeling?: number;
@@ -1535,6 +1547,49 @@ export function deleteClientGoal(workspaceId: number, clientId: number, goalId: 
 
 export function listMyGoals(): Promise<ClientGoal[]> {
   return request<ClientGoal[]>("GET", "/api/me/goals");
+}
+
+export function createMyGoal(body: {
+  title: string;
+  category?: string;
+  metric_type: GoalMetricType;
+  exercise_id?: number;
+  exercise_name?: string;
+  rep_target?: number;
+  start_value?: number;
+  target_value?: number;
+  range_low?: number;
+  range_high?: number;
+  tolerance_percent?: number;
+  unit?: string;
+  start_date?: string;
+  target_date?: string;
+  notes?: string;
+}): Promise<ClientGoal> {
+  return request<ClientGoal>("POST", "/api/me/goals", body);
+}
+
+export function updateMyGoal(
+  goalId: number,
+  body: Partial<{
+    title: string;
+    start_value: number;
+    target_value: number;
+    range_low: number;
+    range_high: number;
+    tolerance_percent: number;
+    unit: string;
+    start_date: string;
+    target_date: string;
+    status: "active" | "completed" | "abandoned" | "archived";
+    notes: string;
+  }>,
+): Promise<ClientGoal> {
+  return request<ClientGoal>("PATCH", `/api/me/goals/${goalId}`, body);
+}
+
+export function deleteMyGoal(goalId: number): Promise<void> {
+  return request<void>("DELETE", `/api/me/goals/${goalId}`);
 }
 
 export interface WorkspaceGoal {
@@ -2983,4 +3038,97 @@ export function deleteMyDexaScan(id: number): Promise<void> {
 
 export function listClientDexaScans(workspaceId: number, clientId: number): Promise<DexaScan[]> {
   return request<DexaScan[]>("GET", `/api/workspaces/${workspaceId}/clients/${clientId}/dexa-scans`);
+}
+
+
+// ---------- Behavioral consistency ----------
+
+export interface ConsistencyDay {
+  date: string;
+  sessions: number;
+  completed_sets: number;
+}
+
+export interface ConsistencyData {
+  start_date: string;
+  end_date: string;
+  workout_days: number;
+  active_weeks: number;
+  total_weeks: number;
+  sessions_logged: number;
+  sessions_finished: number;
+  assigned_total: number;
+  assigned_completed: number;
+  blocks_total: number;
+  blocks_done: number;
+  sets_total: number;
+  sets_completed: number;
+  sets_filled: number;
+  notes_sessions: number;
+  checkin_sessions: number;
+  metrics_entries: number;
+  weeks_with_metrics: number;
+  target_reps_total: number;
+  target_reps_hit: number;
+  target_weight_total: number;
+  target_weight_hit: number;
+  days: ConsistencyDay[];
+}
+
+export function getMyConsistency(start: string, end: string): Promise<ConsistencyData> {
+  return request<ConsistencyData>(
+    "GET",
+    `/api/me/consistency?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`,
+  );
+}
+
+export function getClientConsistency(
+  workspaceId: number,
+  clientId: number,
+  start: string,
+  end: string,
+): Promise<ConsistencyData> {
+  return request<ConsistencyData>(
+    "GET",
+    `/api/workspaces/${workspaceId}/clients/${clientId}/consistency?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`,
+  );
+}
+
+
+export interface WeeklyCheckin {
+  id: number;
+  user_id: number;
+  week_start: string;
+  weight: number | null;
+  body_fat: number | null;
+  energy: number | null;
+  sleep: number | null;
+  wins: string | null;
+  blockers: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type WeeklyCheckinBody = {
+  week_start?: string;
+  weight?: number;
+  body_fat?: number;
+  energy?: number;
+  sleep?: number;
+  wins?: string;
+  blockers?: string;
+  notes?: string;
+};
+
+export function listMyWeeklyCheckins(): Promise<WeeklyCheckin[]> {
+  return request<WeeklyCheckin[]>("GET", "/api/me/weekly-checkins");
+}
+
+export function saveMyWeeklyCheckin(body: WeeklyCheckinBody): Promise<WeeklyCheckin> {
+  return request<WeeklyCheckin>("POST", "/api/me/weekly-checkins", body);
+}
+
+export function listClientWeeklyCheckins(workspaceId: number, clientId: number): Promise<WeeklyCheckin[]> {
+  return request<WeeklyCheckin[]>("GET", `/api/workspaces/${workspaceId}/clients/${clientId}/weekly-checkins`);
 }

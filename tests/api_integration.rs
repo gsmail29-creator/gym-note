@@ -4959,7 +4959,7 @@ async fn register(s: &TestServer, name: &str, email: &str, password: &str) -> Au
 fn assert_session_cookie(r: &AuthResponse) {
     let set = r.header("set-cookie").expect("Set-Cookie header");
     assert!(set.starts_with("gym_note_session="), "cookie: {set}");
-    for attr in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=2592000"] {
+    for attr in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=34560000"] {
         assert!(set.contains(attr), "cookie missing {attr}: {set}");
     }
     let token = set.split(';').next().unwrap().trim_start_matches("gym_note_session=");
@@ -4968,21 +4968,38 @@ fn assert_session_cookie(r: &AuthResponse) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn idle_session_expires_after_30_minutes() {
+async fn session_stays_logged_in_between_uses_and_expires_after_90_days_idle() {
     let s = TestServer::start().await;
     s.get("/api/sessions").await.assert_status(200);
 
     let conn = rusqlite::Connection::open(&s.db_path).expect("open test db");
+    // Inactive for 31 minutes still authenticated (old 30-min idle timeout removed).
     conn.execute(
         "UPDATE auth_sessions SET last_seen_at = datetime('now', '-31 minutes') WHERE user_id = 1",
         [],
     )
-    .expect("age session");
+    .expect("age last seen");
+    s.get("/api/sessions").await.assert_status(200);
+
+    // Activity slides the session expiry forward.
+    let expires: String = conn
+        .query_row("SELECT expires_at FROM auth_sessions WHERE user_id = 1", [], |r| r.get(0))
+        .expect("expiry");
+    let days_left: i64 = conn
+        .query_row("SELECT CAST(julianday(?1) - julianday('now') AS INTEGER)", [&expires], |r| r.get(0))
+        .expect("days left");
+    assert!(days_left >= 89, "sliding expiry should be ~90 days, got {days_left}");
+
+    conn.execute(
+        "UPDATE auth_sessions SET expires_at = datetime('now', '-1 minute') WHERE user_id = 1",
+        [],
+    )
+    .expect("expire session");
     s.get("/api/sessions").await.assert_status(401);
 
     // A fresh login/activity works again.
     conn.execute(
-        "UPDATE auth_sessions SET last_seen_at = datetime('now') WHERE user_id = 1",
+        "UPDATE auth_sessions SET expires_at = datetime('now', '+1 day') WHERE user_id = 1",
         [],
     )
     .expect("refresh session");
@@ -7981,12 +7998,34 @@ async fn client_self_booking_requires_active_plan_and_weekly_quota() {
         .post_as(sc.a, &format!("/api/slots/{slot1}/bookings"), json!({ "client_id": sc.a }))
         .await;
     first.assert_status(201);
-    // Weekly quota (1/week) reached -> second self-booking rejected.
-    s.post_as(sc.a, &format!("/api/slots/{slot2}/bookings"), json!({ "client_id": sc.a }))
-        .await
-        .assert_status(400);
+    let first_id = first.json()["id"].as_i64().unwrap();
+    // Pending requests do not consume the weekly confirmed quota.
+    let second = s
+        .post_as(sc.a, &format!("/api/slots/{slot2}/bookings"), json!({ "client_id": sc.a }))
+        .await;
+    second.assert_status(201);
+    let second_id = second.json()["id"].as_i64().unwrap();
+    // Approving the first request is allowed (1/week now confirmed).
+    s.patch_as(
+        sc.trainer,
+        &format!("/api/bookings/{first_id}"),
+        json!({ "action": "approve", "actor_id": sc.trainer }),
+    )
+    .await
+    .assert_status(200);
+    // Approval-time quota re-check rejects the second request with a clear message.
+    let over_quota = s
+        .patch_as(
+            sc.trainer,
+            &format!("/api/bookings/{second_id}"),
+            json!({ "action": "approve", "actor_id": sc.trainer }),
+        )
+        .await;
+    over_quota.assert_status(400);
+    assert!(over_quota.body.contains("Weekly session limit reached"), "{}", over_quota.body);
     // Trainer can still book manually.
-    let manual = book(&s, slot2, json!({ "client_id": sc.a, "booked_by": sc.trainer })).await;
+    let slot3 = make_slot(&s, sc.trainer, "2027-02-24T09:00:00", "2027-02-24T10:00:00", Some(2)).await;
+    let manual = book(&s, slot3, json!({ "client_id": sc.a, "booked_by": sc.trainer })).await;
     manual.assert_status(201);
     // Unsubscribed client b is rejected.
     s.post_as(sc.b, &format!("/api/slots/{slot2}/bookings"), json!({ "client_id": sc.b }))
@@ -9064,4 +9103,67 @@ async fn dexa_csv_parse_save_list_delete() {
         .assert_status(204);
     let after = s.get("/api/me/dexa/scans").await.json();
     assert_eq!(after.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_self_goals_and_checkin_extras() {
+    let s = TestServer::start().await;
+    let today = chrono::Local::now().date_naive();
+    let end = (today + chrono::Duration::days(30)).format("%Y-%m-%d").to_string();
+
+    // Client creates own goal; can edit and delete.
+    let created = s
+        .post(
+            "/api/me/goals",
+            json!({
+                "title": "My cut",
+                "metric_type": "body_weight",
+                "start_value": 180.0,
+                "target_value": 170.0,
+                "unit": "lb",
+                "start_date": today.format("%Y-%m-%d").to_string(),
+                "target_date": end
+            }),
+        )
+        .await;
+    created.assert_status(201);
+    let goal = created.json();
+    let goal_id = goal["id"].as_i64().unwrap();
+    assert_eq!(goal["title"], "My cut");
+    assert!(goal["pace_status"].is_null());
+    let updated = s
+        .patch(&format!("/api/me/goals/{goal_id}"), json!({ "target_value": 168.0 }))
+        .await;
+    updated.assert_status(200);
+    assert_eq!(updated.json()["target_value"], 168.0);
+    s.delete(&format!("/api/me/goals/{goal_id}")).await.assert_status(204);
+    let list = s.get("/api/me/goals").await.json();
+    assert!(!list.as_array().unwrap().iter().any(|g| g["id"] == goal_id));
+
+    // Session check-in extras: fatigue, work stress, pain + body part.
+    let sess = s
+        .post(
+            "/api/sessions",
+            json!({
+                "title": "Extra checkin",
+                "readiness_fatigue": 2,
+                "readiness_work_stress": 4,
+                "readiness_pain": 3,
+                "pain_location": "Lower back"
+            }),
+        )
+        .await;
+    sess.assert_status(201);
+    let sid = sess.json()["id"].as_i64().unwrap();
+    let detail = s.get(&format!("/api/sessions/{sid}")).await.json();
+    assert_eq!(detail["readiness_fatigue"], 2);
+    assert_eq!(detail["readiness_work_stress"], 4);
+    assert_eq!(detail["readiness_pain"], 3);
+    assert_eq!(detail["pain_location"], "Lower back");
+    s.patch(&format!("/api/sessions/{sid}"), json!({ "readiness_pain": 0, "pain_location": "" }))
+        .await
+        .assert_status(200);
+    let detail = s.get(&format!("/api/sessions/{sid}")).await.json();
+    assert!(detail["readiness_pain"].is_null());
+    assert!(detail["pain_location"].is_null());
 }

@@ -257,6 +257,10 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
     migrate_client_goals_v2(&mut conn)?;
     migrate_goal_milestones(&conn)?;
     migrate_goal_ranges(&conn)?;
+    migrate_session_checkin_extras(&conn)?;
+    migrate_block_targets(&conn)?;
+    migrate_weekly_checkins(&conn)?;
+    migrate_performance_indexes(&conn)?;
     migrate_dexa_scans(&conn)?;
     migrate_client_goals_v3(&mut conn)?;
     migrate_workspaces(&mut conn)?;
@@ -1486,6 +1490,71 @@ fn migrate_goal_ranges(conn: &Connection) -> rusqlite::Result<()> {
         "UPDATE client_goals
          SET start_date = date(created_at)
          WHERE start_date IS NULL OR trim(start_date) = '';",
+    )?;
+    Ok(())
+}
+
+/// Copies template target reps/weight onto session blocks for consistency checks.
+fn migrate_block_targets(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "blocks", "target_reps")? {
+        conn.execute_batch("ALTER TABLE blocks ADD COLUMN target_reps TEXT;")?;
+    }
+    if !has_column(conn, "blocks", "target_weight")? {
+        conn.execute_batch("ALTER TABLE blocks ADD COLUMN target_weight TEXT;")?;
+    }
+    Ok(())
+}
+
+/// Weekly client check-ins (optional reflection/measurements).
+fn migrate_weekly_checkins(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS weekly_checkins (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            week_start  TEXT NOT NULL,
+            weight      REAL,
+            body_fat    REAL,
+            energy      INTEGER CHECK(energy IS NULL OR (energy >= 1 AND energy <= 5)),
+            sleep       INTEGER CHECK(sleep IS NULL OR (sleep >= 1 AND sleep <= 5)),
+            wins        TEXT,
+            blockers    TEXT,
+            notes       TEXT,
+            created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(user_id, week_start)
+        );
+        CREATE INDEX IF NOT EXISTS idx_weekly_checkins_user ON weekly_checkins (user_id, week_start DESC);
+        ",
+    )?;
+    Ok(())
+}
+
+/// Indexes used by stats/consistency aggregations.
+fn migrate_performance_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_sets_block ON sets (block_id);
+        CREATE INDEX IF NOT EXISTS idx_blocks_session ON blocks (session_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_date ON sessions (user_id, session_date);
+        ",
+    )?;
+    Ok(())
+}
+
+/// Extra client check-in fields (fatigue, work stress, pain + body part).
+fn migrate_session_checkin_extras(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS session_checkin_extras (
+            session_id   INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            fatigue      INTEGER CHECK(fatigue IS NULL OR (fatigue >= 1 AND fatigue <= 5)),
+            work_stress  INTEGER CHECK(work_stress IS NULL OR (work_stress >= 1 AND work_stress <= 5)),
+            pain_severity INTEGER CHECK(pain_severity IS NULL OR (pain_severity >= 1 AND pain_severity <= 5)),
+            pain_location TEXT,
+            updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        ",
     )?;
     Ok(())
 }
