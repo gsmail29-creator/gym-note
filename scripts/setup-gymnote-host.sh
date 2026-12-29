@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Provision/maintain a GymNote host on an Ubuntu 24.04 ARM (Oracle Always Free) VM.
-# Run from a synced copy of this repo: sudo bash scripts/setup-oracle-arm-vm.sh
+# Provision/maintain a GymNote host on Ubuntu (x86_64 or ARM; bare metal or VM).
+# Run from a synced copy of this repo: sudo bash scripts/setup-gymnote-host.sh
 # Optional env:
-#   TS_AUTHKEY     Tailscale auth key; if set, installs Tailscale and joins the tailnet
-#   TS_HOSTNAME    Tailscale hostname (default: gymnote)
+#   TS_AUTHKEY         Tailscale auth key; if set, installs Tailscale and joins the tailnet
+#   TS_HOSTNAME        Tailscale hostname (default: gymnote)
+#   GYMNOTE_IDLE_GUARD Set to 0 to skip the Oracle idle-reclamation guard timer (default: 1)
 set -euo pipefail
 
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
@@ -33,7 +34,7 @@ if ! command -v cargo >/dev/null 2>&1 && [[ ! -x "$CARGO_HOME/bin/cargo" ]]; the
 fi
 export PATH="$CARGO_HOME/bin:$PATH"
 
-echo "Building Rust backend (release, native aarch64)..."
+echo "Building Rust backend (release, native $(uname -m))..."
 (cd "$SRC_DIR" && cargo build --release)
 BIN="$SRC_DIR/target/release/gym_note"
 
@@ -63,8 +64,12 @@ if [[ -d "$SRC_DIR/uploads" ]]; then
 fi
 
 UNIT_DIR=/etc/systemd/system
-for unit in gymnote.service gymnote-backup.service gymnote-backup.timer \
-            gymnote-idle-guard.service gymnote-idle-guard.timer; do
+ENABLE_IDLE_GUARD="${GYMNOTE_IDLE_GUARD:-1}"
+UNITS=(gymnote.service gymnote-backup.service gymnote-backup.timer)
+if [[ "$ENABLE_IDLE_GUARD" != "0" ]]; then
+  UNITS+=(gymnote-idle-guard.service gymnote-idle-guard.timer)
+fi
+for unit in "${UNITS[@]}"; do
   install -m644 "$SRC_DIR/scripts/systemd/$unit" "$UNIT_DIR/$unit"
 done
 
@@ -87,7 +92,11 @@ ENV
 fi
 
 systemctl daemon-reload
-systemctl enable --now gymnote.service gymnote-backup.timer gymnote-idle-guard.timer
+ENABLE_UNITS=(gymnote.service gymnote-backup.timer)
+if [[ "$ENABLE_IDLE_GUARD" != "0" ]]; then
+  ENABLE_UNITS+=(gymnote-idle-guard.timer)
+fi
+systemctl enable --now "${ENABLE_UNITS[@]}"
 
 if [[ -n "${TS_AUTHKEY:-}" ]]; then
   if ! command -v tailscale >/dev/null 2>&1; then

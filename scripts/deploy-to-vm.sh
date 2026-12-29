@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # From the laptop: build web, copy source + prebuilt dist (+ optional DB/uploads)
-# to the VM over SSH, then run setup-oracle-arm-vm.sh there.
+# to the host over SSH, then run setup-gymnote-host.sh there.
 # Usage: scripts/deploy-to-vm.sh user@host [--with-data]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -34,4 +34,4 @@ if [[ "$WITH_DATA" == "--with-data" ]]; then
     | ssh "$TARGET" "tar xzf - -C ~/$REMOTE_DIR"
 fi
 
-ssh -t "$TARGET" "sudo bash ~/$REMOTE_DIR/scripts/setup-oracle-arm-vm.sh"
+ssh -t "$TARGET" "sudo bash ~/$REMOTE_DIR/scripts/setup-gymnote-host.sh"

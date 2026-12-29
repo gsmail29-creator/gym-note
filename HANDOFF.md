@@ -40,7 +40,7 @@
     - Other: reviews, sessions, calendars, notifications bell, voice FAB, offline banner, mobile carousel, goals, etc.
   - **Exercise data scripts:** `scripts/import_free_exercise_db.py` (public-domain text; optional demo-only hotlinked photos; flags: `--fill-fuzzy-context`, `--reset-fuzzy-context`) and `scripts/import_repdb.py` (RepDB free tier text + local 512px WebP images with attribution; currently RepDB in-app media is switched off in favor of free-exercise-db demo photos).
 - **Systemd helpers (`scripts/`):** `gymnote-backend.service`, `gymnote-tunnel.service`, `install-systemd-user.sh`, `restart-server.sh`, `restart-frontend.sh`, `tunnel-url.sh`, `systemd-user.md`.
-- **Hosting/deploy (`scripts/`, added in `cd0716d`):** `setup-oracle-arm-vm.sh` (Ubuntu 24.04 ARM provisioning: user, `/opt/gymnote`, release build, systemd units, Tailscale/Funnel), `deploy-to-vm.sh` (laptop → VM tar deploy, optional `--with-data`), `backup-gymnote.sh` (SQLite `.backup` + integrity check + optional AES-256 encryption + optional rclone offsite + retention), `idle-guard-gymnote.sh` (Oracle idle-reclamation guard: `/api/health` + CPU/memory burst), `scripts/systemd/gymnote.service`, `gymnote-backup.{service,timer}`, `gymnote-idle-guard.{service,timer}`.
+- **Hosting/deploy (`scripts/`, added in `cd0716d`):** `setup-gymnote-host.sh` (Ubuntu x86_64/ARM host provisioning: user, `/opt/gymnote`, native release build, systemd units, optional Tailscale/Funnel; `GYMNOTE_IDLE_GUARD=0` skips the idle-guard timer), `deploy-to-minipc.sh` (laptop → mini PC: build web locally, sync, build Rust on host, install + restart; `--with-data` snapshots DB/uploads; fast update when already installed, `--full` re-provisions), `deploy-to-vm.sh` (laptop → host tar deploy, optional `--with-data`), `backup-gymnote.sh` (SQLite `.backup` + integrity check + optional AES-256 encryption + optional rclone offsite + retention), `idle-guard-gymnote.sh` (Oracle idle-reclamation guard: `/api/health` + CPU/memory burst), `scripts/systemd/gymnote.service`, `gymnote-backup.{service,timer}`, `gymnote-idle-guard.{service,timer}`.
 - **Health endpoint:** `GET /api/health` (unauthenticated) returns `{status, db}`; test `health_endpoint_reports_ok_without_auth`.
 - **Uploads:** `uploads/` ignored by git; current demo exercise images in `uploads/exercises/flat/` (RepDB unused after switching back); session set videos in `uploads/videos`; progress photos in `uploads/photos`.
 
@@ -99,7 +99,7 @@ Priority suggestion: Programs v2 → messaging/chat → exercise media/licensing
 - **Push delivery:** real push requires HTTPS tunnel + browser permission; no delivery tests.
 - **Uploads persistence:** `uploads/` gitignored; back up/persist on deploy.
 - **Invoice print:** uses hidden iframe of `/api/invoices/{id}/html` and print isolation; direct Ctrl+P forced light tokens.
-- **24/7 hosting:** single binary + persistent volume for `gym-note.db` + `uploads/`. Decided target: **Oracle Always Free ARM** VM (Ubuntu 24.04 aarch64) behind **Tailscale Funnel**; GCP Always Free `e2-micro` as fallback; see §10.
+- **24/7 hosting:** single binary + persistent volume for `gym-note.db` + `uploads/`. Decided target: **home mini PC** (Ubuntu x86_64) behind **Tailscale Funnel**; Oracle Always Free ARM VM / GCP `e2-micro` as fallback; see §10.
 
 ---
 
@@ -190,16 +190,25 @@ Priority suggestion: Programs v2 → messaging/chat → exercise media/licensing
 
 ---
 
-## 10. Hosting & Deployment Plan (decided, scripts added in `cd0716d`)
+## 10. Hosting & Deployment (mini PC live)
 
 Goal: get the first customer (trainer switching from TrainerHeroic) with low friction, adequate reliability, and minimal cost.
 
-**Hosting:**
-- **Production target: Oracle Cloud Always Free ARM** (`VM.Standard.A1.Flex`, 1–2 OCPU / 6–12 GB, aarch64, Ubuntu 24.04), home region **US West (San Jose)** preferred for Vancouver (Phoenix fallback; cannot change home region later).
+**Current deployment:**
+- **Host:** home mini PC `node1`, Ubuntu 26.04 LTS x86_64, LAN `192.168.1.235` (SSH key auth for `gaurav`; remote `sudo` password still required per deploy).
+- **Install:** `/opt/gymnote` via `scripts/setup-gymnote-host.sh`; systemd system unit `gymnote.service` (active + enabled), backup timer enabled, idle-guard skipped for mini PC.
+- **Data:** migrated from laptop via safe SQLite `.backup` snapshot + `uploads/` on first deploy (accounts/exercises/settings carried over). Backups live in `/opt/gymnote/backups`.
+- **Tailscale:** mini PC node hostname `gymnote`; laptop renamed `gymnote-laptop`. Funnel `--bg 3000` → **https://gymnote.tail0efeca.ts.net** (verified `/api/health` + `/` 200). Old `gymnote-pc` funnel entry may remain in tailscale serve config; can clean with `sudo tailscale serve reset && sudo tailscale funnel --bg 3000` on the mini PC.
+- **Laptop:** `gymnote-backend.service` disabled/stopped; old funnel serve config may linger (`sudo tailscale serve reset` on laptop to clean). Laptop is edit-only now; deploy and test on mini PC via browser.
+- **Deploy workflow:** edit on laptop → `./scripts/deploy-to-minipc.sh gaurav@192.168.1.235` (first time had `--with-data`; builds web locally, syncs source, builds Rust on host, installs binary+dist, restarts service, prints health). One sudo prompt per deploy. `--full` re-runs provisioning; `GYMNOTE_IDLE_GUARD=0` default for target.
+
+**Hosting plan notes:**
+- **Earlier plan: home mini PC** (Ubuntu x86_64) running `gymnote.service` 24/7 behind Tailscale Funnel, with data migrated from the laptop (SQLite snapshot + `uploads/`). The laptop's `gymnote-backend.service` and Funnel are disabled after cutover.
+- **Earlier plan: Oracle Cloud Always Free ARM** (`VM.Standard.A1.Flex`, 1–2 OCPU / 6–12 GB, aarch64, Ubuntu 24.04), home region **US West (San Jose)** preferred for Vancouver (Phoenix fallback; cannot change home region later) — kept as a fallback option.
 - **Fallback: GCP Always Free `e2-micro`** (1 GB RAM, US regions, no idle reclamation; caveat ~1 GB/month egress). GCP $300 90-day trial / AWS $200 6-month credits are for dev/demo only; plan migration before expiry.
 - **Public URL: Tailscale Funnel** (`tailscale funnel --bg 3000`, HTTPS on `*.ts.net`) rather than Cloudflare. No inbound ports; SSH/admin over tailnet. No managed WAF, so app-level protections matter.
 - **Oracle idle reclamation:** in-instance `gymnote-idle-guard.timer` (20-min timer, 180s CPU/memory burst + `/api/health`) plus external uptime monitor on `/api/health`. Laptop-open ping script is optional bonus only — does not cover vacations. (Oracle policy: ~7 days low CPU/network/memory may be reclaimed.)
-- **Deploy:** `scripts/deploy-to-vm.sh user@host` builds web, tars source + `web/dist` + scripts to VM, runs `sudo bash scripts/setup-oracle-arm-vm.sh` (uses release build on aarch64; Tailscale auth key via `TS_AUTHKEY`). `--with-data` optionally seeds DB/uploads.
+- **Deploy:** `scripts/deploy-to-vm.sh user@host` builds web, tars source + `web/dist` + scripts to host, runs `sudo bash scripts/setup-gymnote-host.sh` (native release build, x86_64 or aarch64; Tailscale auth key via `TS_AUTHKEY`; `GYMNOTE_IDLE_GUARD=0` skips the Oracle-only idle timer). `--with-data` optionally seeds DB/uploads.
 - **Backups:** `gymnote-backup.timer` nightly 03:30 (`gymnote-backup.service`) → `backup-gymnote.sh` (SQLite `.backup` + integrity check, optional AES-256 via `GYMNOTE_BACKUP_PASSPHRASE`, optional rclone offsite via `GYMNOTE_RCLONE_REMOTE`, 14-day local retention).
 
 **Distribution:** Android PWA (trainer has Android) — manifest/icons/service worker already via vite-plugin-pwa; no Play Store/native app for v1. Web push viable on Android later (HTTPS + VAPID).
@@ -208,14 +217,13 @@ Goal: get the first customer (trainer switching from TrainerHeroic) with low fri
 
 **Scope for first customer:** prioritize reliability (health/backups/monitoring), trainer-specific customization, TrainerHeroic import/export + data-export promise, polished UI, cheaper pricing. Defer: CI/CD sophistication, full observability stack, GDPR paperwork/ToS, licence/cost modeling, email deliverability/2FA rollout, VAPID push, versioned migration/Postgres plan, Playwright/load/a11y testing, ops runbooks/DR.
 
-**Current blocker:** Oracle Free Tier signup stuck on "Please wait while we finish the setup..." — card verification charge CA$1.43 posted; waiting for tenancy/welcome email with Cloud Account Name (tenancy), then sign in at cloud.oracle.com and create A1.Flex instance.
+**Oracle fallback blocker (only if needed):** Oracle Free Tier signup stuck on "Please wait while we finish the setup..." — if ever falling back, create A1.Flex and run `scripts/deploy-to-vm.sh ubuntu@<ip>` with `TS_AUTHKEY`; keep idle-guard enabled on Oracle.
 
-**Next steps once VM is up:**
-1. Create A1.Flex instance (1–2 OCPU, 6–12 GB, Ubuntu 24.04 aarch64, home region US West).
-2. Run `scripts/deploy-to-vm.sh ubuntu@<ip>` (env `TS_AUTHKEY=...`), then `tailscale funnel --bg 3000` if not auto-enabled; note funnel URL.
-3. Set `/etc/gymnote-backup.env` (passphrase + rclone remote), run restore drill once; set Oracle billing budget alert.
-4. Add external uptime monitor on the Funnel `/api/health`; verify idle-guard timer; confirm PWA install on Android.
-5. Implement/verify v1 security items (rate limits, Turnstile, headers, invite-only) and trainer import/export flow.
+**Next steps on mini PC:**
+1. Set backup passphrase/offsite in `/etc/gymnote-backup.env`, run a restore drill once; confirm `gymnote-backup.timer`.
+2. Clean stale funnel entries (`sudo tailscale serve reset` then re-enable funnel 3000 on mini PC; `sudo tailscale serve reset` on laptop).
+3. Confirm PWA install on Android + browser smoke test at https://gymnote.tail0efeca.ts.net.
+4. Implement/verify v1 security items (rate limits, Turnstile, headers, invite-only) and trainer import/export flow.
 
 ---
 
