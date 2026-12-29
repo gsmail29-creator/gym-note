@@ -1255,6 +1255,7 @@ export interface ClientNote {
   author_id: number;
   author_name: string;
   created_at: string;
+  session_id: number | null;
 }
 
 export function listClientNotes(workspaceId: number, clientId: number): Promise<ClientNote[]> {
@@ -1265,11 +1266,12 @@ export function createClientNote(
   workspaceId: number,
   clientId: number,
   body: string,
+  sessionId?: number,
 ): Promise<ClientNote> {
   return request<ClientNote>(
     "POST",
     `/api/workspaces/${workspaceId}/clients/${clientId}/notes`,
-    { body },
+    { body, ...(sessionId != null ? { session_id: sessionId } : {}) },
   );
 }
 

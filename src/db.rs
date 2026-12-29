@@ -253,6 +253,7 @@ pub fn init_db(path: &str) -> rusqlite::Result<Connection> {
     migrate_trainer_availability(&conn)?;
     migrate_recurring_series(&conn)?;
     migrate_client_profiles(&conn)?;
+    migrate_trainer_notes_session(&conn)?;
     migrate_client_goals(&conn)?;
     migrate_client_goals_v2(&mut conn)?;
     migrate_goal_milestones(&conn)?;
@@ -1302,6 +1303,13 @@ fn migrate_scheduling_v2(conn: &mut Connection) -> rusqlite::Result<()> {
 }
 
 /// Richer client profile: details/goals/tags, private trainer notes, body metrics, progress photos.
+fn migrate_trainer_notes_session(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "trainer_client_notes", "session_id")? {
+        conn.execute_batch("ALTER TABLE trainer_client_notes ADD COLUMN session_id INTEGER;")?;
+    }
+    Ok(())
+}
+
 fn migrate_client_profiles(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "

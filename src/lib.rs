@@ -5230,6 +5230,7 @@ struct ClientNoteResponse {
     author_id: i64,
     author_name: String,
     created_at: String,
+    session_id: Option<i64>,
 }
 
 fn load_my_profile(conn: &rusqlite::Connection, user_id: i64) -> Result<ClientProfileResponse, StatusCode> {
@@ -5329,7 +5330,7 @@ async fn list_client_notes(
     require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
     let mut stmt = conn
         .prepare(
-            "SELECT n.id, n.body, n.author_id, u.name, n.created_at
+            "SELECT n.id, n.body, n.author_id, u.name, n.created_at, n.session_id
              FROM trainer_client_notes n JOIN users u ON u.id = n.author_id
              WHERE n.workspace_id = ?1 AND n.client_id = ?2 ORDER BY n.id DESC",
         )
@@ -5342,6 +5343,7 @@ async fn list_client_notes(
                 author_id: row.get(2)?,
                 author_name: row.get(3)?,
                 created_at: row.get(4)?,
+                session_id: row.get(5)?,
             })
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -5353,6 +5355,7 @@ async fn list_client_notes(
 #[derive(Deserialize)]
 struct ClientNoteRequest {
     body: String,
+    session_id: Option<i64>,
 }
 
 async fn create_client_note(
@@ -5368,15 +5371,28 @@ async fn create_client_note(
     let conn = state.db.lock().await;
     let authed = require_auth(&headers, &conn)?;
     require_workspace_client(&conn, workspace_id, client_id, authed.id)?;
+    if let Some(session_id) = payload.session_id {
+        let valid: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE id = ?1 AND user_id = ?2 AND archived_at IS NULL",
+                (session_id, client_id),
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if valid.is_none() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
     conn.execute(
-        "INSERT INTO trainer_client_notes (workspace_id, client_id, author_id, body) VALUES (?1, ?2, ?3, ?4)",
-        (workspace_id, client_id, authed.id, body),
+        "INSERT INTO trainer_client_notes (workspace_id, client_id, author_id, body, session_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+        (workspace_id, client_id, authed.id, body, payload.session_id),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let id = conn.last_insert_rowid();
     let created = conn
         .query_row(
-            "SELECT n.id, n.body, n.author_id, u.name, n.created_at
+            "SELECT n.id, n.body, n.author_id, u.name, n.created_at, n.session_id
              FROM trainer_client_notes n JOIN users u ON u.id = n.author_id WHERE n.id = ?1",
             [id],
             |row| {
@@ -5386,6 +5402,7 @@ async fn create_client_note(
                     author_id: row.get(2)?,
                     author_name: row.get(3)?,
                     created_at: row.get(4)?,
+                    session_id: row.get(5)?,
                 })
             },
         )
@@ -7968,6 +7985,15 @@ fn compute_goal_pace(
                         }
                     }
                 }
+            }
+        }
+    }
+    if out.pace_status.as_deref() == Some("on_pace") {
+        if let (Some(projected), Some(target)) =
+            (out.projected_date.as_deref(), row.target_date.as_deref())
+        {
+            if projected > target {
+                out.pace_status = Some("off_pace".to_string());
             }
         }
     }
@@ -21130,9 +21156,50 @@ fn load_signup_request(db: &rusqlite::Connection, id: i64) -> Result<Option<Sign
     .map_err(|_| db_error())
 }
 
-async fn auth_status(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+fn is_local_or_tailnet_ip(raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "-" {
+        return true;
+    }
+    let ip: std::net::IpAddr = match raw.parse() {
+        Ok(ip) => ip,
+        Err(_) => return false,
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || v4.is_private() || v4.is_link_local();
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn auth_status_is_trusted(req: &Request) -> bool {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0);
+    let client_ip = request_client_ip(req.headers(), peer);
+    is_local_or_tailnet_ip(&client_ip)
+}
+
+async fn auth_status(State(state): State<AppState>, req: Request) -> Result<Json<serde_json::Value>, ApiError> {
+    let trusted = auth_status_is_trusted(&req);
     let conn = state.db.lock().await;
-    Ok(Json(serde_json::json!({ "needs_setup": needs_setup(&conn)? })))
+    let needs = needs_setup(&conn)?;
+    let visible = if trusted { needs } else { false };
+    Ok(Json(serde_json::json!({ "needs_setup": visible })))
 }
 
 async fn health(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
@@ -22870,7 +22937,8 @@ pub fn create_app_with_web(db_path: &str, web_dir: Option<&str>) -> rusqlite::Re
 
     let app = app
         .layer(middleware::from_fn(frontend_cache_headers))
-        .layer(middleware::from_fn(log_requests));
+        .layer(middleware::from_fn(log_requests))
+        .layer(middleware::from_fn(block_scanner_probes));
 
     Ok(app)
 }
@@ -23153,6 +23221,113 @@ fn request_client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) ->
         Some(addr) => addr.ip().to_string(),
         None => "-".to_string(),
     }
+}
+
+fn is_scanner_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with("/api/") && !lower.starts_with("/api/.env") && !lower.starts_with("/api/graphql") && !lower.starts_with("/api/gql") {
+        // API routes are guarded by the router; only block obvious non-API probes here.
+        return false;
+    }
+    if lower.contains("%e2%80%a8")
+        || lower.contains("%e2%80%a9")
+        || lower.contains("nemesiis")
+        || lower.contains("/ssssss")
+    {
+        return true;
+    }
+    if lower.ends_with(".php")
+        || lower.contains(".php?")
+        || lower.contains(".php/")
+        || lower.contains("/.env")
+        || lower.starts_with("/.env")
+        || lower.contains("/wp-")
+        || lower.starts_with("/wp-")
+        || lower.contains("xmlrpc")
+        || lower.contains("/actuator")
+        || lower.contains("/_profiler")
+        || lower.contains("/___proxy_subdomain")
+        || lower.contains("/v2/_catalog")
+        || lower.contains("/ecp/")
+        || lower.contains("/login.action")
+        || lower.contains("/server-status")
+        || lower.contains("/console")
+        || lower.contains("/phpinfo")
+        || lower.contains("/php_info")
+        || lower.contains("/info.php")
+        || lower.contains("/test.php")
+        || lower.contains("/config.php")
+        || lower.contains("/config.json")
+        || lower.contains("/config.yml")
+        || lower.contains("/config.yaml")
+        || lower.contains("/config.xml")
+        || lower.contains("/config.js")
+        || lower.contains("/secrets.json")
+        || lower.contains("/credentials.json")
+        || lower.contains("/backup.")
+        || lower.contains("/dump.sql")
+        || lower.contains("/database.sql")
+        || lower.contains("/mysqldump.sql")
+        || lower.contains("/db.sql")
+        || lower.contains("/.git")
+        || lower.contains("/.svn")
+        || lower.contains("/.hg")
+        || lower.contains("/.bzr")
+        || lower.contains("/.docker")
+        || lower.contains("/.aws")
+        || lower.contains("/.ssh")
+        || lower.contains("/.vscode")
+        || lower.contains("/.github")
+        || lower.contains("/.netrc")
+        || lower.contains("/.pgpass")
+        || lower.contains("/.htpasswd")
+        || lower.contains("/.s3cfg")
+        || lower.contains("/.my.cnf")
+        || lower.contains("/.msmtprc")
+        || lower.contains("/.ds_store")
+        || lower == "/graphql"
+        || lower.starts_with("/graphql/")
+        || lower.starts_with("/api/graphql")
+        || lower.starts_with("/api/gql")
+    {
+        return true;
+    }
+    // Block generic repo/config probe filenames.
+    let blocked_segments = [
+        ".env", ".git", ".svn", ".hg", ".bzr", ".docker", ".aws", ".ssh", ".vscode",
+        ".github", ".netrc", ".pgpass", ".htpasswd", ".s3cfg", ".my.cnf", ".msmtprc",
+        "wp-admin", "wp-content", "wp-includes", "actuator",
+    ];
+    for seg in lower.split('/').filter(|s| !s.is_empty()) {
+        if blocked_segments.iter().any(|b| seg == *b || seg.starts_with(&format!("{b}."))) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_scanner_user_agent(ua: &str) -> bool {
+    let lower = ua.to_ascii_lowercase();
+    [
+        "nemesiis", "cms-checker", "recordedfuture", "chatgpt-user", "gptbot",
+        "claudebot", "anthropic-ai", "ccbot", "bytespider", "perplexitybot",
+        "dataforseo", "ahrefsbot", "semrushbot", "mj12bot", "dotbot",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+async fn block_scanner_probes(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let ua = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if is_scanner_path(&path) || is_scanner_user_agent(ua) {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    next.run(req).await
 }
 
 async fn log_requests(req: Request, next: Next) -> Response {
