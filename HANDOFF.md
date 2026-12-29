@@ -1,12 +1,12 @@
 # GymNote Handoff
 
-**Last commit:** `79d4ed4` on `main` — `feat: stats/goals revamp with ranges, pace diagnostics, DEXA CSV import and client progress tabs` (previous: `6b4cfe4`).
+**Last commit:** `ba99ee5` on `main` — `feat: session-linked trainer notes, richer chart overlays, notification deep links and scanner blocking` (previous: `4cfd54d`).
 
-**Working tree:** dirty — uncommitted behavioral-consistency/check-in work in `src/db.rs`, `src/lib.rs`, `tests/api_integration.rs`, `web/src/{App.tsx,api.ts,styles.css}`, plus untracked `scripts/seed_test_accounts.py`. See §11. §8/§9 features were committed (`0f2572c`/`0701d46`/subsequent) and are now superseded by newer commits.
+**Working tree:** clean. §8/§9 and consistency/check-in work were committed in `0f2572c`/`0701d46`/`4cfd54d`; this commit adds session-linked notes, chart overlays, notification deep links and scanner blocking. See §11.
 
 **Verification (last run):**
 - `cargo test` → **117 passed, 0 failed**
-- `npm --prefix web run build` → passes after adding missing TS types/exports in `web/src/api.ts` (`readiness_fatigue`/`readiness_work_stress`/`readiness_pain`/`pain_location` on session types; `createMyGoal`/`updateMyGoal`/`deleteMyGoal`)
+- `npm --prefix web run build` → passes
 - DB: 52 tables, 297 exercises, 297 with description/cues/equipment, 614 free-exercise-db demo image links, 17 templates, 3 multi-week programs, 126 workout assignments.
 
 **Design docs:** `.kiro/HIGH_LEVEL_DESIGN.md` + `.kiro/designs/<area>.md` (low-level designs). See `.kiro/README.md`.
@@ -66,9 +66,9 @@ Done recently: workspaces, scheduling/timezones/recurring series/spots, Billing/
 
 Still missing / next:
 1. **Programs v2:** core multi-week Program → Week → Day → Template structure, phases, week duplicate/reorder, session-style preview, multi-client assignment date generation done; still pending auto-progression/%1RM suggestions, editing program syncing existing assignments, program calendar view.
-2. **Messaging:** no general coach↔client chat (only session/item comments); no notification deep links; notifications in-app+push only.
+2. **Messaging:** no general coach↔client chat (only session/item comments and session-linked trainer notes); notifications now deep-link to the related session; notifications in-app+push only.
 3. **Onboarding/intake:** no intake forms/PAR-Q/waivers/consent.
-4. **Check-ins/nutrition:** body metrics/photos exist; no scheduled check-in forms with coach review, habit/task tracking, nutrition/macros/meal plans.
+4. **Check-ins/nutrition:** body metrics/photos, weekly self check-ins and consistency scoring exist; still no scheduled coach-review check-in forms, habit/task tracking, nutrition/macros/meal plans.
 5. **Payments:** offline-first cycles/invoices/tax/payments done; still missing trials/coupons, refunds/credit notes, proration, dunning, package credits, encrypted Stripe secrets, cancellation/offboarding flow, email delivery; Stripe dormant.
 6. **Exercises:** real instructions for all are mapped approximations for niche variants; curated per-exercise media licensing decision pending (free-exercise-db images demo-only/unclear; RepDB free tier requires attribution/no dataset redistribution; Kinetic MIT offers text/YouTube links); substitutions, upload media per exercise, instructions editing for built-ins, exercise history per client from coach view.
 7. **Scheduling polish:** drag-to-reschedule, external calendar sync, reminders, waitlist, location/video-call links, availability templates.
@@ -103,13 +103,21 @@ Priority suggestion: Programs v2 → messaging/chat → exercise media/licensing
 
 ---
 
-## 6. Latest Feature Summary (this commit)
+## 6. Latest Feature Summary (this commit, `ba99ee5`)
 
-- **Billing/Invoices:** business details + tax settings; standard invoice page/HTML layout; tax row/line column/fallback fixes; apply-tax disabled when current; unapplied credit auto-apply + startup backfill; tax overrides on ad-hoc invoices; print-to-PDF fixed; currency moved to Business & tax settings.
-- **UI/themes:** 8 persisted themes + FullCalendar palette mapping + contrast tuning; focus-visible/skip link/reduced motion/touch polish; fluid wide layout (clamp up to 1800px); alignment fixes (checkbox fields, goal pct, chart labels, headers, calendar actions); Settings in user dropdown; invites split Pending/History.
-- **Exercises:** duplicate mapping/merge (aliases/import resolution/source names); context fields + favorites + media; detail/history; ranked context search; custom CRUD/ownership; equipment backfill/grouping; free-exercise-db text + demo images; RepDB import script; dedupe follow-up (Lunge Walk/EZ Bar Skull Crusher merged, Assault Bike mapping fixed); all 297 exercises have equipment/description/cues.
-- **Programs v1 / client context:** template metadata + prescription fields + exercise picker + duplicate/archive/preview/assign multi-client; generic library clean; Design/Customize for client with client goals/notes/sessions sidebar; saves separate template copy.
-- **Scripts/tests:** `scripts/import_free_exercise_db.py`, `scripts/import_repdb.py`; tests now **110 passing**.
+- **Session-linked trainer notes:** `trainer_client_notes.session_id` migration (`migrate_trainer_notes_session`); note create/list return `session_id` and validate the session belongs to the client; `ClientNotesPanel` can link a note to a session and open the linked session; note actions menu.
+- **Charts/stats:** `ProgressionChart` and `ClientBodyTrendsChart` upgraded — `ChartPicker` (searchable metric/exercise picker with active-goal marker), persisted exercise/metric selection via `usePersistedString`, overlay toggles (goal line/band, pace line, projection, deadline, projected meet, milestones), goal summary/progress %, clickable point-detail popups with notes, key-date labels, show/hide recorded entries; "Ahead of pace" badge; growth/consistency panel polish; balanced trainer client header.
+- **Goal pace:** `compute_goal_pace` now marks `off_pace` when the projected date is later than the target date even if the raw status was `on_pace`.
+- **Notifications:** clicking a notification marks it read and deep-links to the linked session (coach workspace → Reviews; client → session on Today, fetching if needed).
+- **Security:** `/api/auth/status` only exposes `needs_setup` to local/tailnet/private peer IPs; `block_scanner_probes` middleware returns 404 for common exploit/config probe paths and scraper user agents.
+- **Tests:** 117 passing; web build passes.
+
+### Earlier feature summary (`79d4ed4`/`4cfd54d`)
+- Billing/Invoices: business/tax settings, invoice HTML page, tax overrides, credit auto-apply, partial payments.
+- UI/themes: 8 persisted themes, accessibility/responsive wide layout, Settings in user dropdown, invites Pending/History.
+- Exercises: 297 exercises with aliases/context/favorites/media/dedupe/ranked search; import scripts.
+- Programs v1/v2: templates, multi-week programs, assignment sync, auto-progression/%1RM, calendar view, session-style previews.
+- Client consistency/check-ins: self goals, session check-in extras, weekly check-ins, consistency metrics/heatmap; unified client session view, long-lived sessions, booking quota.
 
 
 ---
@@ -154,7 +162,7 @@ Priority suggestion: Programs v2 → messaging/chat → exercise media/licensing
 
 ---
 
-## 8. Programs Extras + Intake Forms (uncommitted)
+## 8. Programs Extras + Intake Forms (committed in `0701d46`)
 
 - **Programs assignment sync:** `PATCH /api/programs/{id}` with `weeks` now regenerates future uncompleted assignments for already-assigned clients from the new weeks/days (past/completed kept; duplicate guard retained). Uses shared `schedule_program_assignments` helper.
 - **Auto-progression / %1RM:** `GET /api/templates/{id}/progression?client_id=&percent_1rm=` returns per-block suggestions from that client's latest completed working sets (double progression or % of estimated 1RM). Template editor has an Auto-progression panel (client select + optional %1RM) that fills target weight/reps and shows basis.
@@ -165,11 +173,11 @@ Priority suggestion: Programs v2 → messaging/chat → exercise media/licensing
   - Frontend: `IntakeScreen` with coach tabs **Forms** (cards, create/edit builder, assign multi-client + due date, archive) and **Assigned** (filter by status, detail modal with answers, coach note, mark reviewed); client nav **Forms** lists own assignments and fills pending forms (all question types incl. yes/no, choices, checkbox, signature, date/number), read-only after submit.
   - Nav: coach **Intake**, client **Forms**.
 - **Tests:** added `template_progression_suggestions_use_client_history` and `intake_forms_seed_assign_submit_and_review`; updated program test for assignment sync. **113 passing**; web build passes; backend restarted on `:3000` (200).
-- **Resume:** commit this work, then next roadmap items (reminder worker, messaging/chat, check-ins/nutrition, payments/offboarding, calendar sync, analytics).
+- **Resume:** next roadmap items (reminder worker, messaging/chat, check-ins/nutrition, payments/offboarding, calendar sync, analytics) — see §11.
 
 ---
 
-## 9. Client Side Consistency (uncommitted)
+## 9. Client Side Consistency (committed in `0701d46`/`4cfd54d`)
 
 - Assignment API now returns `program_id`, `program_day_id`, `program_name` (`ASSIGNMENT_SELECT` left-joins `programs`; TS `Assignment` updated).
 - Client nav: **Today / Training Plan / Sessions / My Templates / History & Stats / Progress / Exercises / Forms / Billing**; hash routes `#/plan`, `#/progress`.
@@ -211,21 +219,9 @@ Goal: get the first customer (trainer switching from TrainerHeroic) with low fri
 
 ---
 
-## 11. Current Uncommitted Work (behavioral consistency + check-ins)
+## 11. Recent Work (committed in `4cfd54d` and `ba99ee5`)
 
-- **DB migrations (`src/db.rs`):**
-  - `migrate_session_checkin_extras`: table `session_checkin_extras` (fatigue, work_stress, pain_severity, pain_location per session).
-  - `migrate_block_targets`: adds `blocks.target_reps` / `blocks.target_weight` (copied onto session blocks for consistency checks).
-  - `migrate_weekly_checkins`: table `weekly_checkins` (per-user week_start unique; weight, body_fat, energy 1–5, sleep 1–5, wins/blockers/notes).
-- **Backend (`src/lib.rs`):**
-  - Client self-service goals: `GET/POST /api/me/goals`, `PATCH/DELETE /api/me/goals/{id}` (`create_my_goal`/`update_my_goal`/`delete_my_goal`), pace fields null for self goals.
-  - Session check-in extras exposed as `readiness_fatigue`, `readiness_work_stress`, `readiness_pain`, `pain_location` on create/update/detail; session blocks include `target_reps`/`target_weight`.
-  - Weekly check-ins: `GET/POST /api/me/weekly-checkins`, `GET /api/workspaces/{ws}/clients/{client}/weekly-checkins`.
-  - Consistency metrics: `GET /api/me/consistency?start=&end=` and `GET /api/workspaces/{ws}/clients/{client}/consistency` (`ConsistencyData`: workout days, sessions assigned/completed, blocks/sets completed, notes/checkins/metrics, target reps/weight hit, daily heatmap).
-- **Frontend (`web/src/App.tsx`, `api.ts`, `styles.css`):**
-  - `ConsistencyPanel` with overall score, grouped breakdown, fix suggestions, workout calendar heatmap; client Progress tabs persisted `overview/consistency/strength/body`, coach progress tabs `overview/consistency/strength/history`.
-  - `WeeklyCheckinCard` + `WeeklySummaryCard`; session check-in UI adds work stress/fatigue/pain + pain location selects; self-goal create/edit/delete via `/api/me/goals`; `InfoTip`.
-  - `api.ts`: `getMyConsistency`, `getClientConsistency`, `WeeklyCheckin` list/save + client list, `createMyGoal`/`updateMyGoal`/`deleteMyGoal`.
-- **Tests:** `client_self_goals_and_checkin_extras` (client goal CRUD, session check-in extras set/clear). Total 117 passing.
-- **Script:** `scripts/seed_test_accounts.py` — idempotent rich test account/demo seeding (trainer@test.local/client@test.local + demo clients, programs, assignments, data); untracked, not run as part of verification.
-- **Next:** restart backend to serve new schema/routes, spot-check UI, then commit this work and update this handoff.
+- **Consistency/check-ins (committed in `4cfd54d`):** `session_checkin_extras` (fatigue/work stress/pain/pain location), `blocks.target_reps`/`target_weight`, `weekly_checkins`; self goals `/api/me/goals`; weekly check-in endpoints; consistency metrics endpoints (`/api/me/consistency`, workspace client consistency); `ConsistencyPanel`, `WeeklyCheckinCard`/`WeeklySummaryCard`, check-in UI, persisted Progress tabs; `scripts/seed_test_accounts.py` (idempotent rich demo seeding, now tracked).
+- **Session notes/charts/hardening (committed in `ba99ee5`):** see §6. `migrate_trainer_notes_session` adds `trainer_client_notes.session_id`; notes accept/return session link; chart picker/overlays/point details/persisted selections; goal pace `off_pace` fix; notification click deep-links; trusted-IP-only `needs_setup`; scanner-probe 404 middleware.
+- **Verification:** `cargo test` → 117 passed; `npm --prefix web run build` → passes.
+- **Next (resume here):** messaging/chat; scheduled coach-review check-in forms + habits/nutrition; payments extras (trials/coupons/refunds/dunning/offboarding/email); reminder worker + calendar sync (ICS); scheduling polish (drag-to-reschedule, waitlist, video links, availability templates); analytics/ops (adherence, churn, revenue, payouts, roles, audit log); exercise media licensing + instruction curation; account security (email verify/reset/2FA/GDPR); DB concurrency path (WAL/pool/Postgres).
