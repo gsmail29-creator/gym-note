@@ -23225,7 +23225,11 @@ fn request_client_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) ->
 
 fn is_scanner_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    if lower.starts_with("/api/") && !lower.starts_with("/api/.env") && !lower.starts_with("/api/graphql") && !lower.starts_with("/api/gql") {
+    if lower.starts_with("/api/")
+        && !lower.starts_with("/api/.env")
+        && !lower.starts_with("/api/graphql")
+        && !lower.starts_with("/api/gql")
+    {
         // API routes are guarded by the router; only block obvious non-API probes here.
         return false;
     }
@@ -23233,12 +23237,25 @@ fn is_scanner_path(path: &str) -> bool {
         || lower.contains("%e2%80%a9")
         || lower.contains("nemesiis")
         || lower.contains("/ssssss")
+        || lower.contains("../")
+        || lower.contains("..%2f")
+        || lower.contains("etc/passwd")
+        || lower.contains("etc/shadow")
+        || lower.contains("root/.aws")
+        || lower.contains("~/.aws")
+        || lower.contains("~/.ssh")
+        || lower.contains("/proc/self")
+        || lower.contains("rest_route=")
+        || lower.contains("file_name=")
+        || lower.contains("cmd=cat")
+        || lower.contains("module=logging")
     {
         return true;
     }
-    if lower.ends_with(".php")
-        || lower.contains(".php?")
-        || lower.contains(".php/")
+    if lower.contains(".php")
+        || lower.contains("/vendor/phpunit")
+        || lower.contains("/phpunit")
+        || lower.contains("/eval-stdin")
         || lower.contains("/.env")
         || lower.starts_with("/.env")
         || lower.contains("/wp-")
@@ -23254,9 +23271,6 @@ fn is_scanner_path(path: &str) -> bool {
         || lower.contains("/console")
         || lower.contains("/phpinfo")
         || lower.contains("/php_info")
-        || lower.contains("/info.php")
-        || lower.contains("/test.php")
-        || lower.contains("/config.php")
         || lower.contains("/config.json")
         || lower.contains("/config.yml")
         || lower.contains("/config.yaml")
@@ -23264,6 +23278,18 @@ fn is_scanner_path(path: &str) -> bool {
         || lower.contains("/config.js")
         || lower.contains("/secrets.json")
         || lower.contains("/credentials.json")
+        || lower.contains("/.npmrc")
+        || lower.contains("/.pypirc")
+        || lower.contains("/.dockercfg")
+        || lower.contains("/.bash_history")
+        || lower.contains("/.zsh_history")
+        || lower.contains("/id_rsa")
+        || lower.contains("/id_ed25519")
+        || lower.contains("/terraform.tfstate")
+        || lower.contains(".tfstate")
+        || lower.contains("/key.json")
+        || lower.contains("/service-account.json")
+        || lower.contains("/openapi.json")
         || lower.contains("/backup.")
         || lower.contains("/dump.sql")
         || lower.contains("/database.sql")
@@ -23285,6 +23311,17 @@ fn is_scanner_path(path: &str) -> bool {
         || lower.contains("/.my.cnf")
         || lower.contains("/.msmtprc")
         || lower.contains("/.ds_store")
+        || lower.contains("/trace.axd")
+        || lower.contains("/telescope/")
+        || lower.contains("/debug/default")
+        || lower.contains("/@vite/")
+        || lower.contains("/@fs/")
+        || lower.contains("/auth/realms/")
+        || lower.contains("/_ignition")
+        || lower.contains("/cgi-bin/")
+        || lower.contains("/_next/static/")
+        || lower.contains("/owa/")
+        || lower.contains("/autodiscover")
         || lower == "/graphql"
         || lower.starts_with("/graphql/")
         || lower.starts_with("/api/graphql")
@@ -23312,13 +23349,22 @@ fn is_scanner_user_agent(ua: &str) -> bool {
         "nemesiis", "cms-checker", "recordedfuture", "chatgpt-user", "gptbot",
         "claudebot", "anthropic-ai", "ccbot", "bytespider", "perplexitybot",
         "dataforseo", "ahrefsbot", "semrushbot", "mj12bot", "dotbot",
+        "leakix", "l9scan", "forestengine", "oai-searchbot", "go-http-client",
+        "censys", "shodan", "internetmeasurement", "netsystemsresearch", "zgrab",
+        "masscan", "nmap", "nikto", "sqlmap", "nuclei", "dirbuster", "gobuster",
+        "feroxbuster", "wpscan", "bitdiscovery", "qualys", "nessus", "binaryedge",
+        "criminalip", "cyble", "shadowserver", "securityresearch", "paloalto",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
 }
 
 async fn block_scanner_probes(req: Request, next: Next) -> Response {
-    let path = req.uri().path().to_string();
+    let path = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_default();
     let ua = req
         .headers()
         .get(header::USER_AGENT)
@@ -23396,4 +23442,39 @@ async fn log_requests(req: Request, next: Next) -> Response {
     );
     let _ = (peer_str, forwarded_proto, ms);
     response
+}
+
+#[cfg(test)]
+mod scanner_probe_tests {
+    use super::{is_scanner_path, is_scanner_user_agent};
+
+    #[test]
+    fn blocks_scanner_paths_and_query_probes() {
+        assert!(is_scanner_path("/.env"));
+        assert!(is_scanner_path("/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php.bak"));
+        assert!(is_scanner_path(
+            "/pms?module=logging&file_name=../../../../../../~/.aws/credentials&number_of_lines=10000"
+        ));
+        assert!(is_scanner_path("/admin/config?cmd=cat+/root/.aws/credentials"));
+        assert!(is_scanner_path("/?rest_route=/wp/v2/users/"));
+        assert!(is_scanner_path("/terraform.tfstate"));
+        assert!(is_scanner_path("/api/.env"));
+    }
+
+    #[test]
+    fn allows_normal_paths_and_api_routes() {
+        assert!(!is_scanner_path("/"));
+        assert!(!is_scanner_path("/api/health"));
+        assert!(!is_scanner_path("/api/sessions?user_id=3"));
+        assert!(!is_scanner_path("/assets/index-BgiDMWwu.js"));
+        assert!(!is_scanner_path("/favicon.svg"));
+    }
+
+    #[test]
+    fn blocks_scanner_user_agents() {
+        assert!(is_scanner_user_agent("Mozilla/5.0 (l9scan/2.0; +https://leakix.net)"));
+        assert!(is_scanner_user_agent("Mozilla/5.0 (compatible; ForestEngine/1.0)"));
+        assert!(is_scanner_user_agent("Go-http-client/2.0"));
+        assert!(!is_scanner_user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:154.0) Gecko/20100101 Firefox/154.0"));
+    }
 }
